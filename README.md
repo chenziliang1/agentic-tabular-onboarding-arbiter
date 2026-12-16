@@ -15,6 +15,8 @@
 
 LLM 只判断 "哪个字段来自哪一列", 不碰单元格. 拿不准就停下来问人.
 
+实测中仲裁模式没有比单 Agent 更准, token 却是 10 到 12 倍; 它多给的是每个字段一份可以复查的书面分析. 数据和取舍见 [实测](docs/04-evaluation.md).
+
 ## 安装
 
 需要 Python 3.11 或更高版本.
@@ -106,3 +108,4 @@ runs/<时间>-<文件名>-<随机后缀>/
 1. [架构](docs/01-architecture.md)
 2. [Dossier: 文件协议](docs/02-dossier-protocol.md)
 3. [仲裁与关卡](docs/03-arbitration.md)
+4. [实测: 仲裁值不值](docs/04-evaluation.md)
