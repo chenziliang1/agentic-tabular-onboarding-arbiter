@@ -1,5 +1,4 @@
 import json
-import re
 import threading
 
 import pytest
@@ -13,6 +12,7 @@ from onboarding_arbiter.core.field_agent import (
     run_field_agents,
 )
 from onboarding_arbiter.core.workspace import Workspace
+from tests.agents import field_of, report
 from tests.fixtures import (
     make_fields,
     note_spec,
@@ -20,7 +20,7 @@ from tests.fixtures import (
     order_id_spec,
     write_table,
 )
-from tests.scripted_model import ScriptedModel, Turn, call
+from tests.scripted_model import ScriptedModel, call
 
 FIELDS = make_fields(
     order_id_spec(), order_date_spec(review_threshold=0.85), note_spec()
@@ -50,16 +50,7 @@ def run(session, tmp_path):
     return run
 
 
-def field_of(turn: Turn) -> str:
-    return re.search(r"target field of a fixed schema: `(\w+)`", turn.system_prompt)[1]
-
-
-def answer(column, **kwargs):
-    values = dict(recommended_column=column, confidence=0.95, summary="s")
-    return [call("FieldReport", **{**values, **kwargs})]
-
-
-def study(turn: Turn):
+def study(turn):
     """Look, take a note, answer."""
     field = field_of(turn)
     if turn.number == 1:
@@ -67,7 +58,7 @@ def study(turn: Turn):
             call("run_sql", query='SELECT "ID" FROM raw'),
             call("write_note", filename="findings.md", content=f"about {field}"),
         ]
-    return answer(ANSWERS[field])
+    return report(ANSWERS[field])
 
 
 def test_each_subagent_leaves_its_files(run):
@@ -138,7 +129,7 @@ def test_failed_attempt_is_retried_from_scratch(run):
             return [call("write_note", filename=name, content="x")]
         if len(starts) == 1:
             return ConnectionError("network down")
-        return answer("ID")
+        return report("ID")
 
     runs = run(script)
     assert runs[0].error is None
@@ -151,7 +142,7 @@ def test_failed_attempt_is_retried_from_scratch(run):
     "reply, problem",
     [
         (lambda: ConnectionError("network down"), "network down"),
-        (lambda: answer("Ghost"), "'Ghost' does not exist"),
+        (lambda: report("Ghost"), "'Ghost' does not exist"),
     ],
 )
 def test_one_failure_does_not_stop_the_others(run, reply, problem):

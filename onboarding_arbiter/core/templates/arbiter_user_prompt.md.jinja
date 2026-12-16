@@ -1,0 +1,12 @@
+{#-
+User message of the arbiter. Variables: briefing, files (list of paths).
+-#}
+{{ briefing }}
+
+## Files
+
+{% for path in files %}
+- `{{ path }}`
+{% endfor %}
+
+Read every `analysis.json` first. Then decide every target field.
