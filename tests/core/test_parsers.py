@@ -1,0 +1,326 @@
+import datetime
+import zoneinfo
+
+import polars as pl
+import pytest
+from pydantic import TypeAdapter, ValidationError
+
+from onboarding_arbiter.core.parsers import (
+    DEFAULT_NULL_TOKENS,
+    AnyParser,
+    BoolParser,
+    DateParser,
+    DatetimeParser,
+    EnumParser,
+    FloatParser,
+    IntParser,
+    ParseResult,
+    StrParser,
+)
+
+STATUS_PARSER = EnumParser(
+    values=("COMPLETED", "CANCELLED", "RETURNED"),
+    value_map={"done": "COMPLETED", "void": "CANCELLED"},
+    keyword_map={
+        "shipped": "COMPLETED",
+        "cancelled": "CANCELLED",
+        "returned": "RETURNED",
+        "refund": "RETURNED",
+        "取消": "CANCELLED",
+    },
+)
+
+
+def assert_ok(result: ParseResult, value):
+    assert result.ok is True
+    assert result.is_null is False
+    assert result.value == value
+    assert result.error is None
+
+
+def assert_failed(result: ParseResult):
+    assert result.ok is False
+    assert result.value is None
+    assert result.error
+
+
+class TestParseResult:
+    def test_constructors(self):
+        assert_ok(ParseResult.success(1), 1)
+        null = ParseResult.null()
+        assert null.ok is True
+        assert null.is_null is True
+        assert null.value is None
+        assert_failed(ParseResult.failure("bad"))
+
+
+class TestNullHandling:
+    @pytest.mark.parametrize(
+        "raw", [None, "", "   ", "N/A", " null ", "-", "None", "na"]
+    )
+    def test_null_tokens(self, raw):
+        result = IntParser().parse(raw)
+        assert result.ok is True
+        assert result.is_null is True
+
+    def test_custom_null_tokens(self):
+        parser = IntParser(null_tokens=("?",))
+        assert parser.parse("?").is_null is True
+        assert parser.parse("").is_null is True  # empty is always null
+        assert_failed(parser.parse("N/A"))
+
+    def test_default_tokens(self):
+        assert "n/a" in DEFAULT_NULL_TOKENS
+
+    def test_canonical_none(self):
+        parser = IntParser()
+        assert parser.to_canonical(None) is None
+        assert parser.from_canonical(None) is None
+
+
+class TestStrParser:
+    def test_parse(self):
+        assert_ok(StrParser().parse("  SO-1001 "), "SO-1001")
+        assert StrParser().describe() == "text"
+        assert StrParser().dtype() == pl.String()
+
+    def test_regex(self):
+        parser = StrParser(regex=r"ORD-\d{3}")
+        assert_ok(parser.parse("ORD-123"), "ORD-123")
+        assert_failed(parser.parse("ORD-1234"))
+        assert "regex" in parser.describe()
+
+    def test_canonical(self):
+        parser = StrParser()
+        assert parser.to_canonical("abc") == "abc"
+        assert parser.from_canonical("abc") == "abc"
+
+
+class TestIntParser:
+    @pytest.mark.parametrize(
+        "raw, value",
+        [("12", 12), ("-3", -3), ("+7", 7), ("1,200", 1200), ("12,345,678", 12345678)],
+    )
+    def test_ok(self, raw, value):
+        assert_ok(IntParser().parse(raw), value)
+
+    @pytest.mark.parametrize("raw", ["12.0", "1,20", "twelve", "1 200", "$12"])
+    def test_failed(self, raw):
+        assert_failed(IntParser().parse(raw))
+
+    def test_no_thousands_sep(self):
+        parser = IntParser(allow_thousands_sep=False)
+        assert_failed(parser.parse("1,200"))
+        assert parser.describe() == "whole number"
+        assert "thousands" in IntParser().describe()
+
+    def test_dtype_and_canonical(self):
+        parser = IntParser()
+        assert parser.dtype() == pl.Int64()
+        assert parser.to_canonical(1200) == "1200"
+        assert parser.from_canonical("1200") == 1200
+
+
+class TestFloatParser:
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("1234.5", 1234.5),
+            ("$1,234.50", 1234.5),
+            ("-$5", -5.0),
+            ("12 $", 12.0),
+            (".5", 0.5),
+            ("1e3", 1000.0),
+        ],
+    )
+    def test_ok(self, raw, value):
+        assert_ok(FloatParser().parse(raw), value)
+
+    def test_currency_words(self):
+        parser = FloatParser(currency_symbols=("$", "USD"))
+        assert_ok(parser.parse("USD 980"), 980.0)
+        assert_ok(parser.parse("980 usd"), 980.0)
+
+    @pytest.mark.parametrize("raw", ["1.050,00", "abc", "1,23.4", "€5", "nan"])
+    def test_failed(self, raw):
+        assert_failed(FloatParser().parse(raw))
+
+    def test_percent(self):
+        parser = FloatParser(allow_percent=True)
+        assert_ok(parser.parse("12.5%"), 0.125)
+        assert_ok(parser.parse("1,000 %"), 10.0)
+        assert_failed(FloatParser().parse("12.5%"))
+        assert "percent" in parser.describe()
+
+    def test_no_thousands_sep(self):
+        parser = FloatParser(allow_thousands_sep=False, currency_symbols=())
+        assert_failed(parser.parse("1,234.5"))
+        assert parser.describe() == "decimal number"
+
+    def test_dtype_and_canonical(self):
+        parser = FloatParser()
+        assert parser.dtype() == pl.Float64()
+        assert parser.to_canonical(1234.5) == "1234.5"
+        assert parser.to_canonical(3) == "3.0"
+        assert parser.from_canonical("1234.5") == 1234.5
+
+
+class TestBoolParser:
+    @pytest.mark.parametrize(
+        "raw, value", [("Yes", True), ("1", True), ("n", False), ("FALSE", False)]
+    )
+    def test_ok(self, raw, value):
+        assert_ok(BoolParser().parse(raw), value)
+
+    def test_failed(self):
+        assert_failed(BoolParser().parse("maybe"))
+
+    def test_overlap_rejected(self):
+        with pytest.raises(ValidationError):
+            BoolParser(true_tokens=("y",), false_tokens=("Y",))
+
+    def test_describe_dtype_canonical(self):
+        parser = BoolParser()
+        assert "true: true" in parser.describe()
+        assert parser.dtype() == pl.Boolean()
+        assert parser.to_canonical(True) == "true"
+        assert parser.to_canonical(False) == "false"
+        assert parser.from_canonical("true") is True
+        assert parser.from_canonical("false") is False
+
+
+class TestDateParser:
+    parser = DateParser(formats=("%Y-%m-%d", "%m/%d/%Y", "%d-%b-%Y"))
+
+    @pytest.mark.parametrize("raw", ["2026-10-05", "10/05/2026", "05-Oct-2026"])
+    def test_ok(self, raw):
+        assert_ok(self.parser.parse(raw), datetime.date(2026, 10, 5))
+
+    def test_first_format_wins(self):
+        parser = DateParser(formats=("%m/%d/%Y", "%d/%m/%Y"))
+        assert_ok(parser.parse("03/04/2026"), datetime.date(2026, 3, 4))
+
+    @pytest.mark.parametrize("raw", ["2026.10.05", "2026-13-01", "yesterday"])
+    def test_failed(self, raw):
+        assert_failed(self.parser.parse(raw))
+
+    def test_formats_required(self):
+        with pytest.raises(ValidationError):
+            DateParser(formats=())
+
+    def test_describe_dtype_canonical(self):
+        assert "%m/%d/%Y" in self.parser.describe()
+        assert self.parser.dtype() == pl.Date()
+        value = datetime.date(2026, 10, 5)
+        assert self.parser.to_canonical(value) == "2026-10-05"
+        assert self.parser.from_canonical("2026-10-05") == value
+
+
+class TestDatetimeParser:
+    def test_naive(self):
+        parser = DatetimeParser(formats=("%Y-%m-%d %H:%M",))
+        assert_ok(
+            parser.parse("2026-10-05 14:30"), datetime.datetime(2026, 10, 5, 14, 30)
+        )
+        assert_failed(parser.parse("2026-10-05"))
+        assert parser.dtype() == pl.Datetime("us")
+        assert "timezone" not in parser.describe()
+
+    def test_aware_without_timezone_fails(self):
+        parser = DatetimeParser(formats=("%Y-%m-%dT%H:%M:%S%z",))
+        assert_failed(parser.parse("2026-10-05T14:30:00+0000"))
+
+    def test_timezone(self):
+        parser = DatetimeParser(
+            formats=("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S%z"),
+            timezone="America/New_York",
+        )
+        zone = zoneinfo.ZoneInfo("America/New_York")
+        naive = parser.parse("2026-10-05 14:30")
+        assert_ok(naive, datetime.datetime(2026, 10, 5, 14, 30, tzinfo=zone))
+        aware = parser.parse("2026-10-05T18:30:00+0000")
+        assert aware.value == datetime.datetime(2026, 10, 5, 14, 30, tzinfo=zone)
+        assert aware.value.tzinfo == zone
+        assert "America/New_York" in parser.describe()
+        assert parser.dtype() == pl.Datetime("us", time_zone="America/New_York")
+
+    def test_unknown_timezone(self):
+        with pytest.raises(ValidationError):
+            DatetimeParser(formats=("%Y",), timezone="Mars/Olympus")
+
+    def test_canonical_round_trip(self):
+        parser = DatetimeParser(formats=("%Y-%m-%d %H:%M",), timezone="UTC")
+        value = parser.parse("2026-10-05 14:30").value
+        text = parser.to_canonical(value)
+        assert text == "2026-10-05T14:30:00+00:00"
+        assert parser.from_canonical(text) == value
+
+
+class TestEnumParser:
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("done", "COMPLETED"),  # value_map
+            ("  VOID ", "CANCELLED"),  # value_map, case and whitespace
+            ("completed", "COMPLETED"),  # standard value
+            ("Order shipped to store", "COMPLETED"),  # keyword
+            ("customer cancelled the order", "CANCELLED"),
+            ("Returned (damaged cases)", "RETURNED"),
+            ("refund issued", "RETURNED"),
+            ("订单已取消", "CANCELLED"),  # non-ASCII substring
+        ],
+    )
+    def test_ok(self, raw, value):
+        assert_ok(STATUS_PARSER.parse(raw), value)
+
+    def test_no_match(self):
+        result = STATUS_PARSER.parse("awaiting payment")
+        assert_failed(result)
+        assert "not a recognized value" in result.error
+
+    def test_conflicting_keywords(self):
+        result = STATUS_PARSER.parse("shipped, then returned by customer")
+        assert_failed(result)
+        assert "COMPLETED, RETURNED" in result.error
+
+    def test_keyword_is_token_not_substring(self):
+        # "refunded" contains "refund" as a substring but not as a token
+        assert_failed(STATUS_PARSER.parse("refunded"))
+
+    def test_empty_keyword_never_matches(self):
+        parser = EnumParser(values=("A",), keyword_map={"!!": "A"})
+        assert_failed(parser.parse("anything"))
+
+    def test_unknown_target_rejected(self):
+        with pytest.raises(ValidationError):
+            EnumParser(values=("A",), value_map={"x": "B"})
+        with pytest.raises(ValidationError):
+            EnumParser(values=("A",), keyword_map={"x": "B"})
+
+    def test_describe_dtype_canonical(self):
+        assert "COMPLETED, CANCELLED, RETURNED" in STATUS_PARSER.describe()
+        assert STATUS_PARSER.dtype() == pl.Enum(["COMPLETED", "CANCELLED", "RETURNED"])
+        assert STATUS_PARSER.to_canonical("RETURNED") == "RETURNED"
+        assert STATUS_PARSER.from_canonical("RETURNED") == "RETURNED"
+
+
+def test_any_parser_discriminator():
+    adapter = TypeAdapter(AnyParser)
+    parser = adapter.validate_python({"kind": "date", "formats": ["%Y-%m-%d"]})
+    assert isinstance(parser, DateParser)
+    dumped = adapter.dump_python(STATUS_PARSER)
+    assert isinstance(adapter.validate_python(dumped), EnumParser)
+
+
+@pytest.mark.parametrize(
+    "raw", ["9223372036854775808", "-9223372036854775809", "9" * 5000]
+)
+def test_int_outside_int64_is_a_failure(raw):
+    """Such a value would otherwise crash the executor when it builds the Typed Table."""
+    result = IntParser().parse(raw)
+    assert result.ok is False
+    assert "64-bit" in result.error
+
+
+def test_int64_bounds_are_accepted():
+    assert IntParser().parse("9223372036854775807").value == 2**63 - 1

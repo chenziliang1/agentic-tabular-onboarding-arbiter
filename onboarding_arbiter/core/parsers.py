@@ -1,0 +1,571 @@
+"""
+Value parsers: turn one raw string cell into a typed value, or explain why not.
+
+Each parser is a configurable, immutable pydantic model. Its configuration holds
+the business-specific tolerance for dirty values (thousands separators, currency
+symbols, date formats, enum spellings), so the configuration itself is data that
+can be serialized and shown to the agent.
+
+Every parser also defines one canonical string format for its type, used by the
+Normalized Table, and converts losslessly between that format and the typed value.
+
+Entry point: :class:`BaseParser` (the shared contract: :meth:`BaseParser.parse`
+never raises and returns a :class:`ParseResult`), and :data:`AnyParser`, the
+union a :class:`~.field_spec.FieldSpec` holds.
+"""
+
+from __future__ import annotations
+
+import datetime
+import re
+import typing as T
+import zoneinfo
+
+import polars as pl
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+#: Strings treated as an empty cell, compared after stripping and lowercasing.
+DEFAULT_NULL_TOKENS: tuple[str, ...] = ("", "n/a", "na", "null", "none", "-")
+
+#: Range of the Typed Table's integer type.
+INT64_MIN = -(2**63)
+INT64_MAX = 2**63 - 1
+#: Longest digit string worth converting, leading zeros included.
+MAX_INT_DIGITS = 100
+
+_ASCII_TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
+_INT_PLAIN_PATTERN = re.compile(r"^[+-]?\d+$")
+_INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?\d{1,3}(,\d{3})+$")
+_FLOAT_PLAIN_PATTERN = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
+_FLOAT_THOUSANDS_PATTERN = re.compile(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$")
+
+
+def _normalize_text(text: str) -> str:
+    """
+    Lowercase and collapse runs of whitespace into one space.
+    """
+    return " ".join(text.lower().split())
+
+
+def _ascii_tokens(text: str) -> list[str]:
+    """
+    Split lowercased text into ASCII alphanumeric tokens.
+    """
+    return _ASCII_TOKEN_PATTERN.findall(text.lower())
+
+
+def contains_token_run(tokens: list[str], run: list[str]) -> bool:
+    """
+    Whether ``run`` appears in ``tokens`` as a contiguous subsequence.
+    """
+    if not run:
+        return False
+    size = len(run)
+    for start in range(len(tokens) - size + 1):
+        if tokens[start : start + size] == run:
+            return True
+    return False
+
+
+class ParseResult(BaseModel):
+    """
+    The outcome of parsing one raw cell. Parsers never raise; they return this.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # fmt: off
+    ok: bool = Field()  #: True when the cell is a valid value or a recognized null.
+    value: T.Any = Field(default=None)  #: The typed value; None when null or failed.
+    is_null: bool = Field(default=False)  #: True when the raw cell is recognized as empty.
+    error: str | None = Field(default=None)  #: Why parsing failed, for the agent and humans.
+    # fmt: on
+
+    @classmethod
+    def success(cls, value: T.Any) -> ParseResult:
+        """
+        A successfully parsed value.
+        """
+        return cls(ok=True, value=value)
+
+    @classmethod
+    def null(cls) -> ParseResult:
+        """
+        A recognized empty cell.
+        """
+        return cls(ok=True, is_null=True)
+
+    @classmethod
+    def failure(cls, error: str) -> ParseResult:
+        """
+        A cell that is not empty but cannot be parsed.
+        """
+        return cls(ok=False, error=error)
+
+
+class BaseParser(BaseModel):
+    """
+    The shared contract of all value parsers.
+
+    :meth:`parse` handles nulls the same way for every parser: ``None``, a
+    whitespace-only string, or any of :attr:`null_tokens` (case-insensitive,
+    after stripping) is a null. Every other value goes to the subclass.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # fmt: off
+    kind: str = Field()  #: Discriminator of the parser type.
+    null_tokens: tuple[str, ...] = Field(default=DEFAULT_NULL_TOKENS)  #: Raw strings treated as null.
+    # fmt: on
+
+    def parse(self, raw: str | None) -> ParseResult:
+        """
+        Parse one raw cell. Never raises.
+        """
+        if raw is None:
+            return ParseResult.null()
+        text = raw.strip()
+        if text == "":
+            return ParseResult.null()
+        null_tokens = {token.strip().lower() for token in self.null_tokens}
+        if text.lower() in null_tokens:
+            return ParseResult.null()
+        return self._parse_text(text)
+
+    def _parse_text(self, text: str) -> ParseResult:
+        raise NotImplementedError
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts, shown to the agent.
+        """
+        raise NotImplementedError
+
+    def dtype(self) -> pl.DataType:
+        """
+        The polars type of this field in the Typed Table.
+        """
+        raise NotImplementedError
+
+    def to_canonical(self, value: T.Any) -> str | None:
+        """
+        Convert a typed value to its canonical string (Typed to Normalized Table).
+        """
+        if value is None:
+            return None
+        return self._to_canonical(value)
+
+    def from_canonical(self, text: str | None) -> T.Any:
+        """
+        Convert a canonical string back to the typed value (Normalized to Typed Table).
+        """
+        if text is None:
+            return None
+        return self._from_canonical(text)
+
+    def _to_canonical(self, value: T.Any) -> str:
+        return str(value)
+
+    def _from_canonical(self, text: str) -> T.Any:
+        return text
+
+
+class StrParser(BaseParser):
+    """
+    Free text. Strips surrounding whitespace; optionally requires a full regex match.
+    """
+
+    # fmt: off
+    kind: T.Literal["str"] = Field(default="str")  #: Discriminator.
+    regex: str | None = Field(default=None)  #: If set, the stripped value must fully match it.
+    # fmt: on
+
+    def _parse_text(self, text: str) -> ParseResult:
+        if self.regex is not None and re.fullmatch(self.regex, text) is None:
+            return ParseResult.failure(f"does not match the pattern {self.regex!r}")
+        return ParseResult.success(text)
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts.
+        """
+        if self.regex is None:
+            return "text"
+        return f"text matching the regex {self.regex!r}"
+
+    def dtype(self) -> pl.DataType:
+        """
+        Always ``pl.String``.
+        """
+        return pl.String()
+
+
+class IntParser(BaseParser):
+    """
+    A whole number. ``12.0`` is rejected rather than silently truncated.
+    """
+
+    # fmt: off
+    kind: T.Literal["int"] = Field(default="int")  #: Discriminator.
+    allow_thousands_sep: bool = Field(default=True)  #: Accept ``1,200``.
+    # fmt: on
+
+    def _parse_text(self, text: str) -> ParseResult:
+        digits = None
+        if _INT_PLAIN_PATTERN.match(text):
+            digits = text
+        elif self.allow_thousands_sep and _INT_THOUSANDS_PATTERN.match(text):
+            digits = text.replace(",", "")
+        if digits is None:
+            return ParseResult.failure(f"{text!r} is not a whole number")
+        # Compare lengths first: int() itself refuses absurdly long strings.
+        if len(digits) > MAX_INT_DIGITS or not INT64_MIN <= int(digits) <= INT64_MAX:
+            return ParseResult.failure(f"{text!r} is too large for a 64-bit integer")
+        return ParseResult.success(int(digits))
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts.
+        """
+        if self.allow_thousands_sep:
+            return "whole number, thousands separators allowed (1,200)"
+        return "whole number"
+
+    def dtype(self) -> pl.DataType:
+        """
+        Always ``pl.Int64``.
+        """
+        return pl.Int64()
+
+    def _from_canonical(self, text: str) -> int:
+        return int(text)
+
+
+class FloatParser(BaseParser):
+    """
+    A decimal number, optionally with thousands separators, a currency symbol,
+    or a trailing percent sign (divided by 100).
+    """
+
+    # fmt: off
+    kind: T.Literal["float"] = Field(default="float")  #: Discriminator.
+    allow_thousands_sep: bool = Field(default=True)  #: Accept ``1,234.50``.
+    currency_symbols: tuple[str, ...] = Field(default=("$",))  #: Stripped from either end, case-insensitive.
+    allow_percent: bool = Field(default=False)  #: Accept ``12.5%`` as 0.125.
+    # fmt: on
+
+    def _strip_currency(self, text: str) -> str:
+        sign = ""
+        if text[:1] in ("+", "-"):
+            sign = text[:1]
+            text = text[1:].strip()
+        lower = text.lower()
+        for symbol in self.currency_symbols:
+            symbol_lower = symbol.lower()
+            if lower.startswith(symbol_lower):
+                text = text[len(symbol) :].strip()
+                break
+            if lower.endswith(symbol_lower):
+                text = text[: len(text) - len(symbol)].strip()
+                break
+        return sign + text
+
+    def _parse_text(self, text: str) -> ParseResult:
+        body = self._strip_currency(text)
+        scale = 1.0
+        if self.allow_percent and body.endswith("%"):
+            body = body[:-1].strip()
+            scale = 0.01
+        if _FLOAT_PLAIN_PATTERN.match(body):
+            return ParseResult.success(float(body) * scale)
+        if self.allow_thousands_sep and _FLOAT_THOUSANDS_PATTERN.match(body):
+            return ParseResult.success(float(body.replace(",", "")) * scale)
+        return ParseResult.failure(f"{text!r} is not a number")
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts.
+        """
+        parts = ["decimal number"]
+        if self.allow_thousands_sep:
+            parts.append("thousands separators allowed")
+        if self.currency_symbols:
+            symbols = ", ".join(self.currency_symbols)
+            parts.append(f"currency symbols allowed ({symbols})")
+        if self.allow_percent:
+            parts.append("percent allowed")
+        return ", ".join(parts)
+
+    def dtype(self) -> pl.DataType:
+        """
+        Always ``pl.Float64``.
+        """
+        return pl.Float64()
+
+    def _to_canonical(self, value: float) -> str:
+        return repr(float(value))
+
+    def _from_canonical(self, text: str) -> float:
+        return float(text)
+
+
+class BoolParser(BaseParser):
+    """
+    A boolean, recognized by case-insensitive token lists.
+    """
+
+    # fmt: off
+    kind: T.Literal["bool"] = Field(default="bool")  #: Discriminator.
+    true_tokens: tuple[str, ...] = Field(default=("true", "yes", "y", "1"))  #: Spellings of True.
+    false_tokens: tuple[str, ...] = Field(default=("false", "no", "n", "0"))  #: Spellings of False.
+    # fmt: on
+
+    @model_validator(mode="after")
+    def _check_tokens(self) -> BoolParser:
+        true_set = {token.lower() for token in self.true_tokens}
+        false_set = {token.lower() for token in self.false_tokens}
+        overlap = true_set & false_set
+        if overlap:
+            raise ValueError(f"tokens are both true and false: {sorted(overlap)}")
+        return self
+
+    def _parse_text(self, text: str) -> ParseResult:
+        lower = text.lower()
+        if lower in {token.lower() for token in self.true_tokens}:
+            return ParseResult.success(True)
+        if lower in {token.lower() for token in self.false_tokens}:
+            return ParseResult.success(False)
+        return ParseResult.failure(f"{text!r} is not a recognized boolean")
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts.
+        """
+        true_text = ", ".join(self.true_tokens)
+        false_text = ", ".join(self.false_tokens)
+        return f"boolean, true: {true_text}; false: {false_text}"
+
+    def dtype(self) -> pl.DataType:
+        """
+        Always ``pl.Boolean``.
+        """
+        return pl.Boolean()
+
+    def _to_canonical(self, value: bool) -> str:
+        if value:
+            return "true"
+        return "false"
+
+    def _from_canonical(self, text: str) -> bool:
+        return text == "true"
+
+
+class DateParser(BaseParser):
+    """
+    A calendar date. Formats are tried in order and the first match wins, so the
+    order is how the schema author resolves ambiguity such as ``03/04/2026``.
+    """
+
+    # fmt: off
+    kind: T.Literal["date"] = Field(default="date")  #: Discriminator.
+    formats: tuple[str, ...] = Field(min_length=1)  #: ``strptime`` formats, tried in order.
+    # fmt: on
+
+    def _parse_text(self, text: str) -> ParseResult:
+        for fmt in self.formats:
+            try:
+                parsed = datetime.datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+            return ParseResult.success(parsed.date())
+        formats = ", ".join(self.formats)
+        return ParseResult.failure(
+            f"{text!r} matches none of the date formats: {formats}"
+        )
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts.
+        """
+        formats = ", ".join(self.formats)
+        return f"date, formats tried in order: {formats}"
+
+    def dtype(self) -> pl.DataType:
+        """
+        Always ``pl.Date``.
+        """
+        return pl.Date()
+
+    def _to_canonical(self, value: datetime.date) -> str:
+        return value.isoformat()
+
+    def _from_canonical(self, text: str) -> datetime.date:
+        return datetime.date.fromisoformat(text)
+
+
+class DatetimeParser(BaseParser):
+    """
+    A timestamp. Without :attr:`timezone`, values must be naive; with it, naive
+    values are read in that timezone and aware values are converted to it.
+    """
+
+    # fmt: off
+    kind: T.Literal["datetime"] = Field(default="datetime")  #: Discriminator.
+    formats: tuple[str, ...] = Field(min_length=1)  #: ``strptime`` formats, tried in order.
+    timezone: str | None = Field(default=None)  #: IANA timezone name, such as ``America/New_York``.
+    # fmt: on
+
+    @model_validator(mode="after")
+    def _check_timezone(self) -> DatetimeParser:
+        if self.timezone is not None:
+            try:
+                zoneinfo.ZoneInfo(self.timezone)
+            except zoneinfo.ZoneInfoNotFoundError as e:
+                raise ValueError(f"unknown timezone {self.timezone!r}") from e
+        return self
+
+    def _parse_text(self, text: str) -> ParseResult:
+        for fmt in self.formats:
+            try:
+                parsed = datetime.datetime.strptime(text, fmt)
+            except ValueError:
+                continue
+            return self._apply_timezone(text, parsed)
+        formats = ", ".join(self.formats)
+        return ParseResult.failure(
+            f"{text!r} matches none of the datetime formats: {formats}"
+        )
+
+    def _apply_timezone(self, text: str, parsed: datetime.datetime) -> ParseResult:
+        if self.timezone is None:
+            if parsed.tzinfo is not None:
+                return ParseResult.failure(
+                    f"{text!r} has a timezone offset, but the field has no timezone"
+                )
+            return ParseResult.success(parsed)
+        zone = zoneinfo.ZoneInfo(self.timezone)
+        if parsed.tzinfo is None:
+            return ParseResult.success(parsed.replace(tzinfo=zone))
+        return ParseResult.success(parsed.astimezone(zone))
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts.
+        """
+        formats = ", ".join(self.formats)
+        text = f"datetime, formats tried in order: {formats}"
+        if self.timezone is not None:
+            text = f"{text}; timezone {self.timezone}"
+        return text
+
+    def dtype(self) -> pl.DataType:
+        """
+        ``pl.Datetime`` in microseconds, with :attr:`timezone` if set.
+        """
+        return pl.Datetime("us", time_zone=self.timezone)
+
+    def _to_canonical(self, value: datetime.datetime) -> str:
+        return value.isoformat()
+
+    def _from_canonical(self, text: str) -> datetime.datetime:
+        return datetime.datetime.fromisoformat(text)
+
+
+class EnumParser(BaseParser):
+    """
+    One of a fixed set of standard values. A raw value is resolved by the first
+    rule that matches:
+
+    1. the whole value is a key of :attr:`value_map`;
+    2. the whole value is a standard value;
+    3. the keywords of :attr:`keyword_map` found in the value all point to one
+       standard value. Finding none, or finding keywords of different standard
+       values, is a failure.
+
+    Matching ignores case and surrounding whitespace. An ASCII keyword must
+    appear as a contiguous run of tokens; any other keyword (such as Chinese)
+    as a substring. Keyword matching does not understand negation, so a phrase
+    like "not shipped yet" belongs in :attr:`value_map`.
+    """
+
+    # fmt: off
+    kind: T.Literal["enum"] = Field(default="enum")  #: Discriminator.
+    values: tuple[str, ...] = Field(min_length=1)  #: The standard values.
+    value_map: dict[str, str] = Field(default_factory=dict)  #: Whole raw value to standard value.
+    keyword_map: dict[str, str] = Field(default_factory=dict)  #: Keyword in a phrase to standard value.
+    # fmt: on
+
+    @model_validator(mode="after")
+    def _check_targets(self) -> EnumParser:
+        allowed = set(self.values)
+        targets = set(self.value_map.values()) | set(self.keyword_map.values())
+        unknown = targets - allowed
+        if unknown:
+            raise ValueError(
+                f"maps to values that are not standard values: {sorted(unknown)}"
+            )
+        return self
+
+    def _match_keywords(self, text: str) -> set[str]:
+        normalized = _normalize_text(text)
+        tokens = _ascii_tokens(normalized)
+        matched: set[str] = set()
+        for keyword, standard in self.keyword_map.items():
+            keyword_normalized = _normalize_text(keyword)
+            if keyword_normalized.isascii():
+                hit = contains_token_run(tokens, _ascii_tokens(keyword_normalized))
+            else:
+                hit = keyword_normalized in normalized
+            if hit:
+                matched.add(standard)
+        return matched
+
+    def _parse_text(self, text: str) -> ParseResult:
+        normalized = _normalize_text(text)
+        value_map = {
+            _normalize_text(key): standard for key, standard in self.value_map.items()
+        }
+        if normalized in value_map:
+            return ParseResult.success(value_map[normalized])
+        for standard in self.values:
+            if normalized == _normalize_text(standard):
+                return ParseResult.success(standard)
+        matched = self._match_keywords(text)
+        if len(matched) == 1:
+            return ParseResult.success(matched.pop())
+        accepted = ", ".join(self.values)
+        if not matched:
+            return ParseResult.failure(
+                f"{text!r} is not a recognized value; accepted: {accepted}"
+            )
+        conflict = ", ".join(sorted(matched))
+        return ParseResult.failure(
+            f"{text!r} matches more than one value ({conflict}); accepted: {accepted}"
+        )
+
+    def describe(self) -> str:
+        """
+        One line describing what this parser accepts.
+        """
+        values = ", ".join(self.values)
+        return f"one of: {values}; common spellings and phrases are mapped to these"
+
+    def dtype(self) -> pl.DataType:
+        """
+        ``pl.Enum`` over :attr:`values`.
+        """
+        return pl.Enum(list(self.values))
+
+
+#: Any concrete parser, discriminated by its ``kind`` field.
+AnyParser = T.Annotated[
+    StrParser
+    | IntParser
+    | FloatParser
+    | BoolParser
+    | DateParser
+    | DatetimeParser
+    | EnumParser,
+    Field(discriminator="kind"),
+]
