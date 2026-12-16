@@ -1,3 +1,4 @@
+import json
 import types
 import typing as T
 
@@ -530,7 +531,8 @@ def test_tool_call_log_sees_errors_and_caps_results(session):
 
     def script(turn):
         if turn.number == 1:
-            wide = "SELECT hex(zeroblob(5000)) AS x"
+            wide = """WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n
+                LIMIT 50) SELECT hex(zeroblob(100)) AS x FROM n"""
             return [
                 call("probe_field", column="?", field_name="note"),
                 call("run_sql", query=wide),
@@ -579,3 +581,30 @@ def test_try_ask_reports_any_failure(session):
     assert answer is None
     assert run.stop_reason == "exception"
     assert "down" in run.error
+
+
+def test_long_cells_are_cut_for_the_agent_only(tmp_path):
+    """One huge cell would otherwise fill the context of every agent."""
+    huge = "x" * 500_000
+    fields = make_fields(order_id_spec(), quantity_spec(), note_spec())
+    raw_table = write_table(tmp_path, f"ID\tQty\tMemo\nA1\t{huge}\t{huge}\n")
+    context = build_mapping_context(fields, raw_table)
+    assert len(context.model_dump_json()) < 5_000
+    with Workspace(raw_table) as workspace:
+        tools = OnboardingSession(fields, raw_table, workspace)
+        results = [
+            tools.run_sql(query='SELECT "Memo" FROM raw'),
+            tools.get_column_values(column="Memo"),
+            tools.get_column_values(
+                column="Qty", field_name="quantity", only_failed=True
+            ),
+            tools.probe_field(column="Qty", field_name="quantity"),
+            tools.compare_columns(column_a="Memo", column_b="Qty", field_name="note"),
+        ]
+        rest = tools.run_sql(query='SELECT substr("Memo", 400, 5) FROM raw')
+    for result in results:
+        text = json.dumps(result, ensure_ascii=False)
+        assert "[500000 characters in all]" in text
+        assert len(text) < 3_000
+    assert rest["rows"] == [["xxxxx"]]
+    assert len(raw_table.df["Memo"][0]) == 500_000

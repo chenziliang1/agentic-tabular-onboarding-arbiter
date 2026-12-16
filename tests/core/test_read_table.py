@@ -10,6 +10,7 @@ from onboarding_arbiter.core.read_table import (
     detect_file_format,
     read_table,
 )
+from onboarding_arbiter.core.workspace import Workspace
 
 
 def write(path: Path, text: str) -> Path:
@@ -66,9 +67,32 @@ class TestReadTable:
     def test_duplicate_and_blank_headers(self, tmp_path):
         path = write(tmp_path / "a.tsv", "Date\tdate\tDate\t\t_row_no\n1\t2\t3\t4\t5\n")
         table = read_table(path)
-        assert table.columns == ["Date", "date", "Date__2", "column_4", "_row_no__2"]
-        assert table.renamed_columns == {"Date__2": "Date", "_row_no__2": "_row_no"}
+        # SQLite cannot hold two columns that differ only in letter case.
+        assert table.columns == [
+            "Date",
+            "date__2",
+            "Date__3",
+            "column_4",
+            "_row_no__2",
+        ]
+        assert table.renamed_columns == {
+            "date__2": "date",
+            "Date__3": "Date",
+            "_row_no__2": "_row_no",
+        }
         assert table.df["_row_no__2"].to_list() == ["5"]
+
+    def test_every_header_fits_the_workspace(self, tmp_path):
+        text = "ID,id,_ROW_NO,a\x00b,É,é\n1,2,3,4,5,6\n"
+        table = read_table(write(tmp_path / "a.csv", text))
+        assert table.columns[3] == "ab"
+        with Workspace(table) as workspace:
+            assert len(workspace.query("SELECT * FROM raw").columns) == 7
+
+    def test_too_many_columns(self, tmp_path):
+        path = write(tmp_path / "a.tsv", "\t".join(f"c{n}" for n in range(2000)))
+        with pytest.raises(ValueError, match="2000 columns"):
+            read_table(path)
 
     def test_header_only(self, tmp_path):
         table = read_table(write(tmp_path / "a.tsv", "a\tb\n"))

@@ -265,10 +265,8 @@ def _check_rejected_columns(
             suggestion=f"Write every {spec.display_name} value in one accepted format: {spec.parser.describe()}.",
         )
     for column in raw_table.columns:
-        if (
-            column == mapping.source_column
-            or match_name(spec, column, fuzzy_threshold)[0] != 1
-        ):
+        header = raw_table.renamed_columns.get(column, column)
+        if column == source or match_name(spec, header, fuzzy_threshold)[0] != 1:
             continue
         evidence = compute_evidence(spec, raw_table, column, fuzzy_threshold)
         if evidence.null_rate < 1.0 and evidence.parse_rate < min_parse_rate:

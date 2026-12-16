@@ -21,7 +21,7 @@ from pydantic import BaseModel, Field
 
 from .field_spec import FieldSpec, compact_name, iter_field_specs, tokenize_name
 from .parsers import DEFAULT_NULL_TOKENS, contains_token_run
-from .read_table import ROW_NO_COLUMN, RawTable
+from .read_table import ROW_NO_COLUMN, RawTable, clip_value
 
 #: Number of failed raw values kept as examples in the evidence.
 MAX_FAILED_EXAMPLES = 5
@@ -212,7 +212,10 @@ def compare_columns(
             outcome = "a_greater_than_b"
         counts[outcome] += 1
         if len(examples[outcome]) < MAX_COMPARE_EXAMPLES:
-            examples[outcome].append(ComparisonExample(row_no=row_no, a=raw_a, b=raw_b))
+            example = ComparisonExample(
+                row_no=row_no, a=clip_value(raw_a), b=clip_value(raw_b)
+            )
+            examples[outcome].append(example)
     return ColumnComparison(
         column_a=column_a,
         column_b=column_b,
@@ -283,7 +286,10 @@ def compute_evidence(
     distinct_rate = None
     if spec.is_distinct and non_null_count:
         distinct_rate = len(distinct_values) / non_null_count
-    name_tier, name_score = match_name(spec, column, fuzzy_threshold)
+    # A repeated header was given a suffix here; judge the name in the file, or
+    # two columns with the same exact name would look like one good match.
+    header = raw_table.renamed_columns.get(column, column)
+    name_tier, name_score = match_name(spec, header, fuzzy_threshold)
     return CandidateEvidence(
         column=column,
         name_tier=name_tier,
@@ -291,7 +297,7 @@ def compute_evidence(
         parse_rate=parse_rate,
         null_rate=null_rate,
         distinct_rate=distinct_rate,
-        failed_examples=failed,
+        failed_examples=[clip_value(raw) for raw in failed],
     )
 
 
@@ -368,8 +374,11 @@ def profile_column(
         column=column,
         null_count=len(null_indexes),
         distinct_count=len(counter),
-        top_values=counter.most_common(MAX_TOP_VALUES),
-        samples=[values[i] for i in chosen],
+        top_values=[
+            (clip_value(value), count)
+            for value, count in counter.most_common(MAX_TOP_VALUES)
+        ],
+        samples=[clip_value(values[i]) for i in chosen],
     )
 
 

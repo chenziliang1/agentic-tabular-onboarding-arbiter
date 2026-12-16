@@ -16,6 +16,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 #: Name of the source row number column added in front of every Raw Table.
 ROW_NO_COLUMN = "_row_no"
+#: Most source columns; SQLite tables hold 2000 with the row number.
+MAX_COLUMNS = 1999
+#: Longest cell value shown to an agent, in characters.
+MAX_SHOWN_CHARS = 300
 
 #: A supported source file format.
 FileFormat = T.Literal["csv", "tsv", "excel"]
@@ -97,26 +101,40 @@ def _read_grid(path: Path, file_format: FileFormat) -> pl.DataFrame:
     )
 
 
+def clip_value(text: T.Any, limit: int = MAX_SHOWN_CHARS) -> T.Any:
+    """
+    A cell value short enough to show to an agent. Text past the limit is cut
+    and its full length stated; anything else is returned as it is. Only for
+    showing: parsing and counting always use the whole value.
+    """
+    if isinstance(text, str) and len(text) > limit:
+        return f"{text[:limit]}… [{len(text)} characters in all]"
+    return text
+
+
 def _clean_header(raw_names: list[str | None]) -> tuple[list[str], dict[str, str]]:
     """
     Strip each header name, name blank headers by position, and suffix repeated
     names with ``__2``, ``__3``. The row number column name counts as taken.
+
+    Names that differ only in letter case count as repeated, because the SQL
+    workspace cannot hold both.
     """
     names: list[str] = []
     renamed: dict[str, str] = {}
-    taken = {ROW_NO_COLUMN}
+    taken = {ROW_NO_COLUMN.lower()}
     for index, raw_name in enumerate(raw_names, start=1):
-        base = (raw_name or "").strip()
+        base = (raw_name or "").replace("\x00", "").strip()
         if base == "":
             base = f"column_{index}"
         name = base
         counter = 1
-        while name in taken:
+        while name.lower() in taken:
             counter += 1
             name = f"{base}__{counter}"
         if name != base:
             renamed[name] = base
-        taken.add(name)
+        taken.add(name.lower())
         names.append(name)
     return names, renamed
 
@@ -137,6 +155,10 @@ def read_table(
     grid = _read_grid(path, file_format)
     if grid.height == 0:
         raise ValueError(f"{path.name!r} is empty; the first row must be the header")
+    if grid.width > MAX_COLUMNS:
+        raise ValueError(
+            f"{path.name!r} has {grid.width} columns; at most {MAX_COLUMNS} are supported"
+        )
     header = grid.row(0)
     columns, renamed = _clean_header(list(header))
     body = grid.slice(1)

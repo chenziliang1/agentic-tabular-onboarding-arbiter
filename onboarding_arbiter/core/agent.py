@@ -47,7 +47,7 @@ from .mapping_plan import (
     ToolUsage,
 )
 from .plan_validation import ValidationConfig
-from .read_table import ROW_NO_COLUMN, RawTable
+from .read_table import ROW_NO_COLUMN, RawTable, clip_value
 from .templating import (
     TEMPLATES_DIR,
     describe_model,
@@ -303,12 +303,15 @@ class OnboardingSession:
         """
         Run one read-only SQLite query on the source table "raw". Every source
         column is TEXT and named exactly as in the file; quote names with
-        double quotes. "_row_no" is the row number in the file.
+        double quotes. "_row_no" is the row number in the file. Long values are
+        cut; read the rest with substr().
 
         :param query: a single SELECT statement.
         :param limit: rows to return, at most 200.
         """
-        return self.workspace.query(query, limit).model_dump()
+        result = self.workspace.query(query, limit)
+        result.rows = [[clip_value(value) for value in row] for row in result.rows]
+        return result.model_dump()
 
     @tool
     def get_column_values(
@@ -342,9 +345,11 @@ class OnboardingSession:
                 result = self.specs[field_name].parser.parse(raw)
                 if result.ok:
                     continue
-                selected.append({"row_no": row_no, "value": raw, "error": result.error})
+                error = clip_value(result.error)
+                shown = {"row_no": row_no, "value": clip_value(raw), "error": error}
+                selected.append(shown)
             else:
-                selected.append({"row_no": row_no, "value": raw})
+                selected.append({"row_no": row_no, "value": clip_value(raw)})
         return {
             "column": column,
             "total": len(selected),

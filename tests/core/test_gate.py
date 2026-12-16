@@ -166,6 +166,14 @@ class TestDisagreement:
         reports = {"order_date": said("Sent")}
         assert outcome("order_date", bad, reports) == "escalated"
 
+    @pytest.mark.parametrize("twin", ["Order Date", "order date"])
+    def test_a_repeated_header_is_no_proof(self, tmp_path, twin):
+        """The second one is renamed on reading, but the file has two."""
+        text = f"ID\tOrder Date\t{twin}\tQty\nA1\t2026-10-01\t2026-10-02\t1\n"
+        twice = write_table(tmp_path, text)
+        reports = {"order_date": said("Order Date", "ambiguous")}
+        assert outcome("order_date", twice, reports) == "escalated"
+
     def test_two_exact_names_are_no_proof(self, tmp_path):
         text = "ID\tOrder Date\tOrder_Date\tSent\tQty\nA1\t2026-10-01\t2026-10-02\t2026-10-03\t1\n"
         twice = write_table(tmp_path, text)
