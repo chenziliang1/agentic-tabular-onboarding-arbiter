@@ -1,0 +1,154 @@
+"""
+Mapping Plan: the only thing the mapping step produces. It records which source
+column each target field comes from, plus the issues nobody could settle.
+
+Also holds what travels with a plan: :class:`IssueEvidence`, the facts code
+attaches to an issue, and :class:`AgentRun`, the cost of the agent run that
+produced the plan, kept apart from the plan in a :class:`MappingOutcome`.
+
+Entry point: :class:`MappingPlan`. Plan validation lives in
+:mod:`.plan_validation`.
+"""
+
+from __future__ import annotations
+
+import typing as T
+
+from pydantic import BaseModel, Field
+
+from .candidates import CandidateEvidence, ColumnComparison
+
+#: Why a field could not be resolved. The agent raises every kind except
+#: invalid_plan, which only plan validation raises.
+IssueKind = T.Literal[
+    "no_candidate",
+    "ambiguous",
+    "bad_values",
+    "duplicate_identifier",
+    "invalid_plan",
+    "other",
+]
+
+
+class IssueEvidence(BaseModel):
+    """
+    Facts computed by code from the data, attached to an issue so a person can
+    decide without opening the file. Never written by the agent.
+    """
+
+    # fmt: off
+    columns: list[CandidateEvidence] = Field(default_factory=list)  #: Evidence of each column involved, or of every column when none fits.
+    comparisons: list[ColumnComparison] = Field(default_factory=list)  #: Row-by-row comparisons of the columns involved.
+    sample_columns: list[str] = Field(default_factory=list)  #: Header of sample_rows: the row number column, then source columns.
+    sample_rows: list[list[str | int | None]] = Field(default_factory=list)  #: Raw rows showing the problem.
+    duplicate_values: dict[str, list[int]] = Field(default_factory=dict)  #: Repeated identifier value to its row numbers.
+    # fmt: on
+
+
+class ColumnMapping(BaseModel):
+    """
+    One target field and the source column it comes from.
+    """
+
+    # fmt: off
+    field_name: str = Field()  #: The target field.
+    source_column: str | None = Field()  #: The source column; None means an optional field has no column.
+    confidence: float = Field(ge=0.0, le=1.0)  #: How sure the mapping step is; below the review threshold, validation turns it into an issue.
+    rationale: str = Field()  #: The evidence behind the choice: name tier, parse rate, sample values.
+    # fmt: on
+
+
+class MappingIssue(BaseModel):
+    """
+    One point that needs a person: raised by the agent, or added by plan
+    validation when it overrules the agent.
+    """
+
+    # fmt: off
+    field_name: str | None = Field()  #: The field concerned, or None when the issue spans fields.
+    kind: IssueKind = Field()  #: Category of the problem.
+    candidates: list[str] = Field(default_factory=list)  #: Source columns involved.
+    message: str = Field()  #: Why it could not be decided.
+    suggestion: str = Field(default="")  #: What the data provider should change.
+    evidence: IssueEvidence | None = Field(default=None)  #: Facts from the data, attached by code after validation.
+    # fmt: on
+
+
+class MappingPlan(BaseModel):
+    """
+    Decided mappings plus open issues. Only a plan without issues is executed.
+    A field may appear both as a mapping and in an issue; the issue wins, and
+    the mapping is kept so a person can see what the agent leaned towards.
+    """
+
+    # fmt: off
+    mappings: list[ColumnMapping] = Field(default_factory=list)  #: Decided mappings, kept even when there are issues.
+    issues: list[MappingIssue] = Field(default_factory=list)  #: Open issues; empty means the plan can be executed.
+    # fmt: on
+
+    @property
+    def is_resolved(self) -> bool:
+        """
+        True when there are no issues.
+        """
+        return not self.issues
+
+    def get_mapping(self, field_name: str) -> ColumnMapping | None:
+        """
+        The mapping of one field, or None.
+        """
+        for mapping in self.mappings:
+            if mapping.field_name == field_name:
+                return mapping
+        return None
+
+
+class ToolUsage(BaseModel):
+    """
+    How the agent used one tool during a run.
+    """
+
+    # fmt: off
+    name: str = Field()  #: Tool name.
+    calls: int = Field(default=0)  #: Times the tool was called.
+    errors: int = Field(default=0)  #: Calls that failed.
+    seconds: float = Field(default=0.0)  #: Total time spent in the tool.
+    # fmt: on
+
+
+class AgentRun(BaseModel):
+    """
+    The cost and course of one Mapping Agent run: tokens, turns, time, and tool
+    use. Kept apart from the Mapping Plan, which is about the data, not the run.
+    """
+
+    # fmt: off
+    model_id: str | None = Field(default=None)  #: Model that ran, when known.
+    stop_reason: str = Field(default="")  #: Why the agent stopped, such as end_turn or limit_turns.
+    turns: int = Field(default=0)  #: Model turns (event loop cycles).
+    input_tokens: int = Field(default=0)  #: Tokens sent to the model, summed over turns.
+    output_tokens: int = Field(default=0)  #: Tokens the model generated.
+    total_tokens: int = Field(default=0)  #: Input plus output tokens, cached ones included.
+    seconds: float = Field(default=0.0)  #: Wall time of all turns.
+    tools: list[ToolUsage] = Field(default_factory=list)  #: Use of each tool that was called.
+    error: str | None = Field(default=None)  #: What went wrong, when the run ended without an answer.
+    # fmt: on
+
+    @property
+    def tool_calls(self) -> int:
+        """
+        Tool calls across all tools.
+        """
+        return sum(tool.calls for tool in self.tools)
+
+
+class MappingOutcome(BaseModel):
+    """
+    What a Mapping Step returns: the plan, and how the agent got there when an
+    agent made it.
+    """
+
+    # fmt: off
+    plan: MappingPlan = Field()  #: The plan, before validation.
+    agent_run: AgentRun | None = Field(default=None)  #: Cost and course of the agent run; None for a step without an agent.
+    # fmt: on

@@ -1,0 +1,392 @@
+import enum
+
+import pytest
+
+from onboarding_arbiter.core.candidates import (
+    RankingConfig,
+    build_mapping_context,
+)
+from onboarding_arbiter.core.field_spec import Policy
+from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
+from onboarding_arbiter.core.plan_validation import (
+    ValidationConfig,
+    attach_issue_evidence,
+    validate_plan,
+)
+from onboarding_arbiter.core.read_table import RawTable
+from tests.fixtures import (
+    make_fields,
+    mapping,
+    note_spec,
+    order_date_spec,
+    order_id_spec,
+    plan_of,
+    quantity_spec,
+    write_table,
+)
+
+FIELDS = make_fields()
+#: order_id, order_date, quantity: for the tie and rejected column checks.
+DATED_FIELDS = make_fields(order_id_spec(), order_date_spec(), quantity_spec())
+
+
+def validate(
+    field_def_enum: type[enum.Enum],
+    raw_table: RawTable,
+    plan: MappingPlan,
+    validation_config: ValidationConfig | None = None,
+    ranking_config: RankingConfig | None = None,
+) -> MappingPlan:
+    context = build_mapping_context(
+        field_def_enum, raw_table, ranking_config=ranking_config
+    )
+    return validate_plan(
+        field_def_enum,
+        raw_table,
+        plan,
+        context,
+        validation_config=validation_config,
+        ranking_config=ranking_config,
+    )
+
+
+def kinds(plan: MappingPlan) -> list[tuple[str | None, str]]:
+    return [(issue.field_name, issue.kind) for issue in plan.issues]
+
+
+@pytest.fixture
+def table(tmp_path) -> RawTable:
+    # A1 repeats; row 4 has no ID.
+    return write_table(tmp_path, "ID\tQty\tMemo\nA1\t1\tx\nA2\t2\t\nA1\t3\ty\n\t4\tz\n")
+
+
+@pytest.fixture
+def unique_table(tmp_path) -> RawTable:
+    return write_table(tmp_path, "ID\tQty\tMemo\nA1\t1\tx\nA2\t2\t\n")
+
+
+@pytest.fixture
+def dated_table(tmp_path) -> RawTable:
+    # Date 1 and Date 2: same tier (2, keyword "date"), both parse fully.
+    return write_table(
+        tmp_path,
+        "ID\tDate 1\tDate 2\tQty\n"
+        "A1\t2026-10-01\t2026-10-03\t1\n"
+        "A2\t2026-10-05\t2026-10-04\t2\n"
+        "A3\t2026-10-06\t2026-10-09\t3\n",
+    )
+
+
+def test_validation_config_resolves_field_override():
+    config = ValidationConfig(review_threshold=0.7)
+    assert config.review_threshold_for(quantity_spec()) == 0.7
+    assert config.review_threshold_for(quantity_spec(review_threshold=0.0)) == 0.0
+
+
+class TestStructure:
+    def test_valid(self, unique_table):
+        plan = plan_of(order_id="ID", quantity="Qty", note=None)
+        validated = validate(FIELDS, unique_table, plan)
+        assert validated.is_resolved
+        assert validated == plan
+
+    def test_problems(self, unique_table):
+        plan = MappingPlan(
+            mappings=[
+                mapping("order_id", "ID"),
+                mapping("quantity", "Qty"),
+                mapping("quantity", "Qty2"),
+                mapping("bogus", None),
+            ],
+            issues=[MappingIssue(field_name="ghost", kind="other", message="?")],
+        )
+        validated = validate(FIELDS, unique_table, plan)
+        assert kinds(validated) == [
+            ("ghost", "other"),
+            ("quantity", "invalid_plan"),  # Qty2 does not exist
+            (None, "invalid_plan"),  # unknown field bogus
+            (None, "invalid_plan"),  # issue for unknown field ghost
+            ("quantity", "invalid_plan"),  # mapped twice
+            ("note", "invalid_plan"),  # neither mapped nor an issue
+        ]
+        assert validated.mappings == plan.mappings
+
+    def test_field_covered_by_issue(self, unique_table):
+        plan = MappingPlan(
+            mappings=[mapping("order_id", "ID"), mapping("note", None)],
+            issues=[
+                MappingIssue(field_name="quantity", kind="no_candidate", message="none")
+            ],
+        )
+        assert kinds(validate(FIELDS, unique_table, plan)) == [
+            ("quantity", "no_candidate")
+        ]
+
+
+class TestColumnsAndConfidence:
+    def test_reused_column(self, unique_table):
+        plan = plan_of(order_id="ID", quantity="Qty", note="Qty")
+        validated = validate(FIELDS, unique_table, plan)
+        assert kinds(validated) == [(None, "ambiguous")]
+        assert validated.issues[0].candidates == ["Qty"]
+        assert "quantity, note" in validated.issues[0].message
+
+    def test_reused_column_allowed(self, unique_table):
+        plan = plan_of(order_id="ID", quantity="Qty", note="Qty")
+        config = ValidationConfig(allow_column_reuse=True)
+        assert validate(FIELDS, unique_table, plan, config).is_resolved
+
+    def test_required_without_column(self, unique_table):
+        plan = plan_of(order_id="ID", quantity=None, note=None)
+        assert kinds(validate(FIELDS, unique_table, plan)) == [
+            ("quantity", "no_candidate")
+        ]
+
+    def test_low_confidence(self, unique_table):
+        plan = MappingPlan(
+            mappings=[
+                mapping("order_id", "ID", 0.6),
+                mapping("quantity", "Qty", 0.8),
+                mapping("note", None, 0.1),
+            ]
+        )
+        assert kinds(validate(FIELDS, unique_table, plan)) == [
+            ("order_id", "ambiguous")
+        ]
+        strict = validate(
+            FIELDS, unique_table, plan, ValidationConfig(review_threshold=0.9)
+        )
+        assert kinds(strict) == [("order_id", "ambiguous"), ("quantity", "ambiguous")]
+        field_override = make_fields(
+            order_id_spec(), quantity_spec(review_threshold=0.85), note_spec()
+        )
+        assert kinds(validate(field_override, unique_table, plan)) == [
+            ("order_id", "ambiguous"),
+            ("quantity", "ambiguous"),
+        ]
+
+
+class TestIdentifier:
+    def test_duplicate_identifier(self, table):
+        plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
+        validated = validate(FIELDS, table, plan)
+        assert kinds(validated) == [("order_id", "duplicate_identifier")]
+        assert "A1" in validated.issues[0].message
+
+    def test_left_to_executor_unless_error(self, table):
+        plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
+        keep_first = make_fields(
+            order_id_spec(on_duplicate=Policy.KEEP_FIRST), quantity_spec(), note_spec()
+        )
+        assert validate(keep_first, table, plan).is_resolved
+
+    def test_identifier_not_mapped(self, table):
+        plan = MappingPlan(
+            mappings=[mapping("quantity", "Qty"), mapping("note", "Memo")],
+            issues=[MappingIssue(field_name="order_id", kind="ambiguous", message="?")],
+        )
+        assert kinds(validate(FIELDS, table, plan)) == [("order_id", "ambiguous")]
+        missing_column = plan_of(order_id="Nope", quantity="Qty", note=None)
+        assert kinds(validate(FIELDS, table, missing_column)) == [
+            ("order_id", "invalid_plan")
+        ]
+
+    def test_reported_issue_not_repeated(self, table):
+        agent_issue = MappingIssue(
+            field_name="order_id", kind="duplicate_identifier", message="dupes"
+        )
+        plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
+        plan.issues.append(agent_issue)
+        assert validate(FIELDS, table, plan).issues == [agent_issue]
+
+
+class TestTieCheck:
+    def test_tie_becomes_an_issue(self, dated_table):
+        plan = plan_of(order_id="ID", order_date="Date 1", quantity="Qty")
+        validated = validate(DATED_FIELDS, dated_table, plan)
+        assert kinds(validated) == [("order_date", "ambiguous")]
+        issue = validated.issues[0]
+        assert issue.candidates == ["Date 1", "Date 2"]
+        assert "same name tier (2) and parse rate (1.00)" in issue.message
+        # The mapping is kept, to show what the agent leaned towards.
+        assert validated.get_mapping("order_date").source_column == "Date 1"
+
+    def test_can_be_turned_off(self, dated_table):
+        plan = plan_of(order_id="ID", order_date="Date 1", quantity="Qty")
+        config = ValidationConfig(review_ties=False)
+        assert validate(DATED_FIELDS, dated_table, plan, config).is_resolved
+
+    def test_used_columns_do_not_tie(self, dated_table):
+        # Date 2 feeds another field, so it is not a rival.
+        plan = plan_of(
+            order_id="ID", order_date="Date 1", quantity="Qty", ghost="Date 2"
+        )
+        config = ValidationConfig(allow_column_reuse=True)
+        validated = validate(DATED_FIELDS, dated_table, plan, config)
+        assert ("order_date", "ambiguous") not in kinds(validated)
+
+    def test_no_tie_for_distinct_evidence(self, tmp_path):
+        raw_table = write_table(
+            tmp_path,
+            "ID\tOrder Date\tShip Date\tQty\nA1\t2026-10-01\t2026-10-02\t1\n",
+        )
+        plan = plan_of(order_id="ID", order_date="Order Date", quantity="Qty")
+        assert validate(DATED_FIELDS, raw_table, plan).is_resolved
+
+    def test_no_tie_between_nameless_columns(self, tmp_path):
+        # When and Then parse alike but their names say nothing (tier 4), so a
+        # tie between them carries no name evidence and is not checked.
+        raw_table = write_table(
+            tmp_path, "ID\tWhen\tThen\tQty\nA1\t2026-10-01\t2026-10-02\t1\n"
+        )
+        plan = plan_of(order_id="ID", order_date="When", quantity="Qty")
+        assert validate(DATED_FIELDS, raw_table, plan).is_resolved
+
+    def test_no_tie_for_unlisted_column(self, dated_table):
+        # Qty is not on order_date's shortlist at all.
+        plan = plan_of(order_id="ID", order_date="Qty", quantity="Date 1")
+        config = ValidationConfig(
+            allow_column_reuse=True, review_rejected_columns=False
+        )
+        assert validate(DATED_FIELDS, dated_table, plan, config).is_resolved
+
+    def test_field_missing_from_context(self, dated_table):
+        plan = plan_of(order_id="ID", order_date="Date 1", quantity="Qty")
+        context = build_mapping_context(DATED_FIELDS, dated_table)
+        context.fields = []
+        validated = validate_plan(DATED_FIELDS, dated_table, plan, context)
+        assert validated.is_resolved
+
+
+class TestRejectedColumnCheck:
+    @pytest.fixture
+    def half_bad(self, tmp_path) -> RawTable:
+        # Order Date parses 50%, below the default 80%.
+        return write_table(
+            tmp_path,
+            "ID\tOrder Date\tShip Date\tQty\n"
+            "A1\t2026-10-01\t2026-10-02\t1\n"
+            "A2\t01.10.2026\t2026-10-03\t2\n",
+        )
+
+    def test_mapping_below_min_parse_rate(self, half_bad):
+        plan = plan_of(order_id="ID", order_date="Order Date", quantity="Qty")
+        validated = validate(DATED_FIELDS, half_bad, plan)
+        assert kinds(validated) == [("order_date", "bad_values")]
+        assert (
+            "only 50% of its values parse, below the 80%" in validated.issues[0].message
+        )
+        assert validated.issues[0].candidates == ["Order Date"]
+
+    def test_ignored_exact_name(self, half_bad):
+        plan = plan_of(order_id="ID", order_date="Ship Date", quantity="Qty")
+        validated = validate(DATED_FIELDS, half_bad, plan)
+        assert kinds(validated) == [("order_date", "bad_values")]
+        assert validated.issues[0].candidates == ["Order Date", "Ship Date"]
+        assert "The agent used `Ship Date` instead" in validated.issues[0].message
+
+    def test_switch_and_thresholds(self, half_bad):
+        plan = plan_of(order_id="ID", order_date="Order Date", quantity="Qty")
+        config = ValidationConfig(review_rejected_columns=False)
+        assert validate(DATED_FIELDS, half_bad, plan, config).is_resolved
+        lenient = RankingConfig(min_parse_rate=0.4)
+        assert validate(
+            DATED_FIELDS, half_bad, plan, ranking_config=lenient
+        ).is_resolved
+        # A field override of 0.0 means "accept any parse rate", not "unset".
+        zero = make_fields(
+            order_id_spec(), order_date_spec(min_parse_rate=0.0), quantity_spec()
+        )
+        assert validate(zero, half_bad, plan).is_resolved
+
+    def test_empty_column_is_not_rejected(self, tmp_path):
+        raw_table = write_table(tmp_path, "ID\tQty\tQuantity\nA1\t1\t\nA2\t2\t\n")
+        plan = plan_of(order_id="ID", quantity="Quantity", note=None)
+        assert validate(FIELDS, raw_table, plan).is_resolved
+
+
+class TestAttachIssueEvidence:
+    def test_ambiguous(self, dated_table):
+        plan = MappingPlan(
+            issues=[
+                MappingIssue(
+                    field_name="order_date",
+                    kind="ambiguous",
+                    candidates=["Date 1", "Date 2", "Nope"],
+                    message="?",
+                )
+            ]
+        )
+        evidence = (
+            attach_issue_evidence(DATED_FIELDS, dated_table, plan).issues[0].evidence
+        )
+        assert [c.column for c in evidence.columns] == ["Date 1", "Date 2"]
+        assert evidence.comparisons[0].counts == {
+            "a_less_than_b": 2,
+            "a_equal_b": 0,
+            "a_greater_than_b": 1,
+        }
+        assert evidence.sample_columns == ["_row_no", "Date 1", "Date 2"]
+        assert [row[0] for row in evidence.sample_rows] == [1, 2, 3]
+
+    def test_rows_capped(self, tmp_path):
+        rows = "".join(
+            f"A{i}\t2026-10-01\t2026-10-0{i % 9 + 1}\t1\n" for i in range(30)
+        )
+        raw_table = write_table(tmp_path, "ID\tDate 1\tDate 2\tQty\n" + rows)
+        plan = MappingPlan(
+            issues=[
+                MappingIssue(
+                    field_name="order_date",
+                    kind="ambiguous",
+                    candidates=["Date 1", "Date 2"],
+                    message="?",
+                )
+            ]
+        )
+        evidence = (
+            attach_issue_evidence(DATED_FIELDS, raw_table, plan).issues[0].evidence
+        )
+        assert len(evidence.sample_rows) == 8
+        assert evidence.sample_rows[0][0] == 1
+
+    def test_missing_and_bad_values(self, unique_table):
+        for kind in ("no_candidate", "bad_values"):
+            plan = MappingPlan(
+                issues=[MappingIssue(field_name="quantity", kind=kind, message="?")]
+            )
+            evidence = (
+                attach_issue_evidence(FIELDS, unique_table, plan).issues[0].evidence
+            )
+            assert [c.column for c in evidence.columns] == ["Qty", "ID", "Memo"]
+            assert evidence.sample_rows == []
+
+    def test_duplicates(self, table):
+        plan = MappingPlan(
+            issues=[
+                MappingIssue(
+                    field_name="order_id",
+                    kind="duplicate_identifier",
+                    candidates=["ID"],
+                    message="?",
+                )
+            ]
+        )
+        evidence = attach_issue_evidence(FIELDS, table, plan).issues[0].evidence
+        assert evidence.duplicate_values == {"A1": [1, 3]}
+        assert [row[0] for row in evidence.sample_rows] == [1, 3]
+
+    def test_other_issues_left_alone(self, table):
+        plan = MappingPlan(
+            issues=[
+                MappingIssue(field_name=None, kind="other", message="?"),
+                MappingIssue(
+                    field_name="order_id",
+                    kind="ambiguous",
+                    candidates=["Nope"],
+                    message="?",
+                ),
+            ]
+        )
+        issues = attach_issue_evidence(FIELDS, table, plan).issues
+        assert [issue.evidence for issue in issues] == [None, None]

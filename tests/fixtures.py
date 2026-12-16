@@ -11,6 +11,7 @@ import typing as T
 from pathlib import Path
 
 from onboarding_arbiter.core.field_spec import FieldSpec
+from onboarding_arbiter.core.mapping_plan import ColumnMapping, MappingPlan
 from onboarding_arbiter.core.parsers import DateParser, IntParser, StrParser
 from onboarding_arbiter.core.read_table import RawTable, read_table
 
@@ -103,3 +104,29 @@ def write_table(tmp_path: Path, text: str, name: str = "a.tsv") -> RawTable:
     Write a file and read it as a Raw Table.
     """
     return read_table(write_file(tmp_path, text, name))
+
+
+def mapping(
+    field_name: str,
+    source: str | None,
+    confidence: float = 0.95,
+    rationale: str = "test",
+) -> ColumnMapping:
+    """
+    One mapping with a test rationale.
+    """
+    return ColumnMapping(
+        field_name=field_name,
+        source_column=source,
+        confidence=confidence,
+        rationale=rationale,
+    )
+
+
+def plan_of(**sources: str | None) -> MappingPlan:
+    """
+    A plan mapping each keyword's field to its value's column.
+    """
+    return MappingPlan(
+        mappings=[mapping(field_name, source) for field_name, source in sources.items()]
+    )
