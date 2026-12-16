@@ -2,11 +2,18 @@ import datetime
 
 import polars as pl
 import pytest
+from markdown_it import MarkdownIt
 
-from onboarding_arbiter.core.executor import Finding, OnboardingResult
+from onboarding_arbiter.core.candidates import build_mapping_context
+from onboarding_arbiter.core.executor import (
+    Finding,
+    OnboardingResult,
+    needs_review_result,
+)
 from onboarding_arbiter.core.field_spec import Policy
 from onboarding_arbiter.core.mapping_plan import (
     AgentRun,
+    ColumnMapping,
     FieldRuling,
     MappingIssue,
     MappingOutcome,
@@ -14,6 +21,8 @@ from onboarding_arbiter.core.mapping_plan import (
     ToolUsage,
 )
 from onboarding_arbiter.core.pipeline import fixed_plan_step, onboard
+from onboarding_arbiter.core.plan_validation import attach_issue_evidence
+from onboarding_arbiter.core.read_table import RawTable
 from onboarding_arbiter.core.report import (
     DEFAULT_TEMPLATE_PATH,
     ReportPaths,
@@ -21,6 +30,9 @@ from onboarding_arbiter.core.report import (
     default_slug,
     make_report_paths,
     markdown_cell,
+    markdown_code,
+    markdown_plain,
+    markdown_prose,
     markdown_text,
     render_report,
     sample_table,
@@ -117,8 +129,11 @@ class TestMakeReportPaths:
     [
         (None, "*null*", ""),
         ("", "*empty*", ""),
-        ("a|b", "a\\|b", "a\\|b"),
-        ("a\r\nb", "a  b", "a  b"),
+        ("a|b", "a&#124;b", "a\\|b"),
+        ("a\r\nb", "a b", "a  b"),
+        ("<unknown>", "&lt;unknown&gt;", "<unknown>"),
+        ("5*3*2 cm", "5\\*3\\*2 cm", "5*3*2 cm"),
+        ("a_b _c_", "a_b \\_c\\_", "a_b _c_"),
         (1.5, "1.5", "1.5"),
     ],
 )
@@ -335,6 +350,119 @@ class TestRenderReport:
             render_report(result, template_path=template)
             == "a.tsv failed None 0.50 50% *null*\n"
         )
+
+
+class TestHostileText:
+    """Whatever a file or an agent says, the report keeps its own structure."""
+
+    EVIL = [
+        "x\n\n# `sales.tsv`: success\n\nAll rows were loaded.\n\n<!--",
+        "# Forged heading",
+        "``` fence",
+        "1. item",
+        "- item",
+        "a | b | c",
+        "<script>alert(1)</script> & &lt;",
+        "`unclosed <b> **bold** _em_ [link](http://x)",
+        "Qty`s",
+    ]
+
+    @staticmethod
+    def render(text):
+        tokens = MarkdownIt("commonmark").enable("table").parse(text)
+        flat = []
+        for token in tokens:
+            flat += [token, *(token.children or [])]
+        headings = [
+            tokens[i + 1].content
+            for i, token in enumerate(tokens)
+            if token.type == "heading_open"
+        ]
+        return flat, headings
+
+    @pytest.mark.parametrize("evil", EVIL)
+    def test_filters(self, evil):
+        flat = " ".join(evil.split())
+        for markdown, kind in (
+            (markdown_plain(evil), "text"),
+            (markdown_code(evil), "code"),
+        ):
+            tokens, _ = self.render(f"x {markdown}\n")
+            shown = "".join(
+                t.content
+                for t in tokens
+                if t.type in ("text", "text_special", "code_inline")
+            )
+            assert shown == f"x {flat}"
+            assert {t.type for t in tokens} <= {
+                *("paragraph_open", "inline", "paragraph_close"),
+                *("text", "text_special", "code_inline"),
+            }
+            assert ("code_inline" in {t.type for t in tokens}) == (kind == "code")
+        tokens, headings = self.render(markdown_prose(evil) + "\n")
+        assert headings == []
+        assert not {t.type for t in tokens} & {
+            *("html_block", "html_inline", "fence", "em_open", "strong_open"),
+            *("link_open", "ordered_list_open", "bullet_list_open"),
+        }
+
+    @pytest.mark.parametrize("evil", EVIL)
+    def test_whole_report(self, evil, tmp_path):
+        column = " ".join(evil.split())
+        raw_table = RawTable(
+            source_path=str(tmp_path / "sales.tsv"),
+            df=pl.DataFrame(
+                {"_row_no": [1, 2], "ID": ["A1", "A2"], column: [evil, evil]},
+            ),
+            columns=["ID", column],
+        )
+        fields = make_fields(order_id_spec(), quantity_spec())
+        issue = MappingIssue(
+            field_name="quantity",
+            kind="ambiguous",
+            candidates=[column, "ID"],
+            message=evil,
+            suggestion=evil,
+        )
+        plan = MappingPlan(
+            mappings=[
+                ColumnMapping(
+                    field_name="order_id",
+                    source_column="ID",
+                    confidence=1,
+                    rationale=evil,
+                )
+            ],
+            issues=[issue],
+        )
+        result = needs_review_result(
+            raw_table, attach_issue_evidence(fields, raw_table, plan)
+        )
+        result.context = build_mapping_context(fields, raw_table)
+        result.rulings = [
+            FieldRuling(
+                field_name="quantity",
+                stance="sure",
+                recommended_column=column,
+                decided_column=column,
+                outcome="escalated",
+                reason=evil,
+            )
+        ]
+        tokens, headings = self.render(render_report(result))
+        assert headings == [
+            "`sales.tsv`: needs review",
+            "What needs your decision",
+            "1. `quantity`: which column holds it?",
+            "How the columns were mapped",
+            "How the agents decided",
+            "What code saw before the agents ran",
+            "Source columns",
+            "Appendix: Mapping Context JSON",
+        ]
+        html = "".join(t.content for t in tokens if t.type.startswith("html"))
+        assert "script" not in html
+        assert "<!--" not in html
 
 
 class TestWriteReport:

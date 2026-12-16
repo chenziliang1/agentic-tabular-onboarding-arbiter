@@ -13,6 +13,7 @@ only), with paths from :func:`make_report_paths`.
 from __future__ import annotations
 
 import datetime
+import re
 import typing as T
 from pathlib import Path
 
@@ -123,22 +124,74 @@ def make_report_paths(
     )
 
 
+def _flat(value: T.Any) -> str:
+    return " ".join(str(value).split())
+
+
+def _escape(text: str) -> str:
+    text = re.sub(r"([\\`*\[\]~])", r"\\\1", text)
+
+    def underscores(run: re.Match[str]) -> str:
+        before, after = text[: run.start()][-1:], text[run.end() :][:1]
+        # Inside a word they format nothing; leave names readable.
+        return run[0] if before.isalnum() and after.isalnum() else r"\_" * len(run[0])
+
+    text = re.sub("_+", underscores, text)
+    for character, entity in (("&", "&amp;"), ("<", "&lt;"), (">", "&gt;")):
+        text = text.replace(character, entity)
+    return text.replace("|", "&#124;")
+
+
+def markdown_plain(value: T.Any) -> str:
+    """
+    Text shown exactly as it is: nothing in it formats, adds a table column, or
+    hides what follows. For anything that comes from the file.
+    """
+    return _escape(_flat("" if value is None else value))
+
+
+def markdown_prose(value: T.Any) -> str:
+    """
+    A message or a rationale, on one line: code spans keep working, the rest is
+    plain text. Agents and code both quote cell values in their messages.
+    """
+    text = _flat("" if value is None else value)
+    parts = []
+    end = 0
+    for span in re.finditer(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", text):
+        parts += [_escape(text[end : span.start()]), span[0]]
+        end = span.end()
+    text = "".join([*parts, _escape(text[end:])])
+    # At the start of a line these would begin a heading, a list, or a rule.
+    return re.sub(r"^(\d*)([.)#+=-])", r"\1\\\2", text)
+
+
+def markdown_code(value: T.Any) -> str:
+    """
+    A name as a code span, with a fence longer than any backticks inside.
+    """
+    text = _flat(value)
+    longest = max((len(run) for run in re.findall("`+", text)), default=0)
+    fence = "`" * (longest + 1)
+    pad = " " if text.startswith("`") or text.endswith("`") or not text else ""
+    return f"{fence}{pad}{text}{pad}{fence}"
+
+
 def markdown_cell(value: T.Any) -> str:
     """
-    One Markdown table cell: None as *null*, an empty string as *empty*, with
-    pipes escaped and line breaks flattened.
+    A data value in a table: None as *null*, an empty string as *empty*.
     """
     if value is None:
         return "*null*"
-    text = str(value)
-    if text == "":
+    if str(value) == "":
         return "*empty*"
-    return text.replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+    return markdown_plain(value)
 
 
 def markdown_text(value: T.Any) -> str:
     """
-    Any other table cell: None as an empty cell, pipes escaped, line breaks flattened.
+    A table cell that already holds Markdown: None as an empty cell, pipes
+    escaped, line breaks flattened.
     """
     if value is None:
         return ""
@@ -167,7 +220,8 @@ def render_report(
         It receives ``source_name``, ``source_path``, ``model_id`` (None
         without an agent run), ``result``, ``context``, ``mapped``,
         ``normalized``, ``quarantine``, and ``profile_samples``, and the
-        filters ``cell``, ``text``, ``num``, and ``pct``.
+        filters ``cell``, ``text``, ``plain``, ``prose``, ``code``,
+        ``num``, and ``pct``.
     :param rows_per_segment: rows per segment of a sampled result table.
     :param profile_samples: raw sample values shown per source column.
     """
@@ -189,6 +243,9 @@ def render_report(
     filters = {
         "cell": markdown_cell,
         "text": markdown_text,
+        "plain": markdown_plain,
+        "prose": markdown_prose,
+        "code": markdown_code,
         "num": _two_decimals,
         "pct": _percent,
     }

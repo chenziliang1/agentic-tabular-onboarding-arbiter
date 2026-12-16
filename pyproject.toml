@@ -22,6 +22,7 @@ test = [
     "pytest>=9.1.1,<10",
     "pytest-cov>=7.1.0,<8",
     "xlsxwriter>=3.3.5,<4",
+    "markdown-it-py>=3,<5",
     "ruff>=0.15,<1",
 ]
 
