@@ -1,0 +1,340 @@
+"""
+Executor: turn a Raw Table and a resolved Mapping Plan into the three result
+tables (Mapped, Normalized, Typed), a quarantine table, and findings. No LLM is
+involved; the same inputs always give the same outputs.
+
+Entry point: :func:`execute`, which returns an :class:`OnboardingResult`.
+"""
+
+from __future__ import annotations
+
+import enum
+import typing as T
+
+import polars as pl
+from pydantic import BaseModel, ConfigDict, Field
+
+from .candidates import MappingContext
+from .field_spec import FieldSpec, Policy, iter_field_specs
+from .mapping_plan import AgentRun, MappingPlan
+from .parsers import ParseResult
+from .read_table import ROW_NO_COLUMN, RawTable
+
+#: Row numbers kept in one finding.
+MAX_FINDING_ROW_NOS = 20
+#: Raw value examples kept in one finding.
+MAX_FINDING_EXAMPLES = 5
+#: Name of the column holding the quarantine reason.
+REASON_COLUMN = "_reason"
+
+#: Severity of a finding.
+Severity = T.Literal["error", "warning", "info"]
+#: Category of a finding.
+FindingKind = T.Literal[
+    "parse_failure", "null_value", "duplicate_value", "duplicate_column_name", "other"
+]
+#: Final status of an onboarding run.
+Status = T.Literal["success", "partial", "needs_review", "failed"]
+
+_SEVERITY: dict[Policy, Severity] = {
+    Policy.ERROR: "error",
+    Policy.DROP_ROW: "warning",
+    Policy.KEEP_FIRST: "warning",
+    Policy.WARN: "warning",
+    Policy.SET_NULL: "info",
+}
+
+
+class Finding(BaseModel):
+    """
+    One problem found in the data, aggregated by field and kind.
+    """
+
+    # fmt: off
+    severity: Severity = Field()  #: error fails the run; warning makes it partial; info is only reported.
+    kind: FindingKind = Field()  #: Category of the problem.
+    field_name: str | None = Field(default=None)  #: The target field, if any.
+    source_column: str | None = Field(default=None)  #: The source column, if any.
+    row_nos: list[int] = Field(default_factory=list)  #: Affected source row numbers, at most twenty.
+    affected_count: int = Field(default=0)  #: Number of affected rows, or cells.
+    examples: list[str] = Field(default_factory=list)  #: Up to five distinct raw values.
+    action_taken: str = Field(default="")  #: What was done, such as "rows quarantined".
+    rows_quarantined: bool = Field(default=False)  #: True when the affected rows were moved to quarantine.
+    message: str = Field(default="")  #: Human-readable explanation.
+    # fmt: on
+
+
+class OnboardingResult(BaseModel):
+    """
+    The final output of one onboarding run. The three result tables and the
+    quarantine table exist only when the status is success or partial. Reports
+    call quarantined rows "set aside".
+    """
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
+    # fmt: off
+    status: Status = Field()  #: See the output contract.
+    source_path: str = Field()  #: Path of the source file.
+    plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.
+    mapped_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, raw strings.
+    normalized_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, canonical strings.
+    typed_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, typed values.
+    quarantine_df: pl.DataFrame | None = Field(default=None)  #: Rejected rows: the row number, all raw source columns, and the reason in REASON_COLUMN.
+    findings: list[Finding] = Field(default_factory=list)  #: Problems found while executing.
+    context: MappingContext | None = Field(default=None)  #: The Mapping Context the agent saw, set by onboard.
+    agent_run: AgentRun | None = Field(default=None)  #: Tokens, turns, and tool use of the agent, set by onboard.
+    # fmt: on
+
+
+def renamed_column_findings(raw_table: RawTable) -> list[Finding]:
+    """
+    One info finding per source column renamed because its header repeated.
+    """
+    findings = []
+    for new_name, original in raw_table.renamed_columns.items():
+        findings.append(
+            Finding(
+                severity="info",
+                kind="duplicate_column_name",
+                source_column=new_name,
+                action_taken=f"renamed to {new_name!r}",
+                message=f"header {original!r} appears more than once",
+            )
+        )
+    return findings
+
+
+class _Run:
+    """
+    The mutable state of one execution.
+    """
+
+    def __init__(
+        self, field_def_enum: type[enum.Enum], raw_table: RawTable, plan: MappingPlan
+    ):
+        self.raw_table = raw_table
+        self.plan = plan
+        self.specs = list(iter_field_specs(field_def_enum))
+        self.row_nos: list[int] = raw_table.df[ROW_NO_COLUMN].to_list()
+        self.quarantine: dict[int, list[str]] = {}  # row index -> reasons
+        self.findings: list[Finding] = renamed_column_findings(raw_table)
+        self.failed = False
+        self.raw: dict[str, list[str | None]] = {}
+        self.results: dict[str, list[ParseResult]] = {}
+        self.typed: dict[str, list[T.Any]] = {}
+        for spec in self.specs:
+            mapping = plan.get_mapping(spec.field_name)
+            if mapping is None or mapping.source_column is None:
+                continue
+            raw_values = raw_table.df[mapping.source_column].to_list()
+            results = [spec.parser.parse(raw) for raw in raw_values]
+            self.raw[spec.field_name] = raw_values
+            self.results[spec.field_name] = results
+            self.typed[spec.field_name] = [result.value for result in results]
+
+    def live(self, index: int) -> bool:
+        return index not in self.quarantine
+
+    def apply(
+        self,
+        spec: FieldSpec,
+        kind: FindingKind,
+        policy: Policy,
+        indexes: list[int],
+        message: str,
+    ) -> None:
+        """
+        Apply a policy to the given rows of one field and record one finding.
+        """
+        if not indexes:
+            return
+        raw_values = self.raw[spec.field_name]
+        if policy == Policy.ERROR:
+            self.failed = True
+            action = "run failed"
+        elif policy == Policy.DROP_ROW or policy == Policy.KEEP_FIRST:
+            for index in indexes:
+                self.quarantine.setdefault(index, []).append(
+                    f"{spec.field_name}: {kind}"
+                )
+            action = "rows quarantined"
+        elif policy == Policy.SET_NULL:
+            for index in indexes:
+                self.typed[spec.field_name][index] = None
+            action = "cells set to null"
+        else:  # WARN
+            if kind == "parse_failure":
+                for index in indexes:
+                    self.typed[spec.field_name][index] = None
+                action = "kept; unparsed cells are null in typed values"
+            else:
+                action = "kept"
+        examples: list[str] = []
+        for index in indexes:
+            raw = raw_values[index]
+            if (
+                raw is not None
+                and raw not in examples
+                and len(examples) < MAX_FINDING_EXAMPLES
+            ):
+                examples.append(raw)
+        mapping = self.plan.get_mapping(spec.field_name)
+        self.findings.append(
+            Finding(
+                severity=_SEVERITY[policy],
+                kind=kind,
+                field_name=spec.field_name,
+                source_column=mapping.source_column,
+                row_nos=[
+                    self.row_nos[index] for index in indexes[:MAX_FINDING_ROW_NOS]
+                ],
+                affected_count=len(indexes),
+                examples=examples,
+                action_taken=action,
+                rows_quarantined=policy in (Policy.DROP_ROW, Policy.KEEP_FIRST),
+                message=message,
+            )
+        )
+
+    def check_parse_errors(self) -> None:
+        for spec in self.specs:
+            if spec.field_name not in self.results:
+                continue
+            indexes = [
+                i
+                for i, r in enumerate(self.results[spec.field_name])
+                if not r.ok and self.live(i)
+            ]
+            errors = [self.results[spec.field_name][i].error for i in indexes[:1]]
+            message = f"values do not parse as {spec.parser.describe()}"
+            if errors:
+                message = f"{message}; e.g. {errors[0]}"
+            self.apply(spec, "parse_failure", spec.on_parse_error, indexes, message)
+
+    def check_nulls(self) -> None:
+        for spec in self.specs:
+            if spec.is_nullable or spec.field_name not in self.results:
+                continue
+            indexes = [
+                i
+                for i, r in enumerate(self.results[spec.field_name])
+                if r.is_null and self.live(i)
+            ]
+            self.apply(
+                spec,
+                "null_value",
+                spec.on_null,
+                indexes,
+                f"{spec.field_name} must not be empty",
+            )
+
+    def check_duplicates(self) -> None:
+        for spec in self.specs:
+            if not spec.is_distinct or spec.field_name not in self.typed:
+                continue
+            seen: dict[T.Any, list[int]] = {}
+            for index, value in enumerate(self.typed[spec.field_name]):
+                if value is None or not self.live(index):
+                    continue
+                seen.setdefault(value, []).append(index)
+            groups = [indexes for indexes in seen.values() if len(indexes) > 1]
+            if spec.on_duplicate == Policy.KEEP_FIRST:
+                indexes = sorted(index for group in groups for index in group[1:])
+            else:
+                indexes = sorted(index for group in groups for index in group)
+            message = f"{len(groups)} {spec.field_name} values appear more than once"
+            self.apply(spec, "duplicate_value", spec.on_duplicate, indexes, message)
+
+    def column_values(
+        self, spec: FieldSpec, kept: list[int]
+    ) -> tuple[list[T.Any], list[str | None], list[T.Any]]:
+        """
+        Mapped, normalized, and typed values of one field on the kept rows.
+        """
+        if spec.field_name not in self.typed:
+            nulls = [None] * len(kept)
+            return nulls, nulls, nulls
+        raw = [self.raw[spec.field_name][i] for i in kept]
+        typed = [self.typed[spec.field_name][i] for i in kept]
+        normalized = [spec.parser.to_canonical(value) for value in typed]
+        return raw, normalized, typed
+
+    def build(self) -> OnboardingResult:
+        if self.failed:
+            return OnboardingResult(
+                status="failed",
+                source_path=self.raw_table.source_path,
+                plan=self.plan,
+                findings=self.findings,
+            )
+        kept = [i for i in range(len(self.row_nos)) if self.live(i)]
+        kept_row_nos = [self.row_nos[i] for i in kept]
+        mapped = {ROW_NO_COLUMN: pl.Series(ROW_NO_COLUMN, kept_row_nos, dtype=pl.Int64)}
+        normalized = dict(mapped)
+        typed = dict(mapped)
+        for spec in self.specs:
+            raw_values, normalized_values, typed_values = self.column_values(spec, kept)
+            mapped[spec.field_name] = pl.Series(
+                spec.field_name, raw_values, dtype=pl.String
+            )
+            normalized[spec.field_name] = pl.Series(
+                spec.field_name, normalized_values, dtype=pl.String
+            )
+            typed[spec.field_name] = pl.Series(
+                spec.field_name, typed_values, dtype=spec.parser.dtype()
+            )
+        quarantined = sorted(self.quarantine)
+        quarantined_row_nos = [self.row_nos[i] for i in quarantined]
+        reasons = ["; ".join(self.quarantine[i]) for i in quarantined]
+        # Row numbers are unique and ascending, so the filter keeps the order of ``reasons``.
+        quarantine_df = self.raw_table.df.filter(
+            pl.col(ROW_NO_COLUMN).is_in(quarantined_row_nos)
+        ).with_columns(pl.Series(REASON_COLUMN, reasons, dtype=pl.String))
+        has_warning = any(finding.severity == "warning" for finding in self.findings)
+        status: Status = "success"
+        if quarantined or has_warning:
+            status = "partial"
+        return OnboardingResult(
+            status=status,
+            source_path=self.raw_table.source_path,
+            plan=self.plan,
+            mapped_df=pl.DataFrame(mapped),
+            normalized_df=pl.DataFrame(normalized),
+            typed_df=pl.DataFrame(typed),
+            quarantine_df=quarantine_df,
+            findings=self.findings,
+        )
+
+
+def execute(
+    field_def_enum: type[enum.Enum],
+    raw_table: RawTable,
+    plan: MappingPlan,
+) -> OnboardingResult:
+    """
+    Execute a resolved plan. Checks run in order (parse failures, empty
+    non-nullable cells, duplicates), and a row quarantined by an earlier check
+    is ignored by later ones.
+
+    :raises ValueError: if the plan still has issues.
+    """
+    if not plan.is_resolved:
+        raise ValueError("only a plan without issues can be executed")
+    run = _Run(field_def_enum, raw_table, plan)
+    run.check_parse_errors()
+    run.check_nulls()
+    run.check_duplicates()
+    return run.build()
+
+
+def needs_review_result(raw_table: RawTable, plan: MappingPlan) -> OnboardingResult:
+    """
+    The result for a plan that still has issues: nothing is executed.
+    """
+    return OnboardingResult(
+        status="needs_review",
+        source_path=raw_table.source_path,
+        plan=plan,
+        findings=renamed_column_findings(raw_table),
+    )
