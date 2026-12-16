@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import enum
 import typing as T
+from pathlib import Path
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
 from .candidates import MappingContext
 from .field_spec import FieldSpec, Policy, iter_field_specs
-from .mapping_plan import AgentRun, MappingPlan
+from .mapping_plan import AgentRun, FieldRuling, MappingPlan
 from .parsers import ParseResult
 from .read_table import ROW_NO_COLUMN, RawTable
 
@@ -83,7 +84,9 @@ class OnboardingResult(BaseModel):
     quarantine_df: pl.DataFrame | None = Field(default=None)  #: Rejected rows: the row number, all raw source columns, and the reason in REASON_COLUMN.
     findings: list[Finding] = Field(default_factory=list)  #: Problems found while executing.
     context: MappingContext | None = Field(default=None)  #: The Mapping Context the agent saw, set by onboard.
-    agent_run: AgentRun | None = Field(default=None)  #: Tokens, turns, and tool use of the agent, set by onboard.
+    agent_run: AgentRun | None = Field(default=None)  #: Tokens, turns, and tool use of the agents, set by onboard.
+    rulings: list[FieldRuling] = Field(default_factory=list)  #: The gate's ruling per field, set by onboard after an arbiter decided.
+    run_dir: Path | None = Field(default=None)  #: Folder with every agent's files, set by onboard after an arbiter decided.
     # fmt: on
 
 

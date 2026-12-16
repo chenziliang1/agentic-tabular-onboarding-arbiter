@@ -1,0 +1,240 @@
+"""
+The entry point: onboard one file onto one Target Schema, from reading the file
+to the final :class:`~.executor.OnboardingResult`.
+
+The Mapping Step, which decides the plan, comes in three forms:
+
+- ``mode="arbitrated"``: one subagent per target field, then the arbiter reads
+  their files and decides (:func:`arbitrated_mapping_step`);
+- ``mode="single"``: one agent decides every field (:func:`single_mapping_step`);
+- any function that returns a Mapping Plan, such as :func:`fixed_plan_step` with
+  a golden plan in tests.
+
+Entry point: :func:`onboard`.
+"""
+
+from __future__ import annotations
+
+import enum
+import time
+import typing as T
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from .agent import AgentConfig, ModelSource, OnboardingSession, run_mapping_agent
+from .arbiter import ArbiterConfig, run_arbiter
+from .candidates import MappingContext, RankingConfig, build_mapping_context
+from .dossier import Dossier, write_json
+from .executor import OnboardingResult, execute, needs_review_result
+from .field_agent import FieldAgentConfig, run_field_agents
+from .field_spec import check_field_def_enum
+from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
+from .plan_validation import ValidationConfig, attach_issue_evidence, validate_plan
+from .read_table import FileFormat, read_table
+from .workspace import Workspace
+
+#: Who decides the plan when a model is given.
+Mode = T.Literal["arbitrated", "single"]
+
+#: Where run folders go by default, relative to the working directory.
+DEFAULT_RUNS_DIR = Path("runs")
+
+#: The step that decides the plan: given the session and the context, return a
+#: plan, or a plan with the agent run that made it.
+MappingStep = T.Callable[
+    [OnboardingSession, MappingContext], MappingPlan | MappingOutcome
+]
+
+
+class OnboardingConfig(BaseModel):
+    """
+    All settings of one onboarding run. A use case usually defines one and
+    passes it to every :func:`onboard` call.
+    """
+
+    # fmt: off
+    ranking: RankingConfig = Field(default_factory=RankingConfig)  #: Candidate ranking settings.
+    validation: ValidationConfig = Field(default_factory=ValidationConfig)  #: Plan validation settings.
+    agent: AgentConfig = Field(default_factory=AgentConfig)  #: Business notes for every agent's prompt, and the single agent's settings.
+    field_agent: FieldAgentConfig = Field(default_factory=FieldAgentConfig)  #: Field subagent settings.
+    arbiter: ArbiterConfig = Field(default_factory=ArbiterConfig)  #: Arbiter settings.
+    # fmt: on
+
+
+def single_mapping_step(
+    model: ModelSource,
+    *,
+    onboarding_config: OnboardingConfig | None = None,
+    extra_tools: list[T.Any] | None = None,
+) -> MappingStep:
+    """
+    A Mapping Step where one agent decides every field.
+    """
+    config = onboarding_config or OnboardingConfig()
+
+    def step(session: OnboardingSession, context: MappingContext) -> MappingOutcome:
+        return run_mapping_agent(
+            session,
+            context,
+            model,
+            agent_config=config.agent,
+            validation_config=config.validation,
+            extra_tools=extra_tools,
+        )
+
+    return step
+
+
+def arbitrated_mapping_step(
+    model: ModelSource,
+    *,
+    arbiter_model: ModelSource | None = None,
+    runs_dir: str | Path = DEFAULT_RUNS_DIR,
+    onboarding_config: OnboardingConfig | None = None,
+    extra_tools: list[T.Any] | None = None,
+) -> MappingStep:
+    """
+    A Mapping Step where one subagent per field writes files into a new run
+    folder, and the arbiter reads them and decides.
+
+    :param arbiter_model: model of the arbiter; the subagents' when None.
+    """
+    config = onboarding_config or OnboardingConfig()
+
+    def step(session: OnboardingSession, context: MappingContext) -> MappingOutcome:
+        started = time.perf_counter()
+        dossier = Dossier.create(
+            runs_dir, session.field_def_enum, session.raw_table, context
+        )
+        runs = run_field_agents(
+            session,
+            context,
+            model,
+            dossier,
+            agent_config=config.agent,
+            field_agent_config=config.field_agent,
+            validation_config=config.validation,
+            extra_tools=extra_tools,
+        )
+        outcome = run_arbiter(
+            session,
+            model if arbiter_model is None else arbiter_model,
+            dossier,
+            agent_config=config.agent,
+            arbiter_config=config.arbiter,
+            validation_config=config.validation,
+            extra_tools=extra_tools,
+        )
+        outcome.agent_run = AgentRun.combine(
+            [*runs, outcome.agent_run], seconds=time.perf_counter() - started
+        )
+        outcome.agent_run.name = "arbitrated"
+        return outcome
+
+    return step
+
+
+def fixed_plan_step(plan: MappingPlan) -> MappingStep:
+    """
+    A Mapping Step that always returns the given plan, without any agent: what
+    a correct agent would answer, or a deliberately wrong answer to check that
+    validation catches it.
+    """
+
+    def step(session: OnboardingSession, context: MappingContext) -> MappingPlan:
+        return plan
+
+    return step
+
+
+def onboard(
+    field_def_enum: type[enum.Enum],
+    path: str | Path,
+    *,
+    model: ModelSource | None = None,
+    arbiter_model: ModelSource | None = None,
+    mode: Mode = "arbitrated",
+    runs_dir: str | Path = DEFAULT_RUNS_DIR,
+    mapping_step: MappingStep | None = None,
+    onboarding_config: OnboardingConfig | None = None,
+    file_format: FileFormat | None = None,
+    extra_tools: list[T.Any] | None = None,
+) -> OnboardingResult:
+    """
+    Onboard one file: check the schema, read the file, rank candidates, get a
+    plan, validate it, and execute it when it has no issues. When it has
+    issues, attach evidence from the data to each one instead.
+
+    Give exactly one of ``model`` and ``mapping_step``.
+
+    :param model: model of every agent; see :data:`~.agent.ModelSource`.
+    :param arbiter_model: another model for the arbiter only.
+    :param mode: "arbitrated" for subagents and an arbiter, "single" for one agent.
+    :param runs_dir: where arbitrated runs write their files. They hold raw
+        values of the source file, so treat the folder like the file itself.
+    :param mapping_step: a replacement for the agents, returning a plan.
+    :param extra_tools: Strands tools added to every agent's tools; they must be
+        safe to call from several threads at once.
+    :raises ValueError: if the arguments contradict each other.
+    :raises SubagentsFailedError: if every subagent failed, which means the
+        model cannot be used at all.
+    :raises FieldDefEnumError: if the Field Def Enum is invalid.
+    """
+    if (model is None) == (mapping_step is None):
+        raise ValueError("give exactly one of model and mapping_step")
+    if mapping_step is not None and (extra_tools or arbiter_model is not None):
+        raise ValueError(
+            "extra_tools and arbiter_model are for agents; a mapping_step does not use them"
+        )
+    if mode not in T.get_args(Mode):
+        raise ValueError(f"unknown mode {mode!r}; use one of {T.get_args(Mode)}")
+    if mode == "single" and arbiter_model is not None:
+        raise ValueError('arbiter_model needs mode="arbitrated"')
+    if onboarding_config is None:
+        onboarding_config = OnboardingConfig()
+    if mapping_step is None:
+        options: dict[str, T.Any] = dict(
+            onboarding_config=onboarding_config, extra_tools=extra_tools
+        )
+        if mode == "single":
+            mapping_step = single_mapping_step(model, **options)
+        else:
+            mapping_step = arbitrated_mapping_step(
+                model, arbiter_model=arbiter_model, runs_dir=runs_dir, **options
+            )
+    ranking_config = onboarding_config.ranking
+    check_field_def_enum(field_def_enum)
+    raw_table = read_table(path, file_format=file_format)
+    context = build_mapping_context(
+        field_def_enum, raw_table, ranking_config=ranking_config
+    )
+    with Workspace(raw_table) as workspace:
+        session = OnboardingSession(
+            field_def_enum, raw_table, workspace, ranking_config=ranking_config
+        )
+        outcome = mapping_step(session, context)
+    if isinstance(outcome, MappingPlan):
+        outcome = MappingOutcome(plan=outcome)
+    plan = validate_plan(
+        field_def_enum,
+        raw_table,
+        outcome.plan,
+        context,
+        validation_config=onboarding_config.validation,
+        ranking_config=ranking_config,
+    )
+    if plan.is_resolved:
+        result = execute(field_def_enum, raw_table, plan)
+    else:
+        plan = attach_issue_evidence(
+            field_def_enum, raw_table, plan, ranking_config=ranking_config
+        )
+        result = needs_review_result(raw_table, plan)
+    result.context = context
+    result.agent_run = outcome.agent_run
+    result.rulings = outcome.rulings
+    result.run_dir = outcome.run_dir
+    if outcome.run_dir is not None:
+        write_json(Dossier(outcome.run_dir).arbitration / "final_plan.json", plan)
+    return result
