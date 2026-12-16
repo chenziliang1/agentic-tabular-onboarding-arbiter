@@ -118,11 +118,14 @@ class ToolUsage(BaseModel):
 
 class AgentRun(BaseModel):
     """
-    The cost and course of one Mapping Agent run: tokens, turns, time, and tool
-    use. Kept apart from the Mapping Plan, which is about the data, not the run.
+    The cost and course of one agent run: tokens, turns, time, and tool use.
+    Kept apart from the Mapping Plan, which is about the data, not the run.
+    When several agents made the plan, this is their sum and :attr:`parts`
+    holds each one.
     """
 
     # fmt: off
+    name: str = Field(default="")  #: Which agent ran, such as "field:order_id" or "arbiter".
     model_id: str | None = Field(default=None)  #: Model that ran, when known.
     stop_reason: str = Field(default="")  #: Why the agent stopped, such as end_turn or limit_turns.
     turns: int = Field(default=0)  #: Model turns (event loop cycles).
@@ -132,6 +135,7 @@ class AgentRun(BaseModel):
     seconds: float = Field(default=0.0)  #: Wall time of all turns.
     tools: list[ToolUsage] = Field(default_factory=list)  #: Use of each tool that was called.
     error: str | None = Field(default=None)  #: What went wrong, when the run ended without an answer.
+    parts: list[AgentRun] = Field(default_factory=list)  #: The runs this one sums up; empty for a single agent.
     # fmt: on
 
     @property
@@ -140,6 +144,36 @@ class AgentRun(BaseModel):
         Tool calls across all tools.
         """
         return sum(tool.calls for tool in self.tools)
+
+    @classmethod
+    def combine(cls, parts: list[AgentRun], seconds: float) -> AgentRun:
+        """
+        The sum of several runs.
+
+        :param seconds: wall time of all of them together, which is less than
+            the sum of their times when they ran in parallel.
+        """
+        tools: dict[str, ToolUsage] = {}
+        for part in parts:
+            for tool in part.tools:
+                total = tools.setdefault(tool.name, ToolUsage(name=tool.name))
+                total.calls += tool.calls
+                total.errors += tool.errors
+                total.seconds += tool.seconds
+        model_ids = dict.fromkeys(part.model_id for part in parts if part.model_id)
+        errors = [f"{part.name}: {part.error}" for part in parts if part.error]
+        return cls(
+            model_id=", ".join(model_ids) or None,
+            stop_reason=parts[-1].stop_reason if parts else "",
+            turns=sum(part.turns for part in parts),
+            input_tokens=sum(part.input_tokens for part in parts),
+            output_tokens=sum(part.output_tokens for part in parts),
+            total_tokens=sum(part.total_tokens for part in parts),
+            seconds=seconds,
+            tools=list(tools.values()),
+            error="; ".join(errors) or None,
+            parts=parts,
+        )
 
 
 class MappingOutcome(BaseModel):
