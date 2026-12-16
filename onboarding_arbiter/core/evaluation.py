@@ -139,10 +139,26 @@ def score_case(
 ) -> CaseScore:
     """
     Score one onboarding result against its golden case.
+
+    :raises ValueError: if the case is about other fields than the schema's.
     """
+    names = {spec.field_name for spec in iter_field_specs(field_def_enum)}
+    if names != {*case.sources, *case.issue_fields}:
+        raise ValueError(
+            f"the golden case of {case.filename!r} and the schema have different fields"
+        )
     issue_fields = {
         issue.field_name for issue in result.plan.issues if issue.field_name
     }
+    # An issue about the plan as a whole, such as one column used twice, asks
+    # about every field mapped to its columns.
+    for issue in result.plan.issues:
+        if issue.field_name is None:
+            issue_fields |= {
+                mapping.field_name
+                for mapping in result.plan.mappings
+                if mapping.source_column in issue.candidates
+            }
     correct = []
     silent_errors = []
     specs = list(iter_field_specs(field_def_enum))
@@ -193,6 +209,7 @@ class EvaluationSummary(BaseModel):
 
     # fmt: off
     files: int = Field()  #: Sample files scored.
+    failed_runs: int = Field(default=0)  #: Runs that broke off, such as by a network error. They are in no other number here.
     mapping_accuracy: float = Field()  #: Share of fields decided as the golden cases say.
     required_mapping_accuracy: float = Field()  #: The same, over required fields only.
     silent_error_rate: float = Field()  #: Share of fields resolved wrongly without an issue. The most important metric.
@@ -203,7 +220,9 @@ class EvaluationSummary(BaseModel):
     # fmt: on
 
 
-def summarize_scores(scores: list[CaseScore]) -> EvaluationSummary:
+def summarize_scores(
+    scores: list[CaseScore], failed_runs: int = 0
+) -> EvaluationSummary:
     """
     The evaluation metrics
     over a set of case scores.
@@ -212,6 +231,7 @@ def summarize_scores(scores: list[CaseScore]) -> EvaluationSummary:
     required = sum(score.required_fields for score in scores)
     return EvaluationSummary(
         files=len(scores),
+        failed_runs=failed_runs,
         mapping_accuracy=_rate(sum(s.correct_fields for s in scores), fields),
         required_mapping_accuracy=_rate(
             sum(s.correct_required_fields for s in scores), required

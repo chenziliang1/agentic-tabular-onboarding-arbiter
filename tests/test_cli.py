@@ -5,6 +5,7 @@ import sys
 import pytest
 
 from onboarding_arbiter import cli
+from onboarding_arbiter.api import OnboardingConfig
 from onboarding_arbiter.models.claude_cli import ClaudeCliModel
 from onboarding_arbiter.use_cases.distributor_sales import DATA_DIR, get_golden_case
 from tests.agents import decide, field_of, read_all, report
@@ -84,11 +85,55 @@ def test_evaluate(scripted, tmp_path, capsys):
     assert len(scores["single"]["scores"]) == 2
 
 
+def test_errors_are_one_line(scripted, tmp_path, capsys):
+    arguments = ["onboard", str(tmp_path / "nope.tsv")]
+    assert cli.main(arguments) == cli.EXIT_ERROR
+    assert capsys.readouterr().err.startswith("error: FileNotFoundError")
+    with pytest.raises(FileNotFoundError):
+        cli.main([*arguments, "--debug"])
+
+
+def test_own_schema_does_not_get_the_examples_settings(monkeypatch, capsys):
+    """The example's business notes and golden files belong to its schema."""
+    seen = []
+    monkeypatch.setattr(cli, "run_onboard", lambda a: seen.append(a.config) or 0)
+    own = "onboarding_arbiter.use_cases.shipment_ledger:ShipmentFields"
+    cli.main(["onboard", "x.tsv"])
+    cli.main(["onboard", "x.tsv", "--schema", own])
+    assert seen[0].agent.cross_field_notes
+    assert seen[1] == OnboardingConfig()
+    with pytest.raises(SystemExit) as e:
+        cli.main(["evaluate", "--schema", own])
+    assert e.value.code == 2
+    assert "needs --cases" in capsys.readouterr().err
+
+
+def test_a_broken_agent_is_no_score(monkeypatch, tmp_path, capsys):
+    """An outage of the arbiter must not count as the mode being wrong."""
+
+    def script(turn):
+        return correct(turn) if field_of(turn) else ConnectionError("usage limit")
+
+    monkeypatch.setattr(cli, "parse_model", lambda text: ScriptedModel(script))
+    output = tmp_path / "scores.json"
+    arguments = ["evaluate", "--only", "01-clean.tsv", "--runs-dir", str(tmp_path)]
+    assert cli.main([*arguments, "--output", str(output)]) == 1
+    scores = json.loads(output.read_text())
+    for mode in ("single", "arbitrated"):
+        assert scores[mode]["scores"] == []
+        assert scores[mode]["summary"]["failed_runs"] == 1
+        assert "usage limit" in scores[mode]["errors"][0]["error"]
+
+
 def test_evaluate_reports_errors(scripted, tmp_path, capsys):
     arguments = ["evaluate", "--only", "01-clean.tsv", "--mode", "single"]
     assert cli.main([*arguments, "--model", "bad"]) == 1
     assert "error: down" in capsys.readouterr().out
-    assert cli.main(["evaluate", "--only", "nope.tsv"]) == 1
+    arguments += ["--only", "nope.tsv"]
+    assert cli.main(arguments) == 1
+    assert "nope.tsv" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        cli.main(["evaluate", "--repeat", "0"])
 
 
 def test_module_entry_point(monkeypatch, capsys):

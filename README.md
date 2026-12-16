@@ -41,10 +41,10 @@ python3 -m venv .venv
 | --- | --- |
 | `--mode arbitrated` / `single` | 多 subagent 加仲裁 (默认) / 单个 Agent 决定全部字段 |
 | `--model`, `--arbiter-model` | `claude-cli:<模型>` 或 `bedrock:<模型 ID>`; 仲裁可以用另一个模型 |
-| `--schema`, `--config` | 自己的 schema 和设置, 写成 `包.模块:名字` |
+| `--schema`, `--config` | 自己的 schema 和设置, 写成 `包.模块:名字`. 只给 `--schema` 时用框架默认设置, 不带样例的业务说明 |
 | `--runs-dir` | 运行文件夹放在哪里, 默认 `runs/` |
 
-退出码: 0 已载入, 3 需要人决定, 1 失败.
+退出码: 0 已载入, 3 需要人决定, 1 数据未通过, 4 运行出错没有结果 (加 `--debug` 看堆栈).
 
 用样例文件给两种模式打分:
 
