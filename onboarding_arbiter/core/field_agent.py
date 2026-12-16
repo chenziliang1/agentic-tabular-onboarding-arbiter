@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from pydantic import BaseModel, Field
+from strands import Agent
 from strands.hooks import AfterToolCallEvent
 
 from .agent import (
@@ -21,8 +22,9 @@ from .agent import (
     OnboardingSession,
     ToolCallLog,
     new_agent,
+    start,
+    sum_attempts,
     tool_summary,
-    try_ask,
 )
 from .candidates import CandidateEvidence, ColumnProfile, MappingContext
 from .dossier import (
@@ -144,21 +146,25 @@ def _run_one_field(
         writer = dossier.open_field(spec.field_name)
         log = ToolCallLog()
         tools = [writer.write_note, *session.tools(), *extra_tools]
-        agent = new_agent(
-            model,
-            build_field_system_prompt(
-                spec,
-                others,
+
+        def build(log: ToolCallLog = log, tools: list[T.Any] = tools) -> Agent:
+            agent = new_agent(
+                model,
+                build_field_system_prompt(
+                    spec,
+                    others,
+                    tools,
+                    agent_config=agent_config,
+                    field_agent_config=field_agent_config,
+                    validation_config=validation_config,
+                ),
                 tools,
-                agent_config=agent_config,
-                field_agent_config=field_agent_config,
-                validation_config=validation_config,
-            ),
-            tools,
-        )
-        agent.add_hook(log.record, AfterToolCallEvent)
-        report, run = try_ask(
-            agent,
+            )
+            agent.add_hook(log.record, AfterToolCallEvent)
+            return agent
+
+        _, report, run = start(
+            build,
             build_field_user_prompt(spec, context, field_agent_config),
             FieldReport,
             max_turns=field_agent_config.max_turns,
@@ -171,11 +177,7 @@ def _run_one_field(
         if report is not None or attempt == field_agent_config.max_attempts:
             break
         writer.abandon()
-    if len(runs) > 1:
-        run = AgentRun.combine(runs, seconds=sum(r.seconds for r in runs))
-        run.error = runs[-1].error
-        run.parts = []
-    run.name = f"field:{spec.field_name}"
+    run = sum_attempts(f"field:{spec.field_name}", runs)
     if report is not None:
         report = report.clipped()
     analysis = FieldAnalysis(

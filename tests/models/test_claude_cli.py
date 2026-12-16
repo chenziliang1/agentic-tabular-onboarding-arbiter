@@ -1,9 +1,11 @@
+import asyncio
 import json
 import stat
 import sys
 
 import pytest
 from strands import Agent, tool
+from strands.types.exceptions import ModelThrottledException
 
 from onboarding_arbiter.models.claude_cli import (
     ClaudeCliError,
@@ -153,6 +155,22 @@ def test_agent_loop_through_the_cli(cli):
     assert (usage["inputTokens"], usage["outputTokens"]) == (210, 14)
 
 
+def test_half_a_character_does_not_stop_the_agent(cli):
+    """JSON may hold "\\ud83d", which nothing can encode."""
+    half = "\\ud83d"
+    action = '{"actions": [{"name": "echo", "input": {"text": "x' + half + '"}}]}'
+    final = '{"text": "bye' + half + '"}'
+
+    @tool
+    def echo(text: str) -> str:
+        """Echo."""
+        return text
+
+    agent = Agent(model=cli(ok(action), ok(final)), tools=[echo], callback_handler=None)
+    assert str(agent("go")).strip() == "bye?"
+    assert "x?" in cli.log()[1]["stdin"]
+
+
 def test_unreadable_reply_is_sent_back(cli):
     model = cli(ok("I will add them."), ok('{"text": "5"}'))
     agent = Agent(model=model, tools=[add], callback_handler=None)
@@ -178,6 +196,22 @@ class TestFailures:
     def test_error_result(self, cli):
         with pytest.raises(ClaudeCliError, match="not logged in"):
             self.call(cli(json.dumps({"is_error": True, "result": "not logged in"})))
+
+    @pytest.mark.parametrize(
+        "message, retried",
+        [
+            ("API Error: 529 Overloaded", True),
+            ("API Error: 429 rate_limit_error", True),
+            ("API Error: 429 You've hit your limit, resets 3pm", False),
+            ("Claude usage limit reached", False),
+            ("5290 tokens is too much", False),
+        ],
+    )
+    def test_only_overload_is_worth_waiting_for(self, cli, message, retried):
+        expected = ModelThrottledException if retried else ClaudeCliError
+        with pytest.raises(expected):
+            model = cli(json.dumps({"is_error": True, "result": message}))
+            asyncio.run(model.reply([{"role": "user", "content": [{"text": "go"}]}]))
 
     def test_output_is_not_json(self, cli):
         with pytest.raises(ClaudeCliError, match="boom"):

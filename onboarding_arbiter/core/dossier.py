@@ -23,11 +23,11 @@ import threading
 import typing as T
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from strands import tool
 from strands.hooks import BeforeModelCallEvent
 
-from .agent import DecisionIssueKind
+from .agent import DecisionIssueKind, none_to_list, none_to_text
 from .candidates import (
     CandidateEvidence,
     ColumnComparison,
@@ -88,6 +88,13 @@ class FieldReport(BaseModel):
     suggestion: str = Field(default="", description="For a problem: what the data provider should change in the file.")
     message_to_arbiter: str = Field(default="", description="Anything the arbiter should weigh across fields, such as a column another field may also want.")
     # fmt: on
+
+    _lists = field_validator("assessments", "issue_candidates", mode="before")(
+        none_to_list
+    )
+    _texts = field_validator("suggestion", "message_to_arbiter", mode="before")(
+        none_to_text
+    )
 
     def clipped(self) -> FieldReport:
         """
@@ -409,8 +416,11 @@ def written_by(path: str) -> str:
     """
     Who wrote a dossier file: "agent" for claims, "code" for measured facts.
     """
-    if path.endswith("/analysis.json") or "/notes/" in path:
-        return "agent"
+    # By position: a target field may itself be called "notes".
+    parts = path.split("/")
+    if parts[0] == "fields" and len(parts) > 2:
+        if parts[2:] == ["analysis.json"] or (parts[2] == "notes" and parts[3:]):
+            return "agent"
     return "code"
 
 

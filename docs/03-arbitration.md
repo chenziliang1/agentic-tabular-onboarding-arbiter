@@ -57,6 +57,6 @@ Briefing 直接进入提示词, 所以只包含代码算出的值和固定词汇
 
 ### 仲裁失败
 
-仲裁崩溃或没给出答案时, `decision.json` 的 `status` 是 `failed`, 结果停在 needs_review.
+仲裁崩溃或没给出答案时, 会在同一批文件上重新开始一次对话. 仍然失败的话, `decision.json` 的 `status` 是 `failed`, 结果停在 needs_review, subagent 的文件全部保留.
 
 之后走与单 Agent 模式相同的 Plan 校验: 列复用, 置信度阈值, 平局, 解析率, 主键重复.

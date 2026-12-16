@@ -17,6 +17,7 @@ from onboarding_arbiter.core.pipeline import (
     OnboardingConfig,
     fixed_plan_step,
     onboard,
+    single_mapping_step,
 )
 from onboarding_arbiter.core.plan_validation import (
     ValidationConfig,
@@ -160,6 +161,41 @@ def test_plan_validation_still_runs_after_the_arbiter(tmp_path):
     assert [i.kind for i in result.plan.issues] == ["duplicate_identifier"]
     final = (result.run_dir / "arbitration/final_plan.json").read_text()
     assert "duplicate_identifier" in final
+
+
+def named(name):
+    return tool(name=name, description="mine")(lambda: {})
+
+
+@pytest.mark.parametrize(
+    "name, modes",
+    [
+        ("run_sql", ["single", "arbitrated"]),
+        ("AgentAnswer", ["single", "arbitrated"]),
+        ("read-files", ["arbitrated"]),
+        ("write_note", ["arbitrated"]),
+        ("FieldReport", ["arbitrated"]),
+    ],
+)
+def test_extra_tools_cannot_replace_built_in_ones(path, name, modes):
+    for mode in modes:
+        with pytest.raises(ValueError, match="is taken"):
+            onboard(FIELDS, path, model="m", mode=mode, extra_tools=[named(name)])
+    with pytest.raises(ValueError, match="is taken"):
+        single_mapping_step("m", extra_tools=[named("a_b"), named("a-b")])
+    # The single agent has no files to read, so the name is free there.
+    assert single_mapping_step("m", extra_tools=[named("read_files"), object()])
+
+
+def test_a_wrong_arbiter_model_fails_before_anything_is_paid_for(path, tmp_path):
+    model = ScriptedModel(agents)
+
+    def broken():
+        raise RuntimeError("no API key")
+
+    with pytest.raises(RuntimeError, match="no API key"):
+        onboard(FIELDS, path, model=model, arbiter_model=broken, runs_dir=tmp_path)
+    assert model.turns == []
 
 
 def test_single(path):

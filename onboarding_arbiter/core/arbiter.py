@@ -13,6 +13,7 @@ from collections import defaultdict
 from pathlib import Path
 
 from pydantic import BaseModel, Field
+from strands import Agent
 from strands.hooks import AfterToolCallEvent, BeforeModelCallEvent
 
 from .agent import (
@@ -25,8 +26,9 @@ from .agent import (
     new_model,
     no_plan_returned,
     plan_from_answer,
+    start,
+    sum_attempts,
     tool_summary,
-    try_ask,
 )
 from .dossier import (
     Dossier,
@@ -39,7 +41,7 @@ from .dossier import (
 )
 from .field_spec import FieldSpec
 from .gate import apply_gate
-from .mapping_plan import FieldRuling, MappingOutcome, MappingPlan
+from .mapping_plan import AgentRun, FieldRuling, MappingOutcome, MappingPlan
 from .plan_validation import ValidationConfig
 from .read_table import ROW_NO_COLUMN
 from .templating import TEMPLATES_DIR, render_template
@@ -64,6 +66,7 @@ class ArbiterConfig(BaseModel):
 
     # fmt: off
     max_turns: int = Field(default=30, ge=1)  #: Most model turns per question to the arbiter.
+    max_attempts: int = Field(default=2, ge=1)  #: Conversations started before the run ends without a decision.
     max_reminders: int = Field(default=1, ge=0)  #: Times it is sent back to read analyses it skipped.
     system_prompt_template: Path | None = Field(default=None)  #: Replaces the default system prompt template.
     user_prompt_template: Path | None = Field(default=None)  #: Replaces the default user message template.
@@ -197,6 +200,89 @@ def decision_markdown(rulings: list[FieldRuling], plan: MappingPlan) -> str:
     return "\n".join(lines)
 
 
+class _Attempt(T.NamedTuple):
+    """One attempt at asking the arbiter."""
+
+    answer: AgentAnswer | None
+    run: AgentRun
+    unread: list[str]
+    reminders: int
+    log: ToolCallLog
+
+
+def _ask_arbiter(
+    session: OnboardingSession,
+    model: ModelSource,
+    files: dict[str, str],
+    required: list[str],
+    briefing: str,
+    *,
+    agent_config: AgentConfig,
+    arbiter_config: ArbiterConfig,
+    validation_config: ValidationConfig,
+    extra_tools: list[T.Any],
+) -> _Attempt:
+    """
+    One conversation with the arbiter, which ends when it has answered with
+    every analysis in view, or will not.
+    """
+    desk = ReadingDesk(files, required)
+    log = ToolCallLog()
+    tools = [*desk.tools(), *session.tools(), *extra_tools]
+
+    def build() -> Agent:
+        system_prompt = render_template(
+            arbiter_config.system_prompt_template or ARBITER_SYSTEM_PROMPT_TEMPLATE,
+            specs=list(session.specs.values()),
+            tools=[tool_summary(agent_tool) for agent_tool in tools],
+            table_name=TABLE_NAME,
+            row_no_column=ROW_NO_COLUMN,
+            review_threshold=validation_config.review_threshold,
+            allow_column_reuse=validation_config.allow_column_reuse,
+            cross_field_notes=agent_config.cross_field_notes,
+            extra_instructions=agent_config.extra_instructions,
+        )
+        agent = new_agent(model, system_prompt, tools)
+        agent.add_hook(log.record, AfterToolCallEvent)
+        agent.add_hook(desk.look, BeforeModelCallEvent)
+        return agent
+
+    prompt = render_template(
+        arbiter_config.user_prompt_template or ARBITER_USER_PROMPT_TEMPLATE,
+        briefing=briefing,
+        files=list(files),
+    )
+    max_turns = arbiter_config.max_turns
+    agent, answer, run = start(build, prompt, AgentAnswer, max_turns=max_turns)
+    unread = desk.unread()
+    reminders = 0
+    while answer is not None and unread and reminders < arbiter_config.max_reminders:
+        reminders += 1
+        listed = "\n".join(f"- {path}" for path in unread)
+
+        def same_agent(agent: Agent = agent) -> Agent:
+            if callable(model):
+                agent.model = new_model(model)
+            return agent
+
+        _, again, next_run = start(
+            same_agent,
+            f"You answered before reading these files:\n{listed}\n\n"
+            "Read them now, then answer for every target field again.",
+            AgentAnswer,
+            max_turns=max_turns,
+        )
+        if again is None:
+            # Keep the first answer; the gate escalates what was unread.
+            if next_run.turns:
+                run = next_run
+            run.error = next_run.error
+            break
+        # Metrics add up over a conversation, so the last run covers it all.
+        answer, run, unread = again, next_run, desk.unread()
+    return _Attempt(answer, run, unread, reminders, log)
+
+
 def run_arbiter(
     session: OnboardingSession,
     model: ModelSource,
@@ -211,73 +297,49 @@ def run_arbiter(
     Let the arbiter read the dossier and decide, then pass its decision through
     the gate. Everything is written to ``arbitration/``.
 
+    A failed attempt is repeated in a new conversation over the same files.
     Never raises for a failing model: without an answer the plan holds one
     issue, so the run ends at needs_review with the subagents' work kept.
     """
-    agent_config = agent_config or AgentConfig()
     arbiter_config = arbiter_config or ArbiterConfig()
     validation_config = validation_config or ValidationConfig()
     specs = session.specs
     analyses = {name: dossier.read_analysis(name) for name in specs}
     files = dossier.index()
     paths = {name: f"fields/{name}/analysis.json" for name in specs}
-    desk = ReadingDesk(files, [path for path in paths.values() if path in files])
+    required = [path for path in paths.values() if path in files]
     briefing = build_briefing(
         specs.values(), session.raw_table.columns, analyses, validation_config
     )
     write_text(dossier.arbitration / "briefing.md", briefing)
 
-    tools = [*desk.tools(), *session.tools(), *(extra_tools or [])]
-    log = ToolCallLog()
-    agent = new_agent(
-        model,
-        render_template(
-            arbiter_config.system_prompt_template or ARBITER_SYSTEM_PROMPT_TEMPLATE,
-            specs=list(specs.values()),
-            tools=[tool_summary(agent_tool) for agent_tool in tools],
-            table_name=TABLE_NAME,
-            row_no_column=ROW_NO_COLUMN,
-            review_threshold=validation_config.review_threshold,
-            allow_column_reuse=validation_config.allow_column_reuse,
-            cross_field_notes=agent_config.cross_field_notes,
-            extra_instructions=agent_config.extra_instructions,
-        ),
-        tools,
-    )
-    agent.add_hook(log.record, AfterToolCallEvent)
-    agent.add_hook(desk.look, BeforeModelCallEvent)
-    prompt = render_template(
-        arbiter_config.user_prompt_template or ARBITER_USER_PROMPT_TEMPLATE,
-        briefing=briefing,
-        files=list(files),
-    )
-    max_turns = arbiter_config.max_turns
-    answer, run = try_ask(agent, prompt, AgentAnswer, max_turns=max_turns)
-    unread = desk.unread()
-    reminders = 0
-    while answer is not None and unread and reminders < arbiter_config.max_reminders:
-        reminders += 1
-        listed = "\n".join(f"- {path}" for path in unread)
-        agent.model = new_model(model) if callable(model) else agent.model
-        again, run = try_ask(
-            agent,
-            f"You answered before reading these files:\n{listed}\n\n"
-            "Read them now, then answer for every target field again.",
-            AgentAnswer,
-            max_turns=max_turns,
+    runs = []
+    for _ in range(arbiter_config.max_attempts):
+        attempt = _ask_arbiter(
+            session,
+            model,
+            files,
+            required,
+            briefing,
+            agent_config=agent_config or AgentConfig(),
+            arbiter_config=arbiter_config,
+            validation_config=validation_config,
+            extra_tools=list(extra_tools or []),
         )
-        if again is None:
-            break  # keep the first answer; the gate escalates what was unread
-        answer, unread = again, desk.unread()
-    run.name = "arbiter"
+        runs.append(attempt.run)
+        if attempt.answer is not None:
+            break
+    answer, unread = attempt.answer, attempt.unread
+    run = sum_attempts("arbiter", runs)
 
     unread_fields = [name for name in specs if paths[name] in unread]
     decision: dict[str, T.Any] = {
         "status": "failed" if answer is None else "ok",
         "error": run.error,
-        "read": [path for path in desk.required if path not in unread],
+        "read": [path for path in required if path not in unread],
         "unread": unread,
-        "reminders": reminders,
+        "attempts": len(runs),
+        "reminders": attempt.reminders,
         "answer": None if answer is None else answer.model_dump(mode="json"),
     }
     rulings: list[FieldRuling] = []
@@ -302,7 +364,7 @@ def run_arbiter(
         if answer is not None
         else f"# Decision\n\nThe arbiter gave no answer: {run.error}\n",
     )
-    write_jsonl(dossier.arbitration / "tool_calls.jsonl", log.calls)
+    write_jsonl(dossier.arbitration / "tool_calls.jsonl", attempt.log.calls)
     write_json(dossier.arbitration / "run.json", run)
     return MappingOutcome(
         plan=plan, agent_run=run, rulings=rulings, run_dir=dossier.root

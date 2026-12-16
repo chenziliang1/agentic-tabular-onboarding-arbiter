@@ -146,6 +146,47 @@ class TestReading:
         assert "down" in outcome.agent_run.error
 
 
+def test_a_failed_attempt_is_repeated_over_the_same_files(run):
+    starts = []
+
+    def script(turn):
+        if turn.number == 1:
+            starts.append(1)
+        if len(starts) == 1 and turn.number == 2:
+            return ConnectionError("overloaded")
+        return careful(turn)
+
+    outcome = run(script)
+    assert outcome.plan.is_resolved
+    assert run.decision()["attempts"] == 2
+    assert outcome.agent_run.error is None
+    assert outcome.agent_run.turns == 4  # both attempts are paid for
+
+
+def test_a_model_that_cannot_be_built_is_a_failed_arbiter(run):
+    def factory():
+        raise RuntimeError("no API key")
+
+    outcome = run(careful, model=factory)
+    assert run.decision()["status"] == "failed"
+    assert "no API key" in outcome.agent_run.error
+
+
+def test_a_model_that_cannot_be_rebuilt_keeps_the_first_answer(run):
+    made = []
+
+    def factory():
+        made.append(1)
+        if len(made) > 1:
+            raise RuntimeError("no API key")
+        return ScriptedModel(lambda turn: decide(**GOOD))
+
+    outcome = run(careful, model=factory)
+    assert len(outcome.plan.mappings) == 3
+    assert "no API key" in outcome.agent_run.error
+    assert outcome.agent_run.turns == 1
+
+
 def test_a_failing_arbiter_ends_in_one_issue(run):
     outcome = run(lambda turn: ConnectionError("network down"))
     assert [i.kind for i in outcome.plan.issues] == ["other"]

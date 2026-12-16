@@ -22,10 +22,18 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from .agent import AgentConfig, ModelSource, OnboardingSession, run_mapping_agent
+from .agent import (
+    AgentAnswer,
+    AgentConfig,
+    ModelSource,
+    OnboardingSession,
+    check_extra_tools,
+    new_agent,
+    run_mapping_agent,
+)
 from .arbiter import ArbiterConfig, run_arbiter
 from .candidates import MappingContext, RankingConfig, build_mapping_context
-from .dossier import Dossier, write_json
+from .dossier import Dossier, FieldReport, FieldWriter, ReadingDesk, write_json
 from .executor import OnboardingResult, execute, needs_review_result
 from .field_agent import FieldAgentConfig, run_field_agents
 from .field_spec import check_field_def_enum
@@ -36,6 +44,14 @@ from .workspace import Workspace
 
 #: Who decides the plan when a model is given.
 Mode = T.Literal["arbitrated", "single"]
+
+#: The tools every agent has.
+SESSION_TOOLS = (
+    OnboardingSession.run_sql,
+    OnboardingSession.get_column_values,
+    OnboardingSession.probe_field,
+    OnboardingSession.compare_columns,
+)
 
 #: Where run folders go by default, relative to the working directory.
 DEFAULT_RUNS_DIR = Path("runs")
@@ -72,6 +88,7 @@ def single_mapping_step(
     A Mapping Step where one agent decides every field.
     """
     config = onboarding_config or OnboardingConfig()
+    check_extra_tools(extra_tools, [*SESSION_TOOLS, AgentAnswer])
 
     def step(session: OnboardingSession, context: MappingContext) -> MappingOutcome:
         return run_mapping_agent(
@@ -101,9 +118,21 @@ def arbitrated_mapping_step(
     :param arbiter_model: model of the arbiter; the subagents' when None.
     """
     config = onboarding_config or OnboardingConfig()
+    check_extra_tools(
+        extra_tools,
+        [
+            *SESSION_TOOLS,
+            *(FieldWriter.write_note, ReadingDesk.list_files, ReadingDesk.read_files),
+            *(FieldReport, AgentAnswer),
+        ],
+    )
+    last_model = model if arbiter_model is None else arbiter_model
 
     def step(session: OnboardingSession, context: MappingContext) -> MappingOutcome:
         started = time.perf_counter()
+        # A wrong setting of the arbiter's model should fail now, not after
+        # every subagent has been paid for.
+        new_agent(last_model, "", [])
         dossier = Dossier.create(
             runs_dir, session.field_def_enum, session.raw_table, context
         )
@@ -119,7 +148,7 @@ def arbitrated_mapping_step(
         )
         outcome = run_arbiter(
             session,
-            model if arbiter_model is None else arbiter_model,
+            last_model,
             dossier,
             agent_config=config.agent,
             arbiter_config=config.arbiter,

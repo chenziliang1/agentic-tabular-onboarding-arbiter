@@ -19,12 +19,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import tempfile
 import typing as T
 
 from pydantic import ValidationError
 from strands.models.model import Model
+from strands.types.exceptions import ModelThrottledException
 
 from .streaming import Reply, ToolCall, reply_events
 
@@ -131,6 +133,33 @@ def render_system_prompt(
     return "\n".join(parts)
 
 
+def _without_surrogates(value: T.Any) -> T.Any:
+    """
+    A JSON value whose strings can be encoded. JSON lets a model write half of
+    a character pair, such as ``"\\ud83d"``, which no later step could store.
+    """
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [_without_surrogates(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _without_surrogates(key): _without_surrogates(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def _is_overload(message: str) -> bool:
+    """
+    Whether waiting a little can help. An account's usage limit also comes as
+    a 429, but lasts for hours.
+    """
+    if re.search(r"usage limit|hit your limit|resets", message, re.I):
+        return False
+    return re.search(r"\b(429|529)\b|overloaded", message, re.I) is not None
+
+
 def parse_reply(text: str, tool_names: list[str]) -> tuple[str, list[ToolCall]]:
     """
     Read the model's JSON object, tolerating a code fence or words around it.
@@ -144,6 +173,7 @@ def parse_reply(text: str, tool_names: list[str]) -> tuple[str, list[ToolCall]]:
         data, _ = json.JSONDecoder(strict=False).raw_decode(text[start:])
     except json.JSONDecodeError as e:
         raise ValueError(f"the reply is not valid JSON: {e}") from e
+    data = _without_surrogates(data)
     actions = data.get("actions") or []
     if not isinstance(actions, list):
         raise ValueError('"actions" must be a list')
@@ -213,7 +243,7 @@ class ClaudeCliModel(Model):
         # project instructions, leak into the model's context.
         with tempfile.TemporaryDirectory(prefix="claude-cli-") as folder:
             path = os.path.join(folder, "system_prompt.md")
-            with open(path, "w", encoding="utf-8") as f:
+            with open(path, "w", encoding="utf-8", errors="replace") as f:
                 f.write(system_prompt)
             try:
                 process = await asyncio.create_subprocess_exec(
@@ -230,7 +260,7 @@ class ClaudeCliModel(Model):
                 ) from e
             try:
                 stdout, stderr = await asyncio.wait_for(
-                    process.communicate(prompt.encode("utf-8")), self.timeout
+                    process.communicate(prompt.encode("utf-8", "replace")), self.timeout
                 )
             except TimeoutError as e:
                 raise ClaudeCliError(f"no reply within {self.timeout:g} s") from e
@@ -244,7 +274,10 @@ class ClaudeCliModel(Model):
             detail = (stderr or stdout).decode("utf-8", "replace").strip()[:500]
             raise ClaudeCliError(f"exit code {process.returncode}: {detail}") from e
         if data.get("is_error"):
-            raise ClaudeCliError(str(data.get("result") or data.get("subtype")))
+            message = str(data.get("result") or data.get("subtype"))
+            if _is_overload(message):
+                raise ModelThrottledException(message)  # Strands waits and retries
+            raise ClaudeCliError(message)
         return data
 
     async def reply(

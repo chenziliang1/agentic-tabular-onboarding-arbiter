@@ -112,10 +112,18 @@ DecisionIssueKind = T.Literal[
 ]
 
 
-def _none_to_list(value: T.Any) -> T.Any:
-    if value is None:
-        return []
-    return value
+def none_to_list(value: T.Any) -> T.Any:
+    """
+    Validator for a list in an answer: smaller models write null for none.
+    """
+    return [] if value is None else value
+
+
+def none_to_text(value: T.Any) -> T.Any:
+    """
+    Validator for an optional text in an answer: null means empty.
+    """
+    return "" if value is None else value
 
 
 class FieldDecision(BaseModel):
@@ -134,7 +142,8 @@ class FieldDecision(BaseModel):
     suggestion: str = Field(default="", description="For an issue: what the data provider should change in the file.")
     # fmt: on
 
-    _lists = field_validator("issue_candidates", mode="before")(_none_to_list)
+    _lists = field_validator("issue_candidates", mode="before")(none_to_list)
+    _texts = field_validator("suggestion", mode="before")(none_to_text)
 
 
 class AgentAnswer(BaseModel):
@@ -146,7 +155,7 @@ class AgentAnswer(BaseModel):
     decisions: list[FieldDecision] = Field(default_factory=list, description="Exactly one decision per target field. Always a list, never null.")
     # fmt: on
 
-    _lists = field_validator("decisions", mode="before")(_none_to_list)
+    _lists = field_validator("decisions", mode="before")(none_to_list)
 
 
 def plan_from_answer(
@@ -640,6 +649,62 @@ def try_ask(
             agent.event_loop_metrics, model_id_of(agent.model), "exception", error
         )
         return None, run
+
+
+def start(
+    build: T.Callable[[], Agent],
+    prompt: str,
+    answer_model: type[AnswerT],
+    *,
+    max_turns: int,
+) -> tuple[Agent | None, AnswerT | None, AgentRun]:
+    """
+    Build an agent and :func:`try_ask` it. Building can fail too, for example
+    when a provider finds no credentials; that also ends up in the run.
+    """
+    try:
+        agent = build()
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+        return None, None, AgentRun(stop_reason="exception", error=error)
+    answer, run = try_ask(agent, prompt, answer_model, max_turns=max_turns)
+    return agent, answer, run
+
+
+def sum_attempts(name: str, runs: list[AgentRun]) -> AgentRun:
+    """
+    One run for several attempts of the same agent: the cost of all of them,
+    and the outcome of the last.
+    """
+    run = runs[-1]
+    if len(runs) > 1:
+        run = AgentRun.combine(runs, seconds=sum(r.seconds for r in runs))
+        run.error = runs[-1].error
+        run.parts = []
+    run.name = name
+    return run
+
+
+def check_extra_tools(extra_tools: list[T.Any] | None, reserved: list[T.Any]) -> None:
+    """
+    Refuse a caller's tool that has the name of a built-in one: Strands would
+    silently replace it.
+
+    :param reserved: built-in tools, and the answer models, whose names Strands
+        also uses as tool names.
+    :raises ValueError: on a clash, or when two extra tools share a name.
+    """
+    taken = set()
+    for item in reserved:
+        name = getattr(item, "tool_name", None) or getattr(item, "__name__", "")
+        taken.add(name.replace("-", "_"))
+    for item in extra_tools or []:
+        name = getattr(item, "tool_name", None)
+        if name is None:
+            continue  # a tool provider, whose names are not known yet
+        if name.replace("-", "_") in taken:
+            raise ValueError(f"the tool name {name!r} is taken; rename the extra tool")
+        taken.add(name.replace("-", "_"))
 
 
 def run_mapping_agent(

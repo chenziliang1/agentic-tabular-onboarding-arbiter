@@ -19,6 +19,7 @@ from onboarding_arbiter.core.dossier import (
     make_run_id,
     measure_evidence,
     write_text,
+    written_by,
 )
 from onboarding_arbiter.core.mapping_plan import AgentRun
 from tests.fixtures import (
@@ -225,6 +226,16 @@ def test_clipped_report_always_fits_one_read():
         assessments=[ColumnAssessment(column="c", fit="weak", reason=long)] * 100,
     ).clipped()
     assert len(big.model_dump_json()) < MAX_READ_CHARS
+
+
+def test_written_by_goes_by_position():
+    """A target field may itself be called "notes"."""
+    agent = ["analysis.json", "notes/x.md", "notes/analysis.json"]
+    code = ["evidence.json", "tool_calls.jsonl"]
+    for field in ("notes", "note"):
+        assert {written_by(f"fields/{field}/{name}") for name in agent} == {"agent"}
+        assert {written_by(f"fields/{field}/{name}") for name in code} == {"code"}
+    assert written_by("context/schema.md") == "code"
 
 
 class TestReadingDesk:

@@ -44,7 +44,8 @@ def run(session, tmp_path):
         dossier = Dossier.create(tmp_path / "runs", FIELDS, session.raw_table, context)
         run.dossier = dossier
         run.model = ScriptedModel(script)
-        return run_field_agents(session, context, run.model, dossier, **kwargs)
+        model = kwargs.pop("model", run.model)
+        return run_field_agents(session, context, model, dossier, **kwargs)
 
     run = go
     return run
@@ -154,6 +155,27 @@ def test_one_failure_does_not_stop_the_others(run, reply, problem):
     # Code still measures its own shortlist for the arbiter and for people.
     evidence = run.dossier.field_folder("order_date") / "evidence.json"
     assert json.loads(evidence.read_text())["columns"][0]["column"] == "Order Date"
+
+
+def test_a_failing_factory_costs_one_attempt(run):
+    model, made = ScriptedModel(study), []
+
+    def factory():
+        made.append(1)
+        if len(made) == 1:
+            raise ConnectionError("no token yet")
+        return model
+
+    runs = run(study, model=factory, field_agent_config=FieldAgentConfig(max_workers=1))
+    assert [r.error for r in runs] == [None] * 3
+    assert len(made) == 4
+
+
+def test_null_lists_and_texts_mean_empty(run):
+    nulls = dict(assessments=None, issue_candidates=None)
+    nulls |= dict(suggestion=None, message_to_arbiter=None)
+    runs = run(lambda turn: report(ANSWERS[field_of(turn)], **nulls))
+    assert [r.turns for r in runs] == [1, 1, 1]
 
 
 def test_all_failing_is_an_error(run):
