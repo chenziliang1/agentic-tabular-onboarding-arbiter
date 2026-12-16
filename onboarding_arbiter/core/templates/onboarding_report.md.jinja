@@ -1,0 +1,283 @@
+{#-
+Onboarding report. The opening depends on the status: needs_review starts with
+the decisions a person must make, partial with what was set aside, failed with
+why it failed. Every report then lists the findings that set nothing aside,
+then shows the mappings, how the subagents and the arbiter reached them (when
+an arbiter decided), what code saw before any agent ran, the result tables,
+the agent run, and the raw Mapping Context. "Set aside" is the user-facing word
+for quarantine.
+
+Variables: source_name, source_path, model_id, result (OnboardingResult),
+context (MappingContext or None), mapped and normalized (TableSample or None),
+quarantine (TableSample or None), profile_samples.
+Filters: cell (a data value: shows *null* and *empty*), text (any other value,
+escaped), num (two decimals), pct (percent).
+-#}
+{%- macro table(header, rows, data=false) -%}
+{{ "| " ~ (header | map("text") | join(" | ")) ~ " |" }}
+{{ "|" ~ (" --- |" * (header | length)) }}
+{% for row in rows %}
+{{ "| " ~ (row | map("cell" if data else "text") | join(" | ")) ~ " |" }}
+{% endfor %}
+{%- endmacro -%}
+
+{%- macro sample(view) -%}
+{% if view.segments | length == 1 %}
+All {{ view.total_rows }} rows.
+{% else %}
+{{ view.shown_rows }} of {{ view.total_rows }} rows: start, middle, and end.
+{% endif %}
+
+{% set rows = [] %}
+{% for segment in view.segments %}
+{% if not loop.first %}{% set _ = rows.append(["..."] * (view.header | length)) %}{% endif %}
+{% for row in segment %}{% set _ = rows.append(row) %}{% endfor %}
+{% endfor %}
+{{ table(view.header, rows, data=true) }}
+{%- endmacro -%}
+
+{%- macro findings_table(findings, last="action") -%}
+{% set rows = [] %}
+{% for f in findings %}
+{% set _ = rows.append([f.field_name or f.source_column or "", f.kind | replace("_", " "), f.affected_count, f.row_nos | join(", "), f.examples | join(", "), f.action_taken if last == "action" else f.message]) %}
+{% endfor %}
+{{ table(["field", "problem", "rows", "row numbers", "examples", last if last == "action" else "explanation"], rows) }}
+{%- endmacro -%}
+
+{%- macro evidence_table(columns) -%}
+{% set rows = [] %}
+{% for c in columns %}
+{% set _ = rows.append(["`" ~ c.column ~ "`", c.name_tier, c.parse_rate | pct, c.null_rate | pct, "" if c.distinct_rate is none else c.distinct_rate | pct, c.failed_examples | join(", ")]) %}
+{% endfor %}
+{{ table(["column", "name tier", "parses", "empty", "distinct", "values that failed"], rows) }}
+{%- endmacro -%}
+
+{%- set issue_titles = {
+    "ambiguous": "which column holds it?",
+    "no_candidate": "no column holds it",
+    "bad_values": "the values do not fit",
+    "duplicate_identifier": "values repeat",
+    "invalid_plan": "the plan is inconsistent",
+    "other": "something else needs a decision",
+} -%}
+{%- set plan_fields = (result.plan.mappings | map(attribute="field_name") | list) + (result.plan.issues | selectattr("field_name") | map(attribute="field_name") | list) -%}
+{%- set n_fields = context.fields | length if context is not none else plan_fields | unique | list | length -%}
+{%- set set_aside = result.findings | selectattr("rows_quarantined") | list -%}
+{%- set noted = result.findings | rejectattr("rows_quarantined") | rejectattr("severity", "equalto", "error") | list -%}
+{%- set n_mapped = result.plan.mappings | selectattr("source_column") | list | length -%}
+{%- set n_issues = result.plan.issues | length -%}
+
+# `{{ source_name }}`: {{ result.status | replace("_", " ") }}
+
+{% if result.status == "needs_review" %}
+{{ n_issues }} {{ "question needs" if n_issues == 1 else "questions need" }} your decision before this file can be loaded. Nothing was loaded yet.
+{% elif result.status == "partial" and result.quarantine_df.height %}
+{{ result.typed_df.height }} of {{ result.typed_df.height + result.quarantine_df.height }} rows were loaded; {{ result.quarantine_df.height }} were set aside. {{ n_mapped }} of {{ n_fields }} fields have a column.
+{% elif result.status == "partial" %}
+All {{ result.typed_df.height }} rows were loaded, with warnings. {{ n_mapped }} of {{ n_fields }} fields have a column.
+{% elif result.status == "success" %}
+All {{ result.typed_df.height }} rows were loaded. {{ n_mapped }} of {{ n_fields }} fields have a column.
+{% else %}
+The run failed; nothing was loaded.
+{% endif %}
+
+{% set meta = [["source", "`" ~ source_path ~ "`"]] %}
+{% if model_id %}{% set _ = meta.append(["model", "`" ~ model_id ~ "`"]) %}{% endif %}
+{% if result.agent_run is not none %}
+{% set _ = meta.append(["agent run", result.agent_run.turns ~ " turns, " ~ result.agent_run.tool_calls ~ " tool calls, " ~ result.agent_run.total_tokens ~ " tokens, " ~ (result.agent_run.seconds | num) ~ " s"]) %}
+{% endif %}
+{{ table(["", ""], meta) }}
+
+{% if result.status == "needs_review" %}
+## What needs your decision
+
+{% for issue in result.plan.issues %}
+### {{ loop.index }}. {{ ("`" ~ issue.field_name ~ "`") if issue.field_name else "The plan" }}: {{ issue_titles[issue.kind] }}
+
+{{ issue.message }}
+
+{% set ev = issue.evidence %}
+{% if ev is not none and ev.columns %}
+{% if issue.kind == "ambiguous" %}
+**The columns in question**
+{% else %}
+**How every column fares for this field**
+{% endif %}
+
+{{ evidence_table(ev.columns) }}
+
+{% endif %}
+{% if ev is not none and ev.comparisons %}
+**How they compare, over the whole file**
+
+{% for comparison in ev.comparisons %}
+- {{ comparison.summary() }}
+{% endfor %}
+
+{% endif %}
+{% if ev is not none and ev.duplicate_values %}
+**Repeated values**
+
+{% set rows = [] %}
+{% for value, row_nos in ev.duplicate_values.items() %}{% set _ = rows.append(["`" ~ value ~ "`", row_nos | join(", ")]) %}{% endfor %}
+{{ table(["value", "rows"], rows) }}
+
+{% endif %}
+{% if ev is not none and ev.sample_rows %}
+**Rows from the file**
+
+{{ table(ev.sample_columns, ev.sample_rows, data=true) }}
+
+{% endif %}
+{% if issue.suggestion %}
+**What to change in the file:** {{ issue.suggestion }}
+{% endif %}
+
+{% endfor %}
+{% elif result.status == "partial" and set_aside %}
+## What was set aside
+
+{{ findings_table(set_aside) }}
+
+{% if quarantine is not none %}
+### The rows set aside, as in the file
+
+{{ sample(quarantine) }}
+
+{% endif %}
+{% elif result.status == "failed" %}
+## Why it failed
+
+{{ findings_table(result.findings | selectattr("severity", "equalto", "error") | list, last="explanation") }}
+
+{% endif %}
+{% if noted %}
+## Also noted
+
+{% if result.status in ("success", "partial") %}
+Kept in the loaded data; nothing was set aside for these.
+{% else %}
+Noticed in the file; nothing was loaded.
+{% endif %}
+
+{{ findings_table(noted) }}
+
+{% endif %}
+## How the columns were mapped
+
+{% set rows = [] %}
+{% for m in result.plan.mappings %}
+{% set _ = rows.append([m.field_name, "(none)" if m.source_column is none else "`" ~ m.source_column ~ "`", m.confidence | num, m.rationale]) %}
+{% endfor %}
+{% if rows %}
+{{ table(["field", "source column", "confidence", "rationale"], rows) }}
+{% else %}
+No field was mapped.
+{% endif %}
+
+{% if result.rulings %}
+## How the agents decided
+
+One agent studied each field on its own; the arbiter read all their files and
+decided. A deterministic gate compared the two.
+
+{% set rows = [] %}
+{% for r in result.rulings %}
+{% set said = "(" ~ r.stance | replace("_", " ") ~ ")" if r.recommended_column is none else "`" ~ r.recommended_column ~ "`" %}
+{% set doubt = "" if r.recommended_column is none or r.stance == "sure" else " (" ~ r.stance | replace("_", " ") ~ ")" %}
+{% set decided = "(asks you)" if r.outcome == "asked" else ("(none)" if r.decided_column is none else "`" ~ r.decided_column ~ "`") %}
+{% set _ = rows.append([r.field_name, "(none)" if r.recommended_column is none and r.stance == "sure" else said ~ doubt, decided, r.outcome | replace("_", " "), r.reason]) %}
+{% endfor %}
+{{ table(["field", "its agent", "the arbiter", "ruling", "why"], rows) }}
+
+Files of every agent: `{{ result.run_dir }}`
+
+{% endif %}
+## What code saw before the agents ran
+
+{% if context is none %}
+Not available.
+{% else %}
+Source rows: {{ context.n_rows }}. Each cell below is `tier · parse rate` of a
+source column for a target field. Tier: 1 exact name, 2 keyword in the name, 3
+similar name, 4 no name match. Parse rate: share of non-empty values that fit
+the field's type. **Bold** marks the field's top candidate. A dash means the
+column is not on the field's shortlist: it is empty, too few values parse, or it
+ranked below the top candidates.
+
+{% set columns = context.columns | map(attribute="column") | list %}
+{% set header = ["field"] %}
+{% for column in columns %}{% set _ = header.append("`" ~ column ~ "`") %}{% endfor %}
+{% set rows = [] %}
+{% for field in context.fields %}
+{% set cells = {} %}
+{% for c in field.candidates %}
+{% set evidence = "t" ~ c.name_tier ~ " · " ~ (c.parse_rate | pct) %}
+{% set _ = cells.update({c.column: ("**" ~ evidence ~ "**") if loop.first else evidence}) %}
+{% endfor %}
+{% set row = [field.field_name] %}
+{% for column in columns %}{% set _ = row.append(cells.get(column, "—")) %}{% endfor %}
+{% set _ = rows.append(row) %}
+{% endfor %}
+{{ table(header, rows) }}
+
+### Source columns
+
+{% set rows = [] %}
+{% for p in context.columns %}
+{% set fields_for = [] %}
+{% for field in context.fields %}
+{% for c in field.candidates %}{% if c.column == p.column %}{% set _ = fields_for.append(field.field_name) %}{% endif %}{% endfor %}
+{% endfor %}
+{% set top = [] %}{% for value, count in p.top_values %}{% set _ = top.append(value ~ " (" ~ count ~ ")") %}{% endfor %}
+{% set samples = [] %}{% for value in p.samples[:profile_samples] %}{% set _ = samples.append(value | cell) %}{% endfor %}
+{% set _ = rows.append(["`" ~ p.column ~ "`", fields_for | join(", "), p.null_count, p.distinct_count, top | join(", "), samples | join(", ")]) %}
+{% endfor %}
+{{ table(["column", "candidate for", "nulls", "distinct", "top values", "first samples"], rows) }}
+{% endif %}
+
+{% if mapped is not none %}
+## Result tables
+
+### Mapped Table: the loaded rows as written in the file
+
+{{ sample(mapped) }}
+
+### Normalized Table: the same rows after parsing
+
+{{ sample(normalized) }}
+
+{% endif %}
+{% if result.agent_run is not none %}
+{% set run = result.agent_run %}
+## Agent run
+
+{{ table(["", ""], [["model", run.model_id or ""], ["stop reason", run.stop_reason], ["turns", run.turns], ["tokens in / out / total", run.input_tokens ~ " / " ~ run.output_tokens ~ " / " ~ run.total_tokens], ["time", (run.seconds | num) ~ " s"], ["error", run.error or ""]]) }}
+
+{% if run.tools %}
+{% set rows = [] %}
+{% for t in run.tools %}{% set _ = rows.append(["`" ~ t.name ~ "`", t.calls, t.errors, t.seconds | num]) %}{% endfor %}
+{{ table(["tool", "calls", "errors", "seconds"], rows) }}
+{% endif %}
+{% if run.parts %}
+
+### Each agent
+
+{% set rows = [] %}
+{% for p in run.parts %}{% set _ = rows.append([p.name, p.model_id or "", p.turns, p.tool_calls, p.total_tokens, p.seconds | num, p.error or ""]) %}{% endfor %}
+{{ table(["agent", "model", "turns", "tool calls", "tokens", "seconds", "error"], rows) }}
+{% endif %}
+
+{% endif %}
+{% if context is not none %}
+## Appendix: Mapping Context JSON
+
+<details>
+<summary>What code computed and the agents started from</summary>
+
+```json
+{{ context.model_dump_json(indent=2) }}
+```
+
+</details>
+{% endif %}
