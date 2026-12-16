@@ -26,6 +26,7 @@ from .mapping_plan import (
     MappingPlan,
     Outcome,
 )
+from .parsers import StrParser
 from .plan_validation import ValidationConfig
 from .read_table import RawTable
 
@@ -64,14 +65,17 @@ def stance_of(
     kind = report.issue_kind
     if kind in CHECKABLE_KINDS and column is None and len(options) == 1:
         column = options[0]
+    sure = report.confidence >= validation_config.review_threshold_for(spec)
     if column is None and kind in ("none", "no_candidate"):
-        # "No column" is a full answer for an optional field only.
-        return Stance("no_candidate" if spec.required else "sure", None, options)
+        if spec.required:
+            return Stance("no_candidate", None, options)
+        kind = "none"  # "no column" is a full answer for an optional field
     if kind == "no_candidate":
         kind = "ambiguous"  # it names a column and says there is none
     if kind == "none":
-        sure = report.confidence >= validation_config.review_threshold_for(spec)
-        kind = "sure" if sure else "ambiguous"
+        kind = "sure"
+    if not sure and kind in ("sure", *CHECKABLE_KINDS):
+        kind = "ambiguous"
     return Stance(kind, column, options)
 
 
@@ -124,6 +128,26 @@ class _Gate:
                 return e.null_rate < 1.0 and e.parse_rate >= minimum
         return False
 
+    def _refutes_bad_values(self, field_name: str, column: str) -> bool:
+        """
+        Whether the data shows that a column's values are fine after all. A
+        field that accepts any text can never show that.
+        """
+        parser = self.specs[field_name].parser
+        if isinstance(parser, StrParser) and parser.regex is None:
+            return False
+        return self._parses(field_name, column)
+
+    def _nothing_fits(self, field_name: str) -> bool:
+        """
+        Whether the data alone settles that no column holds the field: none has
+        its exact name, and none has values that fit.
+        """
+        return all(
+            e.name_tier != 1 and not self._parses(field_name, e.column)
+            for e in self._evidence(field_name)
+        )
+
     def _confirmed(self, field_name: str, column: str | None) -> bool:
         """
         Whether the data alone settles that this column holds the field: it is
@@ -132,28 +156,50 @@ class _Gate:
         exact = [e.column for e in self._evidence(field_name) if e.name_tier == 1]
         return exact == [column] and self._parses(field_name, column)
 
-    def _owned_by_another(self, column: str, field_name: str) -> bool:
+    def _owned_by_another(
+        self, column: str, field_name: str, decided: str | None
+    ) -> bool:
         """
-        Whether another field holds this column for sure: it is mapped there,
-        and that field's own subagent was sure of it or code confirms it. Two
-        undecided fields cannot vouch for each other.
+        Whether this field must do without a column because another field holds
+        it for sure: it is mapped there, and that field's own subagent was sure
+        of it or code confirms it. Two undecided fields cannot vouch for each
+        other.
+
+        When both subagents were sure of the column, one of them being sure
+        proves nothing: giving it to the other field would look just as good.
+        Then the holder must have no other option, and the opposite assignment
+        must be impossible.
+
+        :param decided: the column the arbiter gave this field instead.
         """
+        if self.validation_config.allow_column_reuse:
+            return False  # another field using it takes nothing away
+        if self._confirmed(field_name, column):
+            return False
+        stance = self.stances[field_name]
+        both_sure = stance.kind == "sure" and stance.column == column
         for mapping in self.plan.mappings:
             other = mapping.field_name
             if mapping.source_column != column or other == field_name:
                 continue
             if other not in self.specs or other in self.unread:
                 continue
-            stance = self.stances[other]
-            sure = stance.kind == "sure" and stance.column == column
-            if sure or self._confirmed(other, column):
+            if self._confirmed(other, column):
+                return True
+            holder = self.stances[other]
+            if holder.kind != "sure" or holder.column != column:
+                continue
+            if not both_sure:
+                return True
+            only_option = set(holder.options) <= {column}
+            if only_option and (self.specs[other].required or decided is not None):
                 return True
         return False
 
     def _settle_checkable_issues(self, plan: MappingPlan) -> MappingPlan:
         """
         Turn an issue that only states a fact about one column into a mapping
-        to it, unless the data supports the issue. Plan validation raises a
+        to it, when the data refutes the issue. Plan validation raises a
         repeated identifier again when it is real.
         """
         mappings = list(plan.mappings)
@@ -165,19 +211,25 @@ class _Gate:
                 issue.kind in CHECKABLE_KINDS
                 and name in self.specs
                 and len(known) == 1
-                and self._parses(name, known[0])
                 and plan.get_mapping(name) is None
+                and (
+                    self._refutes_bad_values(name, known[0])
+                    if issue.kind == "bad_values"
+                    else self._parses(name, known[0])
+                )
             )
             if not refuted:
                 issues.append(issue)
                 continue
-            # The arbiter was sure enough about the column to name only it; its
-            # doubt was about the values, and code has just checked those.
+            confidence = issue.confidence
+            if confidence is None or self._confirmed(name, known[0]):
+                # Its doubt was about the values, and code has just checked those.
+                confidence = 1.0
             mappings.append(
                 ColumnMapping(
                     field_name=name,
                     source_column=known[0],
-                    confidence=1.0,
+                    confidence=confidence,
                     rationale=f"{issue.message} (The arbiter reported {issue.kind}; left to the code checks.)",
                 )
             )
@@ -201,6 +253,15 @@ class _Gate:
         if column is not None and column not in self.raw_table.columns:
             return "escalated", "the arbiter chose a column that does not exist"
         same = column == stance.column
+        if same and stance.kind in CHECKABLE_KINDS:
+            if column is None:
+                return "escalated", "its subagent reported a problem with the values"
+            refuted = self._refutes_bad_values(field_name, column)
+            if stance.kind == "bad_values" and not refuted:
+                return (
+                    "escalated",
+                    "its subagent reported bad values, and the data does not refute that",
+                )
         if same and stance.kind in ("sure", *CHECKABLE_KINDS):
             return "agreed", "the arbiter followed the subagent"
         if same and stance.kind == "no_candidate":
@@ -210,32 +271,34 @@ class _Gate:
                 "confirmed_by_code",
                 f"`{column}` is the only column with the field's exact name, and its values fit",
             )
+        if same and column is None and self._nothing_fits(field_name):
+            return "confirmed_by_code", "no column has values that fit this field"
+        # What is left is proof by elimination: every other option of the
+        # subagent belongs to another field.
+        rivals = [c for c in stance.options if c != column]
+        eliminated = bool(rivals) and all(
+            self._owned_by_another(c, field_name, column) for c in rivals
+        )
+        allowed = (
+            not spec.required
+            if column is None
+            else column in stance.options and self._parses(field_name, column)
+        )
         if stance.kind == "ambiguous":
-            rivals = [c for c in stance.options if c != column]
-            if (
-                column in stance.options
-                and rivals
-                and all(self._owned_by_another(c, field_name) for c in rivals)
-            ):
+            if eliminated and allowed:
                 return (
                     "settled_by_elimination",
                     "every other candidate belongs to another field",
                 )
             return "escalated", "its subagent could not tell the candidates apart"
-        taken = stance.column is not None and self._owned_by_another(
-            stance.column, field_name
-        )
-        if taken:
-            if column is None and not spec.required:
-                return (
-                    "reallocated",
-                    f"`{stance.column}` belongs to another field, and this one is optional",
-                )
-            if column in stance.options and self._parses(field_name, column):
-                return (
-                    "reallocated",
-                    f"`{stance.column}` belongs to another field; this is the subagent's alternative",
-                )
+        if stance.column is not None and eliminated and allowed:
+            instead = "this is the only alternative left"
+            if column is None:
+                instead = "this optional field has no alternative left"
+            return (
+                "reallocated",
+                f"`{stance.column}` belongs to another field, and {instead}",
+            )
         return "escalated", "the subagent and the arbiter disagree"
 
     def run(self) -> tuple[MappingPlan, list[FieldRuling]]:
@@ -292,8 +355,9 @@ class _Gate:
             parts.append(
                 f"The arbiter chose {decided} ({mapping.confidence:.2f}): {mapping.rationale}"
             )
-            if stance.kind == "other":
-                kind = "other"
+            same = mapping.source_column == stance.column
+            if stance.kind == "other" or (same and stance.kind in CHECKABLE_KINDS):
+                kind = stance.kind
                 suggestion = report.suggestion or suggestion
             elif not candidates:
                 kind = "other"

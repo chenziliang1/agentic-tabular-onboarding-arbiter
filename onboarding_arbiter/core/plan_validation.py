@@ -236,16 +236,23 @@ def _check_rejected_columns(
 ) -> MappingIssue | None:
     """
     A bad_values issue when the agent overrules the field's minimum parse rate:
-    it maps a column below it, or picks another column while a column with the
-    field's exact name sits below it. The schema author set that tolerance; a
+    it maps a column below it, or picks another column, or none, while a column
+    with the field's exact name sits below it. The schema author set that tolerance; a
     column failing it is a data problem for a person, not a judgment call.
     """
-    if mapping.source_column not in raw_table.columns:
-        return None  # no column, or one that does not exist (reported as invalid_plan)
+    source = mapping.source_column
+    if source is not None and source not in raw_table.columns:
+        return None  # reported as invalid_plan
     min_parse_rate = ranking_config.min_parse_rate_for(spec)
     fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
-    chosen = compute_evidence(spec, raw_table, mapping.source_column, fuzzy_threshold)
-    if chosen.null_rate < 1.0 and chosen.parse_rate < min_parse_rate:
+    chosen = None
+    if source is not None:
+        chosen = compute_evidence(spec, raw_table, source, fuzzy_threshold)
+    if (
+        chosen is not None
+        and chosen.null_rate < 1.0
+        and chosen.parse_rate < min_parse_rate
+    ):
         examples = ", ".join(chosen.failed_examples)
         return MappingIssue(
             field_name=spec.field_name,
@@ -266,14 +273,15 @@ def _check_rejected_columns(
         evidence = compute_evidence(spec, raw_table, column, fuzzy_threshold)
         if evidence.null_rate < 1.0 and evidence.parse_rate < min_parse_rate:
             examples = ", ".join(evidence.failed_examples)
+            used = "no column" if source is None else f"`{source}`"
             return MappingIssue(
                 field_name=spec.field_name,
                 kind="bad_values",
-                candidates=[column, mapping.source_column],
+                candidates=[c for c in (column, source) if c is not None],
                 message=(
                     f"`{column}` has the exact name of {spec.field_name}, but only {evidence.parse_rate:.0%} of its "
                     f"values parse, below the {min_parse_rate:.0%} this field requires. The agent used "
-                    f"`{mapping.source_column}` instead: {mapping.rationale} Values that fail: {examples}."
+                    f"{used} instead: {mapping.rationale} Values that fail: {examples}."
                 ),
                 suggestion=f"Write every {spec.display_name} value in one accepted format: {spec.parser.describe()}.",
             )

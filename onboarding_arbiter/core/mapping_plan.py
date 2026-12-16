@@ -71,6 +71,7 @@ class MappingIssue(BaseModel):
     candidates: list[str] = Field(default_factory=list)  #: Source columns involved.
     message: str = Field()  #: Why it could not be decided.
     suggestion: str = Field(default="")  #: What the data provider should change.
+    confidence: float | None = Field(default=None)  #: How sure an agent that raised it was; None when code did.
     evidence: IssueEvidence | None = Field(default=None)  #: Facts from the data, attached by code after validation.
     # fmt: on
 

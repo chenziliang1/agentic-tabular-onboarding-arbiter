@@ -3,6 +3,9 @@ Each test is one way an arbiter could get a wrong mapping past plan validation,
 or one way a nervous subagent could block a good file.
 """
 
+import itertools
+import random
+
 import pytest
 
 from onboarding_arbiter.core.dossier import (
@@ -14,6 +17,7 @@ from onboarding_arbiter.core.field_spec import FieldSpec
 from onboarding_arbiter.core.gate import apply_gate
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
 from onboarding_arbiter.core.parsers import DateParser
+from onboarding_arbiter.core.plan_validation import ValidationConfig
 from tests.fixtures import (
     make_fields,
     mapping,
@@ -305,6 +309,203 @@ class TestMissingAnalysis:
         checked, rulings = apply_gate(FIELDS, table, MappingPlan(), {}, set(BASE_PLAN))
         assert {r.outcome for r in rulings} == {"escalated"}
         assert checked.issues == []  # plan validation reports missing fields
+
+
+class TestReviewFindings:
+    """Holes found by an adversarial review of the first version of the gate."""
+
+    FIELDS = make_fields(order_id_spec(), order_date_spec(), ship_date_spec())
+
+    def rule(self, table, order_date, ship_date, plan, required=False, **kwargs):
+        fields = self.FIELDS
+        if required:
+            fields = make_fields(
+                order_id_spec(),
+                order_date_spec(),
+                ship_date_spec().model_copy(update={"required": True}),
+            )
+        reports = {"order_id": said("ID"), "order_date": order_date}
+        reports["ship_date"] = ship_date
+        checked, rulings = apply_gate(
+            fields,
+            table,
+            MappingPlan(
+                mappings=[mapping("order_id", "ID")]
+                + [mapping(name, column) for name, column in plan.items()]
+            ),
+            {
+                name: FieldAnalysis(field_name=name, status="ok", report=r)
+                for name, r in reports.items()
+            },
+            set(),
+            **kwargs,
+        )
+        return checked.is_resolved, {r.field_name: r.outcome for r in rulings}
+
+    def test_two_sure_fields_want_one_column(self, table):
+        """Neither assignment is better than its mirror image."""
+        a = said("Sent", fits={"Placed": "possible"})
+        for plan in (
+            {"order_date": "Sent", "ship_date": "Placed"},
+            {"order_date": "Placed", "ship_date": "Sent"},
+        ):
+            assert not self.rule(table, a, a, plan, required=True)[0]
+
+    def test_an_exact_name_is_not_taken_by_another_field(self, table):
+        resolved, _ = self.rule(
+            table,
+            said("Order Date", fits={"Sent": "possible"}),
+            said("Order Date"),
+            {"order_date": "Sent", "ship_date": "Order Date"},
+        )
+        assert not resolved
+
+    def test_one_of_several_alternatives_is_a_guess(self, table):
+        three = said("Order Date", fits={"Placed": "possible", "Sent": "possible"})
+        for column in ("Placed", "Sent", None):
+            plan = {"order_date": "Order Date", "ship_date": column}
+            assert not self.rule(table, said("Order Date"), three, plan)[0]
+
+    def test_shared_columns_prove_nothing(self, table):
+        reuse = ValidationConfig(allow_column_reuse=True)
+        plan = {"order_date": "Order Date", "ship_date": "Sent"}
+        for ship in (
+            said("Order Date", fits={"Sent": "possible"}),
+            said("Sent", "ambiguous", rivals=["Order Date", "Sent"]),
+        ):
+            for config, expected in ((None, True), (reuse, False)):
+                resolved, _ = self.rule(
+                    table, said("Order Date"), ship, plan, validation_config=config
+                )
+                assert resolved is expected
+
+    def test_doubt_about_a_taken_column_does_not_block(self, table):
+        maybe = said("Order Date", confidence=0.5)
+        plan = {"order_date": "Order Date", "ship_date": None}
+        resolved, rulings = self.rule(table, said("Order Date"), maybe, plan)
+        assert resolved
+        assert rulings["ship_date"] == "settled_by_elimination"
+
+    def test_unsure_no_column_is_doubt(self, table):
+        unsure = said(None, confidence=0.05, fits={"Remark": "strong"})
+        assert outcome("note", table, {"note": unsure}) == "escalated"
+
+    def test_unsure_no_column_is_confirmed_when_nothing_fits(self, table):
+        fields = make_fields(
+            order_id_spec(),
+            order_date_spec(),
+            quantity_spec(required=False, parser=DateParser(formats=("%Y",))),
+            note_spec(),
+        )
+        reports = {"quantity": said(None, confidence=0.1)}
+        plan = {"quantity": None}
+        # "Qty" has the exact name, so "no column" is not obvious.
+        assert outcome("quantity", table, reports, plan, fields=fields) == "escalated"
+        nameless = quantity_spec(
+            required=False,
+            parser=DateParser(formats=("%Y",)),
+            candidate_columns=(),
+        )
+        fields = make_fields(order_id_spec(), order_date_spec(), nameless, note_spec())
+        assert outcome("quantity", table, reports, plan, fields=fields) == (
+            "confirmed_by_code"
+        )
+
+    def test_reported_bad_values_do_not_become_no_column(self, table):
+        for kind in ("bad_values", "duplicate_identifier"):
+            reports = {"note": said(None, kind, rivals=["Remark", "Broken"])}
+            checked, rulings = gate(table, reports)
+            assert rulings["note"].outcome == "escalated"
+            assert checked.issues[0].kind == kind
+
+    def test_true_bad_values_are_not_agreed_away(self, tmp_path):
+        empty = write_table(tmp_path, "ID\tOrder Date\tQty\nA1\t2026-10-01\t\n")
+        reports = {"quantity": said("Qty", "bad_values")}
+        assert outcome("quantity", empty, reports) == "escalated"
+
+    def test_free_text_cannot_refute_bad_values(self, table):
+        bad = {"note": said("Remark", "bad_values")}
+        assert outcome("note", table, bad, {"note": "Remark"}) == "escalated"
+        issue = MappingIssue(
+            field_name="note", kind="bad_values", candidates=["Remark"], message="m"
+        )
+        assert outcome("note", table, bad, issues=[issue]) == "asked"
+
+    def test_low_confidence_counts_with_checkable_claims(self, table):
+        fields = make_fields(
+            order_id_spec(),
+            order_date_spec(),
+            quantity_spec(candidate_columns=()),
+            note_spec(),
+        )
+        reports = {"quantity": said("Packs", "bad_values", confidence=0.2)}
+        plan = {"quantity": "Packs"}
+        assert outcome("quantity", table, reports, plan, fields=fields) == "escalated"
+        issue = MappingIssue(
+            field_name="quantity",
+            kind="bad_values",
+            candidates=["Packs"],
+            message="m",
+            confidence=0.1,
+        )
+        checked, _ = gate(table, issues=[issue], fields=fields)
+        assert checked.get_mapping("quantity").confidence == 0.1
+
+    @pytest.mark.parametrize("n", [2, 3])
+    def test_contradicting_plans_never_both_pass(self, tmp_path, n):
+        """
+        Random analyses of n date fields over n columns without telling names:
+        whatever the subagents say, at most one full assignment gets through.
+        """
+        rng = random.Random(0)
+        columns = ["P", "Q", "R"][:n]
+        rows = ["\t".join(columns), "\t".join(["2026-10-01"] * n)]
+        table = write_table(tmp_path, "\n".join(rows) + "\n")
+        passed = 0
+        for _ in range(250):
+            names = ["order_date", "ship_date", "due_date"][:n]
+            specs = [
+                ship_date_spec().model_copy(
+                    update={"field_name": name, "required": rng.random() < 0.6}
+                )
+                for name in names
+            ]
+            fields = make_fields(*specs)
+            analyses = {}
+            for name in names:
+                kind = rng.choice(["none", "none", "ambiguous"])
+                fits = ["strong", "possible", "weak", "rejected"]
+                analyses[name] = FieldAnalysis(
+                    field_name=name,
+                    status="ok",
+                    report=said(
+                        rng.choice([*columns, None]),
+                        kind,
+                        confidence=rng.choice([0.4, 0.95, 0.95]),
+                        rivals=rng.sample(columns, 2) if kind == "ambiguous" else (),
+                        fits={
+                            c: rng.choice(fits)
+                            for c in rng.sample(columns, rng.randint(0, n))
+                        },
+                    ),
+                )
+            winners = []
+            for chosen in itertools.product([*columns, None], repeat=n):
+                used = [c for c in chosen if c is not None]
+                missing = any(
+                    c is None and s.required for c, s in zip(chosen, specs, strict=True)
+                )
+                if missing or len(set(used)) < len(used):
+                    continue  # plan validation stops these
+                plan = MappingPlan(
+                    mappings=[mapping(*m) for m in zip(names, chosen, strict=True)]
+                )
+                checked, _ = apply_gate(fields, table, plan, analyses, set())
+                if checked.is_resolved:
+                    winners.append(chosen)
+            assert len(winners) <= 1, (analyses, winners)
+            passed += len(winners)
+        assert passed > 10  # the gate is not simply closed
 
 
 class TestCheckableClaims:

@@ -278,6 +278,17 @@ class TestRejectedColumnCheck:
         )
         assert validated.issues[0].candidates == ["Order Date"]
 
+    def test_exact_name_dropped_for_no_column(self, half_bad):
+        """Mapping an optional field to no column ignores the column just as much."""
+        fields = make_fields(
+            order_id_spec(), order_date_spec(required=False), quantity_spec()
+        )
+        plan = plan_of(order_id="ID", order_date=None, quantity="Qty")
+        validated = validate(fields, half_bad, plan)
+        assert kinds(validated) == [("order_date", "bad_values")]
+        assert validated.issues[0].candidates == ["Order Date"]
+        assert "The agent used no column instead" in validated.issues[0].message
+
     def test_ignored_exact_name(self, half_bad):
         plan = plan_of(order_id="ID", order_date="Ship Date", quantity="Qty")
         validated = validate(DATED_FIELDS, half_bad, plan)

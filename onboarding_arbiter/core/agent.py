@@ -189,6 +189,7 @@ def plan_from_answer(
                     candidates=list(dict.fromkeys(c for c in candidates if c)),
                     message=decision.rationale,
                     suggestion=decision.suggestion,
+                    confidence=decision.confidence,
                 )
             )
     return MappingPlan(mappings=mappings, issues=issues)
