@@ -90,7 +90,10 @@ def _names(columns: list[str]) -> str:
 
 
 def build_briefing(
-    specs: T.Iterable[FieldSpec], columns: list[str], analyses: dict[str, FieldAnalysis]
+    specs: T.Iterable[FieldSpec],
+    columns: list[str],
+    analyses: dict[str, FieldAnalysis],
+    validation_config: ValidationConfig,
 ) -> str:
     """
     ``briefing.md``: what stands out across all analyses. Written by code, from
@@ -106,9 +109,13 @@ def build_briefing(
         "## Recommendations",
         "",
     ]
+    specs = list(specs)
+    thresholds = {
+        spec.field_name: validation_config.review_threshold_for(spec) for spec in specs
+    }
     wanted = defaultdict(list)
     mentioned: set[str] = set()
-    failed, unknown = [], []
+    failed, unknown, unsure = [], [], []
     for spec in specs:
         name = spec.field_name
         need = "required" if spec.required else "optional"
@@ -128,11 +135,21 @@ def build_briefing(
         lines.append(
             f"- `{name}` ({need}): {said}, confidence {report.confidence:.2f}{flag}"
         )
+        if report.issue_kind != "none":
+            unsure.append(f"- `{name}` reports {report.issue_kind}")
+        elif report.confidence < thresholds[name]:
+            unsure.append(
+                f"- `{name}` is below its review threshold of {thresholds[name]:.2f}"
+            )
         named = named_columns(report)
-        others = [c for c in named if c in columns and c != column]
+        rejected = {a.column for a in report.assessments if a.fit == "rejected"}
+        rejected -= set(report.issue_candidates)
+        others = [
+            c for c in named if c in columns and c != column and c not in rejected
+        ]
         mentioned |= set(named)
         if others:
-            lines.append(f"  - other columns it considered: {_names(others)}")
+            lines.append(f"  - could also be: {_names(others)}")
         ghosts = [c for c in named if c not in columns]
         if ghosts:
             unknown.append(f"- `{name}` names columns the file lacks: {_names(ghosts)}")
@@ -145,8 +162,10 @@ def build_briefing(
     attention += [
         f"- `{name}` has no analysis; a person will decide" for name in failed
     ]
-    attention += unknown
-    lines += attention or ["- Nothing: no column is wanted twice and no agent failed."]
+    attention += unsure + unknown
+    lines += attention or [
+        "- Nothing: every agent is sure and no column is wanted twice."
+    ]
     unclaimed = [c for c in columns if c not in wanted]
     unseen = [c for c in unclaimed if c not in mentioned]
     lines += ["", "## Source columns no field recommends", ""]
@@ -203,7 +222,9 @@ def run_arbiter(
     files = dossier.index()
     paths = {name: f"fields/{name}/analysis.json" for name in specs}
     desk = ReadingDesk(files, [path for path in paths.values() if path in files])
-    briefing = build_briefing(specs.values(), session.raw_table.columns, analyses)
+    briefing = build_briefing(
+        specs.values(), session.raw_table.columns, analyses, validation_config
+    )
     write_text(dossier.arbitration / "briefing.md", briefing)
 
     tools = [*desk.tools(), *session.tools(), *(extra_tools or [])]

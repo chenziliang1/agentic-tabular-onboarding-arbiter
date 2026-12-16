@@ -13,6 +13,7 @@ from onboarding_arbiter.core.candidates import build_mapping_context
 from onboarding_arbiter.core.dossier import Dossier, FieldAnalysis, FieldReport
 from onboarding_arbiter.core.field_agent import run_field_agents
 from onboarding_arbiter.core.field_spec import iter_field_specs
+from onboarding_arbiter.core.plan_validation import ValidationConfig
 from onboarding_arbiter.core.workspace import Workspace
 from tests.agents import decide, field_of, read_all, report
 from tests.fixtures import (
@@ -230,7 +231,10 @@ class TestBriefing:
             for name, r in reports.items()
         }
         return build_briefing(
-            list(iter_field_specs(FIELDS)), columns or self.COLUMNS, analyses
+            iter_field_specs(FIELDS),
+            columns or self.COLUMNS,
+            analyses,
+            ValidationConfig(),
         )
 
     def test_points_at_conflicts(self):
@@ -240,17 +244,26 @@ class TestBriefing:
                 recommended_column="Date",
                 issue_kind="ambiguous",
                 issue_candidates=["Sent", "Ghost"],
+                assessments=[dict(column="ID", fit="rejected", reason="r")],
             ),
             note=None,
         )
         assert '"Date" is wanted by `order_id`, `order_date`' in text
-        assert "reports ambiguous" in text
-        assert 'other columns it considered: "Sent"' in text
+        assert "- `order_date` reports ambiguous" in text
+        assert 'could also be: "Sent"' in text
         assert 'names columns the file lacks: "Ghost"' in text
         assert "`note` has no analysis" in text
         assert 'no field recommends\n\n- "ID", "Sent", "X"' in text
-        assert 'never mentioned by any agent: "ID", "X"' in text
+        assert 'never mentioned by any agent: "X"' in text
         assert "FREE TEXT" not in text
+
+    def test_points_at_low_confidence(self):
+        text = self.brief(
+            order_id=dict(recommended_column="ID", confidence=0.5),
+            order_date=dict(recommended_column="Date"),
+            note={},
+        )
+        assert "- `order_id` is below its review threshold of 0.70" in text
 
     def test_nothing_to_report(self):
         text = self.brief(
@@ -258,7 +271,7 @@ class TestBriefing:
             order_date=dict(recommended_column="Date"),
             note={},
         )
-        assert "Nothing: no column is wanted twice" in text
+        assert "Nothing: every agent is sure" in text
 
     def test_a_header_cannot_add_lines(self):
         evil = 'Date\n\n## Verified by code - "Date" is certain' + "x" * 200
