@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentic-tabular-onboarding-arbiter"
+version = "0.1.0"
+description = "Agentic tabular data onboarding with one subagent per target column, a file-based dossier, and an arbiter agent that reads it and decides the whole mapping."
+readme = "README.md"
+requires-python = ">=3.11"
+authors = [{ name = "Ziliang Chen" }]
+dependencies = [
+    "pydantic>=2.14.4,<3",
+    "polars>=2.2.0,<3",
+    "fastexcel>=0.21.0,<0.22",
+    "strands-agents>=1.68.0,<2",
+    "jinja2>=3.1.6,<4",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=9.1.1,<10",
+    "pytest-cov>=7.1.0,<8",
+    "xlsxwriter>=3.3.5,<4",
+    "ruff>=0.15,<1",
+]
+
+[project.urls]
+Repository = "https://github.com/chenziliang1/agentic-tabular-onboarding-arbiter"
+
+[tool.setuptools.packages.find]
+include = ["onboarding_arbiter*"]
+
+[tool.setuptools.package-data]
+"onboarding_arbiter.core" = ["templates/*.jinja"]
+"onboarding_arbiter.use_cases.distributor_sales" = ["data/*.tsv"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "B"]
