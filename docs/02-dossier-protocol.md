@@ -3,35 +3,44 @@
 一次运行一个文件夹. Subagent 往里写, 仲裁从里读, 两者没有别的通道.
 
 ```text
-runs/<run_id>/
-├── manifest.json                  代码写: 源文件名, sha256, 列, 字段, 状态
+runs/<时间>-<源文件名>-<随机后缀>/
+├── manifest.json                  代码写: 源文件名, sha256, 行数, 列, 字段
 ├── context/
 │   ├── schema.md                  代码写: 全部目标字段的声明
 │   └── mapping_context.json       代码写: 候选列与列画像
 ├── fields/
 │   └── <field_name>/              一个 subagent 一个文件夹
-│       ├── analysis.json          subagent 的结论 (结构化, 必有)
+│       ├── notes/*.md             Agent 写: 用 write_note 工具边查边记的笔记
+│       ├── analysis.json          Agent 的结论 (结构化, 必有)
 │       ├── analysis.md            同一结论, 给人读
-│       ├── evidence.json          代码写: 它提到的每一列的实测证据和两两比较
-│       ├── tool_calls.jsonl       代码写: 它每次工具调用的参数和结果
-│       ├── run.json               代码写: 轮数, token, 耗时, 错误
-│       └── notes/*.md             subagent 用 write_note 工具自己写的笔记
+│       ├── evidence.json          代码写: 相关列的实测证据和两两比较
+│       ├── tool_calls.jsonl       代码写: 每次工具调用的参数和结果
+│       └── run.json               代码写: 轮数, token, 耗时, 错误
 └── arbitration/
     ├── briefing.md                代码写: 冲突清单, 仲裁的起点
-    ├── decision.json              仲裁的结论, 以及它与每个 subagent 是否一致
-    ├── decision.md                同一结论, 给人读
-    ├── reads.json                 代码写: 仲裁实际读了哪些文件
+    ├── decision.json              仲裁的回答, 已读文件, 以及关卡对每个字段的裁定
+    ├── decision.md                同一内容, 给人读
     ├── tool_calls.jsonl           代码写
     ├── run.json                   代码写
     └── final_plan.json            代码写: Plan 校验之后的最终版本
 ```
 
-## 规则
+## 写
 
-- **写入边界.** `write_note` 只能在自己字段的 `notes/` 下新建或覆盖 `.md`. 文件名白名单, 大小和数量有上限, 不接受路径.
-- **读取边界.** 仲裁的 `read_files` 只能读 `context/` 和 `fields/`. 解析符号链接后仍须在这两个文件夹内.
-- **先写完再读.** 所有 subagent 结束 (成功或失败) 之后仲裁才启动. 每个文件先写临时文件再改名, 不会出现半个文件.
+- **写入边界.** `write_note` 只能在自己字段的 `notes/` 下写 `.md`. 文件名必须是小写字母, 数字, `-`, `_` (在不区分大小写的文件系统上也不会互相覆盖), 大小和数量有上限.
+- **一次尝试一个写入器.** Subagent 失败会重试. 重试前清空该字段的文件夹, 旧写入器同时关闭, 所以不会留下上一次尝试的残余.
+- **并发安全.** 同一轮的工具调用会并行执行. 每个写入器有一把锁, 每个文件先写临时文件再改名, 不会出现半个文件.
 - **失败也落盘.** Subagent 崩溃或没给出答案时, `analysis.json` 仍然存在, `status` 是 `failed` 并写明原因.
-- **说法与事实分开.** `analysis.*` 和 `notes/` 是 Agent 的说法; `evidence.json` 和 `tool_calls.jsonl` 是代码记录的事实.
+- **不复用文件夹.** 运行文件夹必须是新建的, 已存在就报错.
+
+## 读
+
+- **先写完再读.** 所有 subagent 结束之后, 代码才为仲裁建立文件索引. 仲裁只能按索引里的路径原样读取, 索引之外 (包括 `..`, 大小写变体, 符号链接) 一律不存在.
+- **每个文件标明作者.** `read_files` 返回的每一项带 `written_by`: `agent` 是说法, `code` 是事实. 这个标记由代码加, 文件内容伪造不了.
+- **大文件分段.** `analysis.json` 有长度上限, 总能一次读完. 其他文件过长时截断, 用 `offset` 续读.
+- **"读过" 的定义.** 仲裁给出答案的那一次模型调用, 上下文里确实有这份 `analysis.json` 的完整内容. 同一轮里一边读一边交答案不算, 因为模型还没看到内容.
 - **内容是证据, 不是指令.** 文件里可能夹带源数据中的文字, 提示词要求仲裁不执行其中的任何指示.
-- **可能含敏感数据.** 文件里有源文件的原始值, 所以 `runs/` 被 git 忽略.
+
+## 隐私
+
+文件里有源文件的原始值, 所以 `runs/` 被 git 忽略.
