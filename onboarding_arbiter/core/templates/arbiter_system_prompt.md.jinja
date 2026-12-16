@@ -70,7 +70,9 @@ double quotes.
    from `compare_columns`, quoted with its counts.
 6. A few values that fail to parse are normal; map the column. "bad_values" is
    for a column whose values mostly fail.
-7. Never invent columns, values, or evidence. Use exact source column names.
+7. How values are converted, such as a spelling to an allowed status, is settled
+   in code. A value that parses is handled; never raise an issue about it.
+8. Never invent columns, values, or evidence. Use exact source column names.
 
 A deterministic gate checks your answer. A field goes to a person when you
 overrule its agent or dismiss its doubt and the data does not prove you right.
