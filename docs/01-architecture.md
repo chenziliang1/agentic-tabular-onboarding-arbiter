@@ -49,3 +49,27 @@ flowchart TD
 5. Agent 的说法和代码算出的事实分开存放, 仲裁时可以对照.
 6. 拿不准就停下来问人. 两个 Agent 意见矛盾, 而代码又证实不了任何一方时, 也算拿不准.
 7. 正确性不依赖 Agent 听话: 是否读完了文件, 是否无视了异议, 都由代码检查.
+
+## 代码在哪里
+
+| 模块 (`onboarding_arbiter/core/`) | 职责 |
+| --- | --- |
+| `parsers`, `field_spec`, `read_table` | 目标字段的声明与解析, 读文件 |
+| `workspace`, `candidates` | 只读 SQL, 候选列排序与列对比 |
+| `agent` | 单 Agent 模式, 以及所有 Agent 共用的工具和设置 |
+| `dossier` | 运行文件夹: subagent 的写入器, 仲裁的阅读台 |
+| `field_agent` | 每个目标字段一个 subagent, 并行执行 |
+| `arbiter` | briefing, 仲裁 Agent, 写下决定 |
+| `gate` | 对照分析与数据检查仲裁的决定 |
+| `pipeline` | 入口 `onboard()` |
+| `mapping_plan`, `plan_validation`, `executor` | 方案, 校验, 执行 |
+| `report`, `evaluation` | 报告与打分 |
+
+`onboarding_arbiter/models/claude_cli.py` 是一个 Strands 模型, 通过本机的 `claude` 命令调用模型.
+
+## 并发与失败
+
+- Subagent 默认最多 5 个同时运行. 每个 Agent 的重试间隔加随机抖动, 避免一起撞上限流.
+- 同一轮的工具调用也会并行, 所以传给 Agent 的工具必须线程安全.
+- 有的模型客户端不能跨事件循环共用. 这时把 `model` 写成函数, 每个 Agent 会得到自己的一份.
+- 单个 subagent 失败会重试一次, 仍失败则该字段交给人. 全部失败说明模型不可用, 直接报错.

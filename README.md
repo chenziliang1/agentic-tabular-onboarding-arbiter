@@ -4,4 +4,105 @@
 
 **每个目标列一个 subagent, 各自把分析写成文件, 再由仲裁 Agent 读完所有文件, 通盘决定整张表的列对应.**
 
-> 状态: 正在逐步构建. 每完成一步提交一次, 进度见 [`docs/`](docs/) 和 commit 历史.
+```text
+源文件 ─ 代码算出候选列 ─┬─ subagent: order_id   ─┐
+                         ├─ subagent: order_date ─┤ 写文件   runs/<run>/fields/<字段>/
+                         └─ subagent: ...        ─┘
+                                                  │ 读文件
+                                            仲裁 Agent ─ 关卡 ─ 校验 ─┬─ 执行, 产出结果表
+                                                        (代码) (代码) └─ needs_review, 交给人
+```
+
+LLM 只判断 "哪个字段来自哪一列", 不碰单元格. 拿不准就停下来问人.
+
+## 安装
+
+需要 Python 3.11 或更高版本.
+
+```bash
+git clone https://github.com/chenziliang1/agentic-tabular-onboarding-arbiter
+cd agentic-tabular-onboarding-arbiter
+python3 -m venv .venv
+.venv/bin/pip install -e ".[test]"
+.venv/bin/pytest
+```
+
+测试用脚本驱动真实的 Agent 循环, 不调用任何 LLM, 不需要密钥.
+
+## 使用
+
+处理一个文件. 默认模型是本机已登录的 Claude Code (`claude-cli:haiku`), 不需要 API key, 但会消耗该账号的用量:
+
+```bash
+.venv/bin/python -m onboarding_arbiter onboard onboarding_arbiter/use_cases/distributor_sales/data/04-ambiguous.tsv
+```
+
+| 选项 | 说明 |
+| --- | --- |
+| `--mode arbitrated` / `single` | 多 subagent 加仲裁 (默认) / 单个 Agent 决定全部字段 |
+| `--model`, `--arbiter-model` | `claude-cli:<模型>` 或 `bedrock:<模型 ID>`; 仲裁可以用另一个模型 |
+| `--schema`, `--config` | 自己的 schema 和设置, 写成 `包.模块:名字` |
+| `--runs-dir` | 运行文件夹放在哪里, 默认 `runs/` |
+
+退出码: 0 已载入, 3 需要人决定, 1 失败.
+
+用样例文件给两种模式打分:
+
+```bash
+.venv/bin/python -m onboarding_arbiter evaluate --output runs/scores.json
+```
+
+在代码里使用:
+
+```python
+import enum
+from onboarding_arbiter.api import (
+    ClaudeCliModel,
+    DateParser,
+    FieldSpec,
+    StrParser,
+    onboard,
+)
+
+
+class Fields(enum.Enum):
+    order_id = FieldSpec(
+        field_name="order_id",
+        display_name="Order ID",
+        description="Order number.",
+        parser=StrParser(),
+        required=True,
+        is_nullable=False,
+        is_distinct=True,
+        is_identifier=True,
+    )
+    order_date = FieldSpec(
+        field_name="order_date",
+        display_name="Order Date",
+        description="Date the order was placed.",
+        parser=DateParser(formats=("%Y-%m-%d",)),
+        required=True,
+    )
+
+
+result = onboard(Fields, "sales.tsv", model=lambda: ClaudeCliModel("haiku"))
+print(result.status, result.typed_df, result.run_dir)
+```
+
+## 每次运行留下什么
+
+```text
+runs/<时间>-<文件名>-<随机后缀>/
+├── fields/<字段>/      notes/*.md  analysis.json  analysis.md  evidence.json  tool_calls.jsonl  run.json
+├── arbitration/        briefing.md  decision.json  decision.md  tool_calls.jsonl  run.json  final_plan.json
+├── context/            schema.md  mapping_context.json
+└── manifest.json
+```
+
+这些文件含有源文件的原始值, 所以 `runs/` 不进 git. 请像对待源文件一样对待它.
+
+## 文档
+
+1. [架构](docs/01-architecture.md)
+2. [Dossier: 文件协议](docs/02-dossier-protocol.md)
+3. [仲裁与关卡](docs/03-arbitration.md)
