@@ -10,6 +10,7 @@ from strands.types.exceptions import MaxTokensReachedException
 from onboarding_arbiter.core.agent import (
     DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_USER_PROMPT_TEMPLATE,
+    MAX_LOGGED_RESULT,
     AgentAnswer,
     AgentConfig,
     DecisionIssueKind,
@@ -24,6 +25,7 @@ from onboarding_arbiter.core.agent import (
     plan_from_answer,
     run_mapping_agent,
     tool_summary,
+    try_ask,
 )
 from onboarding_arbiter.core.candidates import (
     MappingContext,
@@ -511,4 +513,61 @@ def test_tool_call_log(session):
     assert by_tool["get_column_values"]["input"] == {"column": "Qty", "limit": 1}
     result = by_tool["get_column_values"]["result"]
     assert result["values"] == [{"row_no": 1, "value": "3"}]
-    assert by_tool["run_sql"]["status"] == "error"  # the query argument is missing
+    assert by_tool["get_column_values"]["ok"] is True
+    assert by_tool["run_sql"]["ok"] is False  # the query argument is missing
+
+
+def test_tool_call_log_sees_errors_and_caps_results(session):
+    log = ToolCallLog()
+
+    def script(turn):
+        if turn.number == 1:
+            wide = "SELECT hex(zeroblob(5000)) AS x"
+            return [
+                call("probe_field", column="?", field_name="note"),
+                call("run_sql", query=wide),
+            ]
+        return "done"
+
+    agent = build_agent(session, ScriptedModel(script))
+    agent.add_hook(log.record, AfterToolCallEvent)
+    agent("go")
+    by_tool = {entry["tool"]: entry for entry in log.calls}
+    assert by_tool["probe_field"]["ok"] is False  # Strands alone calls it a success
+    assert by_tool["run_sql"]["truncated"] is True
+    assert len(by_tool["run_sql"]["result"]) == MAX_LOGGED_RESULT
+
+
+def test_old_messages_are_never_dropped(session):
+    """Strands' default forgets messages beyond 40; a decision must see them all."""
+    lengths = []
+
+    def script(turn):
+        lengths.append(len(turn.messages))
+        if turn.number <= 25:
+            return [call("run_sql", query="SELECT 1")]
+        return "done"
+
+    agent = build_agent(session, ScriptedModel(script))
+    agent("first question")
+    agent("second question")
+    assert lengths[-1] == 53
+
+
+def test_model_factory_makes_one_model_per_agent(session):
+    made = []
+
+    def factory():
+        made.append(ScriptedModel(lambda turn: "done"))
+        return made[-1]
+
+    agents = [build_agent(session, factory) for _ in range(2)]
+    assert [agent.model for agent in agents] == made
+
+
+def test_try_ask_reports_any_failure(session):
+    agent = build_agent(session, ScriptedModel(lambda turn: ConnectionError("down")))
+    answer, run = try_ask(agent, "go", AgentAnswer, max_turns=3)
+    assert answer is None
+    assert run.stop_reason == "exception"
+    assert "down" in run.error

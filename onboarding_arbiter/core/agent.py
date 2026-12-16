@@ -21,12 +21,16 @@ from __future__ import annotations
 import enum
 import json
 import typing as T
+import warnings
 from pathlib import Path
 
 from pydantic import BaseModel, Field, field_validator
 from strands import Agent, tool
+from strands.agent.conversation_manager import NullConversationManager
 from strands.hooks import AfterToolCallEvent
+from strands.retry import ExponentialBackoff, ModelRetryStrategy
 from strands.types.exceptions import (
+    ContextWindowOverflowException,
     MaxTokensReachedException,
     StructuredOutputException,
 )
@@ -64,6 +68,14 @@ MAX_COLUMN_VALUES = 100
 
 #: Failed attempts at filling the answer in before the agent is stopped.
 MAX_ANSWER_ATTEMPTS = 3
+
+#: Longest tool result kept in a :class:`ToolCallLog`, in characters.
+MAX_LOGGED_RESULT = 4_000
+
+#: What callers may pass as the model. A function is called once per agent;
+#: use one for providers whose client cannot be shared between event loops
+#: (Strands runs each agent call in its own), such as ``AnthropicModel``.
+ModelSource = T.Union["Model", str, T.Callable[[], "Model"]]
 
 #: The pydantic model of an agent's answer.
 AnswerT = T.TypeVar("AnswerT", bound=BaseModel)
@@ -408,9 +420,43 @@ def no_plan_returned(reason: str) -> MappingPlan:
     )
 
 
+def new_model(model: ModelSource) -> Model | str:
+    """
+    The model for one agent: a fresh one when the caller gave a factory,
+    otherwise the given object or ID itself.
+    """
+    if callable(model):
+        return model()
+    return model
+
+
+def new_agent(model: ModelSource, system_prompt: str, tools: list[T.Any]) -> Agent:
+    """
+    A Strands agent with the settings every agent here needs:
+
+    - it never forgets: Strands' default quietly drops old messages and cuts
+      old tool results, so an agent could decide on files it no longer sees.
+      Here a conversation that outgrows the model fails instead;
+    - its retries are spread out at random, so agents running in parallel do
+      not hit a rate limit together again and again.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return Agent(
+            model=new_model(model),
+            system_prompt=system_prompt,
+            tools=tools,
+            callback_handler=None,
+            conversation_manager=NullConversationManager(),
+            retry_strategy=ModelRetryStrategy(
+                backoff=ExponentialBackoff(base_delay=4, max_delay=240, jitter="full")
+            ),
+        )
+
+
 def build_agent(
     session: OnboardingSession,
-    model: Model | str,
+    model: ModelSource,
     *,
     agent_config: AgentConfig | None = None,
     validation_config: ValidationConfig | None = None,
@@ -419,7 +465,8 @@ def build_agent(
     """
     The factory of the Mapping Agent. Building it calls no model.
 
-    :param model: a Strands model object or model ID, chosen by the caller.
+    :param model: a Strands model object, a model ID, or a function that makes
+        a model; see :data:`ModelSource`.
     :param agent_config: prompt variables and templates.
     :param validation_config: the rules the plan is validated against; the
         prompt states the same rules.
@@ -434,12 +481,7 @@ def build_agent(
         validation_config=validation_config,
         ranking_config=session.ranking_config,
     )
-    return Agent(
-        model=model,
-        system_prompt=system_prompt,
-        tools=tools,
-        callback_handler=None,
-    )
+    return new_agent(model, system_prompt, tools)
 
 
 def agent_run_from_metrics(
@@ -510,19 +552,27 @@ class ToolCallLog:
 
     def record(self, event: AfterToolCallEvent) -> None:
         """
-        Strands hook: one finished tool call.
+        Strands hook: one finished tool call. Kept in memory, because an error
+        raised in a hook would end the agent.
         """
         content = []
         for block in event.result.get("content", []):
             content.append(_json_or_text(block.get("json", block.get("text", ""))))
-        self.calls.append(
-            {
-                "tool": event.tool_use["name"],
-                "input": event.tool_use["input"],
-                "status": event.result.get("status", ""),
-                "result": content[0] if len(content) == 1 else content,
-            }
-        )
+        result = content[0] if len(content) == 1 else content
+        # Our tools report a bad argument in their result, which Strands counts
+        # as a success.
+        failed = isinstance(result, dict) and result.get("error") is not None
+        entry = {
+            "tool": event.tool_use["name"],
+            "input": event.tool_use["input"],
+            "ok": event.result.get("status") == "success" and not failed,
+            "result": result,
+        }
+        text = json.dumps(result, ensure_ascii=False, default=str)
+        if len(text) > MAX_LOGGED_RESULT:
+            entry["result"] = text[:MAX_LOGGED_RESULT]
+            entry["truncated"] = True
+        self.calls.append(entry)
 
 
 def ask(
@@ -532,9 +582,9 @@ def ask(
     Send one message to an agent and wait for its structured answer.
 
     The answer is None when the agent ends without one: it ran out of turns,
-    wrote past the output token limit, or never filled the answer in correctly.
-    Other failures, such as a network error, are raised. The run sums up every
-    message sent to this agent so far.
+    wrote past the output token limit, outgrew the context window, or never
+    filled the answer in correctly. Other failures, such as a network error,
+    are raised. The run sums up every message sent to this agent so far.
     """
     error = None
     answer = None
@@ -555,6 +605,9 @@ def ask(
     except MaxTokensReachedException:
         stop_reason = "max_tokens"
         error = "the model reached its output token limit"
+    except ContextWindowOverflowException:
+        stop_reason = "context_overflow"
+        error = "the conversation outgrew the model's context window"
     except StructuredOutputException as e:
         stop_reason = "invalid_answer"
         error = f"the model gave no valid answer: {e}"
@@ -564,10 +617,27 @@ def ask(
     return answer, run
 
 
+def try_ask(
+    agent: Agent, prompt: str, answer_model: type[AnswerT], *, max_turns: int
+) -> tuple[AnswerT | None, AgentRun]:
+    """
+    :func:`ask`, except that any failure ends up in ``AgentRun.error`` instead
+    of being raised, so one agent cannot take the others' work down with it.
+    """
+    try:
+        return ask(agent, prompt, answer_model, max_turns=max_turns)
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+        run = agent_run_from_metrics(
+            agent.event_loop_metrics, model_id_of(agent.model), "exception", error
+        )
+        return None, run
+
+
 def run_mapping_agent(
     session: OnboardingSession,
     context: MappingContext,
-    model: Model | str,
+    model: ModelSource,
     *,
     agent_config: AgentConfig | None = None,
     validation_config: ValidationConfig | None = None,
