@@ -1,0 +1,224 @@
+"""
+Evaluation: golden answers for sample files, and the metrics that compare a
+real onboarding result with them. Every use case needs both to know whether a
+change to a prompt, a model, or a schema made things better.
+
+A :class:`GoldenCase` states what a correct onboarding of one file looks like.
+Its :meth:`GoldenCase.plan` is the answer a correct agent gives, so unit tests
+can run the whole flow without a model (with
+:func:`~.pipeline.fixed_plan_step`); integration tests run the real agent
+and score the result with :func:`score_case`.
+
+Entry point: :class:`GoldenCase`, :func:`score_case` for one file, and
+:func:`summarize_scores` for the metrics over all of them.
+"""
+
+from __future__ import annotations
+
+import enum
+from pathlib import Path
+
+from pydantic import BaseModel, Field
+
+from .executor import OnboardingResult, Status
+from .field_spec import iter_field_specs
+from .mapping_plan import ColumnMapping, IssueKind, MappingIssue, MappingPlan
+
+#: Confidence given to every mapping of a golden plan.
+GOLDEN_CONFIDENCE = 0.95
+#: Rationale and message of every mapping and issue of a golden plan.
+GOLDEN_RATIONALE = "golden answer"
+
+
+class GoldenCase(BaseModel):
+    """
+    The expected outcome of onboarding one sample file. Every target field is
+    either in :attr:`sources` (a correct agent maps it) or in
+    :attr:`issue_fields` (a correct agent, or plan validation, raises an issue).
+    """
+
+    # fmt: off
+    path: Path = Field()  #: The sample file.
+    sources: dict[str, str | None] = Field()  #: Field to expected source column; None means an optional field with no column.
+    issue_fields: dict[str, list[str]] = Field(default_factory=dict)  #: Field that needs a person, to the columns its issue names.
+    issue_kinds: dict[str, IssueKind] = Field(default_factory=dict)  #: Issue kind per issue field; default ambiguous when columns are named, else no_candidate.
+    expected_status: Status = Field()  #: Final status of a correct run.
+    expected_issue_kinds: list[IssueKind] = Field(default_factory=list)  #: Sorted issue kinds after plan validation.
+    expected_quarantine: int = Field(default=0)  #: Rows set aside after execution.
+    expected_warnings: int = Field(default=0)  #: Warning findings after execution.
+    expected_infos: int = Field(default=0)  #: Info findings after execution.
+    # fmt: on
+
+    @property
+    def filename(self) -> str:
+        """
+        Name of the sample file.
+        """
+        return self.path.name
+
+    def issue_kind(self, field_name: str) -> IssueKind:
+        """
+        The issue kind expected for one issue field.
+        """
+        default = "ambiguous" if self.issue_fields[field_name] else "no_candidate"
+        return self.issue_kinds.get(field_name, default)
+
+    def plan(self) -> MappingPlan:
+        """
+        The plan a correct agent returns: every field in :attr:`sources`
+        mapped, every field in :attr:`issue_fields` reported as an issue.
+        """
+        mappings = [
+            ColumnMapping(
+                field_name=field_name,
+                source_column=source,
+                confidence=GOLDEN_CONFIDENCE,
+                rationale=GOLDEN_RATIONALE,
+            )
+            for field_name, source in self.sources.items()
+        ]
+        issues = [
+            MappingIssue(
+                field_name=field_name,
+                kind=self.issue_kind(field_name),
+                candidates=columns,
+                message=GOLDEN_RATIONALE,
+            )
+            for field_name, columns in self.issue_fields.items()
+        ]
+        return MappingPlan(mappings=mappings, issues=issues)
+
+
+def get_golden_case(cases: list[GoldenCase], filename: str) -> GoldenCase:
+    """
+    The golden case of one sample file.
+
+    :raises KeyError: if no case has that file name.
+    """
+    for case in cases:
+        if case.filename == filename:
+            return case
+    raise KeyError(filename)
+
+
+class CaseScore(BaseModel):
+    """
+    How one real onboarding result compares with its golden case, field by
+    field. A field is correct when it is mapped to the expected column (an
+    issue on top, such as repeated values, does not change that), or has an
+    issue when the golden case leaves it to a person. A field resolved any
+    other way without an issue is a silent error.
+    """
+
+    # fmt: off
+    filename: str = Field()  #: The sample file.
+    fields: int = Field()  #: Target fields.
+    correct_fields: int = Field()  #: Fields decided as the golden case says.
+    required_fields: int = Field()  #: Required target fields.
+    correct_required_fields: int = Field()  #: Required fields decided as the golden case says.
+    silent_errors: list[str] = Field(default_factory=list)  #: Fields resolved without an issue, but not as the golden case says.
+    issue_fields: list[str] = Field(default_factory=list)  #: Fields with an issue in the result.
+    status: Status = Field()  #: Final status of the run.
+    expected_status: Status = Field()  #: Final status of a correct run.
+    total_tokens: int = Field(default=0)  #: Tokens of the agent run; 0 without one.
+    seconds: float = Field(default=0.0)  #: Wall time of the agent run; 0 without one.
+    # fmt: on
+
+    @property
+    def status_ok(self) -> bool:
+        """
+        Whether the final status matches the golden case.
+        """
+        return self.status == self.expected_status
+
+
+def score_case(
+    field_def_enum: type[enum.Enum],
+    case: GoldenCase,
+    result: OnboardingResult,
+) -> CaseScore:
+    """
+    Score one onboarding result against its golden case.
+    """
+    issue_fields = {
+        issue.field_name for issue in result.plan.issues if issue.field_name
+    }
+    correct = []
+    silent_errors = []
+    specs = list(iter_field_specs(field_def_enum))
+    for spec in specs:
+        field_name = spec.field_name
+        has_issue = field_name in issue_fields
+        mapping = result.plan.get_mapping(field_name)
+        if field_name in case.issue_fields:
+            # Only a person can decide it: any resolution is a silent error.
+            if has_issue:
+                correct.append(field_name)
+            elif mapping is not None:
+                silent_errors.append(field_name)
+        elif mapping is not None:
+            # The right column counts even when validation adds an issue on
+            # top, such as repeated identifier values.
+            if mapping.source_column == case.sources.get(field_name):
+                correct.append(field_name)
+            elif not has_issue:
+                silent_errors.append(field_name)
+    required = [spec.field_name for spec in specs if spec.required]
+    run = result.agent_run
+    return CaseScore(
+        filename=case.filename,
+        fields=len(specs),
+        correct_fields=len(correct),
+        required_fields=len(required),
+        correct_required_fields=len([name for name in correct if name in required]),
+        silent_errors=silent_errors,
+        issue_fields=sorted(issue_fields),
+        status=result.status,
+        expected_status=case.expected_status,
+        total_tokens=0 if run is None else run.total_tokens,
+        seconds=0.0 if run is None else run.seconds,
+    )
+
+
+def _rate(part: float, whole: int) -> float:
+    if whole == 0:
+        return 0.0
+    return part / whole
+
+
+class EvaluationSummary(BaseModel):
+    """
+    The evaluation metrics over a set of sample files.
+    """
+
+    # fmt: off
+    files: int = Field()  #: Sample files scored.
+    mapping_accuracy: float = Field()  #: Share of fields decided as the golden cases say.
+    required_mapping_accuracy: float = Field()  #: The same, over required fields only.
+    silent_error_rate: float = Field()  #: Share of fields resolved wrongly without an issue. The most important metric.
+    review_rate: float = Field()  #: Share of fields with an issue; too high means the agent is too cautious.
+    status_accuracy: float = Field()  #: Share of files whose final status matches.
+    mean_tokens: float = Field()  #: Mean tokens per file.
+    mean_seconds: float = Field()  #: Mean agent time per file.
+    # fmt: on
+
+
+def summarize_scores(scores: list[CaseScore]) -> EvaluationSummary:
+    """
+    The evaluation metrics
+    over a set of case scores.
+    """
+    fields = sum(score.fields for score in scores)
+    required = sum(score.required_fields for score in scores)
+    return EvaluationSummary(
+        files=len(scores),
+        mapping_accuracy=_rate(sum(s.correct_fields for s in scores), fields),
+        required_mapping_accuracy=_rate(
+            sum(s.correct_required_fields for s in scores), required
+        ),
+        silent_error_rate=_rate(sum(len(s.silent_errors) for s in scores), fields),
+        review_rate=_rate(sum(len(s.issue_fields) for s in scores), fields),
+        status_accuracy=_rate(sum(s.status_ok for s in scores), len(scores)),
+        mean_tokens=_rate(sum(s.total_tokens for s in scores), len(scores)),
+        mean_seconds=_rate(sum(s.seconds for s in scores), len(scores)),
+    )

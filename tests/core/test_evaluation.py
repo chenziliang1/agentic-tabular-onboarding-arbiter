@@ -1,0 +1,149 @@
+from pathlib import Path
+
+import pytest
+
+from onboarding_arbiter.core.evaluation import (
+    CaseScore,
+    EvaluationSummary,
+    GoldenCase,
+    get_golden_case,
+    score_case,
+    summarize_scores,
+)
+from onboarding_arbiter.core.executor import OnboardingResult
+from onboarding_arbiter.core.mapping_plan import AgentRun, MappingIssue, MappingPlan
+from tests.fixtures import make_fields, mapping, plan_of
+
+#: order_id and quantity are required, note is optional.
+FIELDS = make_fields()
+
+CLEAN = GoldenCase(
+    path=Path("data/01-clean.tsv"),
+    sources={"order_id": "ID", "quantity": "Qty", "note": None},
+    expected_status="success",
+)
+AMBIGUOUS = GoldenCase(
+    path=Path("data/02-ambiguous.tsv"),
+    sources={"order_id": "ID", "note": None},
+    issue_fields={"quantity": ["Qty 1", "Qty 2"]},
+    expected_status="needs_review",
+    expected_issue_kinds=["ambiguous"],
+)
+MISSING = GoldenCase(
+    path=Path("data/03-missing.tsv"),
+    sources={"order_id": "ID", "note": None},
+    issue_fields={"quantity": []},
+    issue_kinds={},
+    expected_status="needs_review",
+)
+
+
+def result_of(plan: MappingPlan, status="success", agent_run=None) -> OnboardingResult:
+    return OnboardingResult(
+        status=status, source_path="x.tsv", plan=plan, agent_run=agent_run
+    )
+
+
+class TestGoldenCase:
+    def test_plan(self):
+        assert CLEAN.filename == "01-clean.tsv"
+        plan = CLEAN.plan()
+        assert [(m.field_name, m.source_column) for m in plan.mappings] == [
+            ("order_id", "ID"),
+            ("quantity", "Qty"),
+            ("note", None),
+        ]
+        assert plan.is_resolved
+
+    def test_issue_kinds(self):
+        assert AMBIGUOUS.issue_kind("quantity") == "ambiguous"
+        assert MISSING.issue_kind("quantity") == "no_candidate"
+        bad = AMBIGUOUS.model_copy(update={"issue_kinds": {"quantity": "bad_values"}})
+        assert bad.plan().issues[0].kind == "bad_values"
+        assert AMBIGUOUS.plan().issues[0].candidates == ["Qty 1", "Qty 2"]
+
+    def test_get_golden_case(self):
+        cases = [CLEAN, AMBIGUOUS]
+        assert get_golden_case(cases, "02-ambiguous.tsv") is AMBIGUOUS
+        with pytest.raises(KeyError):
+            get_golden_case(cases, "nope.tsv")
+
+
+class TestScoreCase:
+    def test_correct_run(self):
+        run = AgentRun(total_tokens=1000, seconds=2.0)
+        score = score_case(FIELDS, CLEAN, result_of(CLEAN.plan(), agent_run=run))
+        assert isinstance(score, CaseScore)
+        assert (score.fields, score.correct_fields) == (3, 3)
+        assert (score.required_fields, score.correct_required_fields) == (2, 2)
+        assert score.silent_errors == []
+        assert score.status_ok is True
+        assert (score.total_tokens, score.seconds) == (1000, 2.0)
+
+    def test_issue_on_a_correct_mapping_still_counts(self):
+        plan = CLEAN.plan()
+        plan.issues.append(
+            MappingIssue(
+                field_name="order_id", kind="duplicate_identifier", message="!"
+            )
+        )
+        score = score_case(FIELDS, CLEAN, result_of(plan, status="needs_review"))
+        assert score.correct_fields == 3
+        assert score.issue_fields == ["order_id"]
+        assert score.status_ok is False
+
+    def test_silent_errors(self):
+        # quantity mapped to the wrong column; note given a column it should not have.
+        plan = plan_of(order_id="ID", quantity="Qty 2", note="Memo")
+        score = score_case(FIELDS, CLEAN, result_of(plan))
+        assert score.correct_fields == 1
+        assert score.silent_errors == ["quantity", "note"]
+        # Resolving a field the golden case leaves to a person is silent too.
+        plan = plan_of(order_id="ID", quantity="Qty 1", note=None)
+        score = score_case(FIELDS, AMBIGUOUS, result_of(plan))
+        assert score.silent_errors == ["quantity"]
+
+    def test_issues(self):
+        score = score_case(
+            FIELDS, AMBIGUOUS, result_of(AMBIGUOUS.plan(), status="needs_review")
+        )
+        assert score.correct_fields == 3
+        assert score.issue_fields == ["quantity"]
+        # An issue where a mapping was expected is cautious, not silent.
+        plan = MappingPlan(
+            mappings=[mapping("order_id", "Nope"), mapping("note", None)],
+            issues=[
+                MappingIssue(field_name="order_id", kind="ambiguous", message="?"),
+                MappingIssue(field_name="quantity", kind="ambiguous", message="?"),
+            ],
+        )
+        score = score_case(FIELDS, CLEAN, result_of(plan, status="needs_review"))
+        assert score.correct_fields == 1
+        assert score.silent_errors == []
+        assert score.issue_fields == ["order_id", "quantity"]
+
+
+def test_summarize_scores():
+    scores = [
+        score_case(
+            FIELDS,
+            CLEAN,
+            result_of(CLEAN.plan(), agent_run=AgentRun(total_tokens=100, seconds=1.0)),
+        ),
+        score_case(
+            FIELDS,
+            AMBIGUOUS,
+            result_of(plan_of(order_id="ID", quantity="Qty 1", note=None)),
+        ),
+    ]
+    summary = summarize_scores(scores)
+    assert isinstance(summary, EvaluationSummary)
+    assert summary.files == 2
+    assert summary.mapping_accuracy == pytest.approx(5 / 6)
+    assert summary.required_mapping_accuracy == pytest.approx(3 / 4)
+    assert summary.silent_error_rate == pytest.approx(1 / 6)
+    assert summary.review_rate == 0.0
+    assert summary.status_accuracy == 0.5
+    assert summary.mean_tokens == 50.0
+    assert summary.mean_seconds == 0.5
+    assert summarize_scores([]).mapping_accuracy == 0.0
