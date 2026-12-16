@@ -1,0 +1,282 @@
+import enum
+
+import polars as pl
+import pytest
+from pydantic import ValidationError
+
+from onboarding_arbiter.core.candidates import (
+    CandidateEvidence,
+    ColumnComparison,
+    MappingContext,
+    RankingConfig,
+    build_mapping_context,
+    compare_columns,
+    compute_evidence,
+    match_name,
+    profile_column,
+    rank_candidates,
+)
+from onboarding_arbiter.core.field_spec import FieldSpec
+from onboarding_arbiter.core.parsers import DateParser, IntParser, StrParser
+from onboarding_arbiter.core.read_table import RawTable
+from tests.fixtures import write_table
+
+ORDER_ID = FieldSpec(
+    field_name="order_id",
+    display_name="Order ID",
+    description="Order number.",
+    parser=StrParser(),
+    required=True,
+    is_nullable=False,
+    is_distinct=True,
+    is_identifier=True,
+    candidate_columns=("order no",),
+    keywords=("order",),
+)
+QUANTITY = FieldSpec(
+    field_name="quantity",
+    display_name="Quantity",
+    description="Cases sold.",
+    parser=IntParser(),
+    required=True,
+    candidate_columns=("qty",),
+    keywords=("units",),
+)
+ORDER_DATE = FieldSpec(
+    field_name="order_date",
+    display_name="Order Date",
+    description="Order date.",
+    parser=DateParser(formats=("%Y-%m-%d",)),
+    required=True,
+)
+
+
+class Fields(enum.Enum):
+    order_id = ORDER_ID
+    quantity = QUANTITY
+    order_date = ORDER_DATE
+
+
+@pytest.fixture
+def table(tmp_path) -> RawTable:
+    return write_table(
+        tmp_path,
+        "Order No.\tQty\tTotal Units\tOrdr Dt\tNotes\tEmpty\n"
+        "A1\t3\t3\t2026-10-01\tx\t\n"
+        "A2\t4\tfour\t2026-10-02\t\t\n"
+        "A2\tN/A\t5\tbad\ty\t\n"
+        "A4\t12.0\t6\t2026-10-04\tz\tN/A\n",
+    )
+
+
+def test_ranking_config_bounds():
+    with pytest.raises(ValidationError):
+        RankingConfig(min_parse_rate=1.5)
+    with pytest.raises(ValidationError):
+        RankingConfig(max_candidates=0)
+
+
+def test_ranking_config_resolves_field_overrides():
+    config = RankingConfig(min_parse_rate=0.8, fuzzy_threshold=0.75)
+    assert config.min_parse_rate_for(QUANTITY) == 0.8
+    assert config.fuzzy_threshold_for(QUANTITY) == 0.75
+    # An override of 0.0 is a real value, not "unset".
+    zero = QUANTITY.model_copy(update={"min_parse_rate": 0.0, "fuzzy_threshold": 0.0})
+    assert config.min_parse_rate_for(zero) == 0.0
+    assert config.fuzzy_threshold_for(zero) == 0.0
+
+
+@pytest.mark.parametrize(
+    "spec, column, tier",
+    [
+        (ORDER_ID, "ORDER-NO", 1),  # candidate column
+        (ORDER_ID, "orderId", 1),  # field name
+        (ORDER_ID, "Order ID", 1),  # display name
+        (ORDER_ID, "Order Date", 2),  # keyword token
+        (ORDER_ID, "Reorder", 4),  # keyword is a token, not a substring
+        (QUANTITY, "Total Units", 2),
+        (QUANTITY, "#", 4),  # empty compact never matches tier 1
+        (ORDER_DATE, "Ordr Dt", 3),  # fuzzy
+        (ORDER_DATE, "Notes", 4),
+    ],
+)
+def test_match_name(spec, column, tier):
+    name_tier, name_score = match_name(spec, column, fuzzy_threshold=0.75)
+    assert name_tier == tier
+    if tier in (1, 2):
+        assert name_score == 1.0
+    elif tier == 3:
+        assert 0.75 <= name_score < 1.0
+    else:
+        assert name_score == 0.0
+
+
+def test_match_name_symbol_keyword():
+    spec = ORDER_ID.model_copy(update={"keywords": ("#",)})
+    assert match_name(spec, "Ref #", fuzzy_threshold=0.75)[0] == 4
+
+
+def test_profile_none_cells():
+    """
+    Excel files can produce None cells; they count as null.
+    """
+    df = pl.DataFrame({"_row_no": [1, 2], "V": ["a", None]})
+    table = RawTable(source_path="a.xlsx", df=df, columns=["V"])
+    profile = profile_column(table, "V", RankingConfig())
+    assert profile.null_count == 1
+    assert profile.samples == ["a", None]
+
+
+class TestComputeEvidence:
+    def test_counts(self, table):
+        evidence = compute_evidence(QUANTITY, table, "Qty", fuzzy_threshold=0.75)
+        assert isinstance(evidence, CandidateEvidence)
+        assert evidence.name_tier == 1
+        assert evidence.parse_rate == pytest.approx(2 / 3)
+        assert evidence.null_rate == pytest.approx(1 / 4)
+        assert evidence.distinct_rate is None
+        assert evidence.failed_examples == ["12.0"]
+
+    def test_distinct_rate(self, table):
+        evidence = compute_evidence(ORDER_ID, table, "Order No.", fuzzy_threshold=0.75)
+        assert evidence.distinct_rate == pytest.approx(3 / 4)
+
+    def test_all_null_column(self, table):
+        evidence = compute_evidence(ORDER_ID, table, "Empty", fuzzy_threshold=0.75)
+        assert evidence.parse_rate == 0.0
+        assert evidence.null_rate == 1.0
+        assert evidence.distinct_rate is None
+
+    def test_failed_examples_are_distinct_and_capped(self, tmp_path):
+        rows = "".join(f"x{i % 7}\n" for i in range(20))
+        table = write_table(tmp_path, "Qty\n" + rows)
+        evidence = compute_evidence(QUANTITY, table, "Qty", fuzzy_threshold=0.75)
+        assert evidence.failed_examples == ["x0", "x1", "x2", "x3", "x4"]
+
+    def test_empty_table(self, tmp_path):
+        table = write_table(tmp_path, "Qty\n")
+        evidence = compute_evidence(QUANTITY, table, "Qty", fuzzy_threshold=0.75)
+        assert evidence.parse_rate == 0.0
+        assert evidence.null_rate == 0.0
+
+
+class TestRankCandidates:
+    def test_filter_and_order(self, table):
+        config = RankingConfig()
+        columns = [e.column for e in rank_candidates(QUANTITY, table, config)]
+        # Qty parses 2/3 < 0.8 and is dropped; Total Units parses 3/4 < 0.8 too.
+        assert columns == []
+        config = RankingConfig(min_parse_rate=0.6)
+        columns = [e.column for e in rank_candidates(QUANTITY, table, config)]
+        assert columns == ["Qty", "Total Units"]
+
+    def test_field_overrides(self, table):
+        spec = QUANTITY.model_copy(update={"min_parse_rate": 0.6})
+        columns = [e.column for e in rank_candidates(spec, table, RankingConfig())]
+        assert columns == ["Qty", "Total Units"]
+        strict = ORDER_DATE.model_copy(
+            update={"min_parse_rate": 0.6, "fuzzy_threshold": 0.99}
+        )
+        evidence = rank_candidates(strict, table, RankingConfig())
+        assert [(e.column, e.name_tier) for e in evidence] == [("Ordr Dt", 4)]
+
+    def test_distinct_rate_breaks_ties(self, tmp_path):
+        table = write_table(tmp_path, "Name\tRef\nx\tR1\nx\tR2\ny\tR3\n")
+        columns = [e.column for e in rank_candidates(ORDER_ID, table, RankingConfig())]
+        assert columns == ["Ref", "Name"]
+
+    def test_max_candidates(self, table):
+        config = RankingConfig(max_candidates=2)
+        assert len(rank_candidates(ORDER_ID, table, config)) == 2
+
+
+class TestProfileColumn:
+    def test_small_table_keeps_every_row(self, table):
+        profile = profile_column(table, "Order No.", RankingConfig())
+        assert profile.null_count == 0
+        assert profile.distinct_count == 3
+        assert profile.top_values[0] == ("A2", 2)
+        assert profile.samples == ["A1", "A2", "A2", "A4"]
+
+    def test_nulls(self, table):
+        profile = profile_column(table, "Notes", RankingConfig())
+        assert profile.null_count == 1
+        assert profile.samples == ["x", "", "y", "z"]
+
+    def test_sampling(self, tmp_path):
+        values = [str(i) if i % 4 else "" for i in range(1, 41)]
+        table = write_table(tmp_path, "V\n" + "\n".join(values) + "\n")
+        config = RankingConfig(sample_size=10)
+        profile = profile_column(table, "V", config)
+        assert len(profile.samples) == 10
+        assert sum(1 for v in profile.samples if v == "") == 2
+        assert (
+            profile_column(table, "V", config).samples == profile.samples
+        )  # reproducible
+        order = [values.index(v) for v in profile.samples if v]
+        assert order == sorted(order)
+
+    def test_sampling_with_few_non_null(self, tmp_path):
+        values = ["a", "b"] + [""] * 10
+        table = write_table(tmp_path, "V\n" + "\n".join(values) + "\n")
+        profile = profile_column(table, "V", RankingConfig(sample_size=5))
+        assert sorted(v for v in profile.samples if v) == ["a", "b"]
+        assert len(profile.samples) == 5
+
+
+def test_build_mapping_context(table):
+    context = build_mapping_context(Fields, table)
+    assert isinstance(context, MappingContext)
+    assert context.n_rows == 4
+    assert [f.field_name for f in context.fields] == [
+        "order_id",
+        "quantity",
+        "order_date",
+    ]
+    assert context.fields[0].candidates[0].column == "Order No."
+    assert [c.column for c in context.columns] == table.columns
+    assert MappingContext.model_validate_json(context.model_dump_json()) == context
+
+
+class TestCompareColumns:
+    def test_dates(self, tmp_path):
+        table = write_table(
+            tmp_path,
+            "A\tB\n2026-10-01\t2026-10-02\n2026-10-03\t2026-10-03\n2026-10-05\t2026-10-04\nbad\t2026-10-01\n",
+        )
+        comparison = compare_columns(ORDER_DATE, table, "A", "B")
+        assert isinstance(comparison, ColumnComparison)
+        assert comparison.ordered is True
+        assert comparison.counts == {
+            "a_less_than_b": 1,
+            "a_equal_b": 1,
+            "a_greater_than_b": 1,
+        }
+        assert comparison.not_comparable == 1
+        assert comparison.compared_rows == 3
+        assert comparison.examples["a_less_than_b"][0].row_no == 1
+        assert comparison.summary() == (
+            "`A` is earlier than `B` in 1 rows, the same in 1, and later in 1; 1 rows could not be compared."
+        )
+
+    def test_numbers(self, tmp_path):
+        table = write_table(tmp_path, "A\tB\n1\t2\n")
+        comparison = compare_columns(QUANTITY, table, "A", "B")
+        assert (
+            comparison.summary()
+            == "`A` is smaller than `B` in 1 rows, the same in 0, and larger in 0."
+        )
+
+    def test_unordered(self, tmp_path):
+        table = write_table(tmp_path, "A\tB\nx\tx\ny\tz\n")
+        comparison = compare_columns(ORDER_ID, table, "A", "B")
+        assert comparison.ordered is False
+        assert comparison.counts == {"a_equal_b": 1, "a_differs_from_b": 1}
+        assert comparison.summary() == "`A` equals `B` in 1 rows and differs in 1."
+
+    def test_examples_capped(self, tmp_path):
+        table = write_table(tmp_path, "A\tB\n" + "1\t2\n" * 10)
+        assert (
+            len(compare_columns(QUANTITY, table, "A", "B").examples["a_less_than_b"])
+            == 3
+        )
