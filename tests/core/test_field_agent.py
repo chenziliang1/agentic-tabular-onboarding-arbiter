@@ -1,0 +1,171 @@
+import json
+import re
+import threading
+
+import pytest
+
+from onboarding_arbiter.core.agent import AgentConfig, OnboardingSession
+from onboarding_arbiter.core.candidates import build_mapping_context
+from onboarding_arbiter.core.dossier import Dossier
+from onboarding_arbiter.core.field_agent import (
+    FieldAgentConfig,
+    SubagentsFailedError,
+    run_field_agents,
+)
+from onboarding_arbiter.core.workspace import Workspace
+from tests.fixtures import (
+    make_fields,
+    note_spec,
+    order_date_spec,
+    order_id_spec,
+    write_table,
+)
+from tests.scripted_model import ScriptedModel, Turn, call
+
+FIELDS = make_fields(
+    order_id_spec(), order_date_spec(review_threshold=0.85), note_spec()
+)
+ANSWERS = {"order_id": "ID", "order_date": "Order Date", "note": None}
+
+
+@pytest.fixture
+def session(tmp_path):
+    raw_table = write_table(
+        tmp_path, "ID\tOrder Date\nA1\t2026-10-01\nA2\t2026-10-02\n"
+    )
+    with Workspace(raw_table) as workspace:
+        yield OnboardingSession(FIELDS, raw_table, workspace)
+
+
+@pytest.fixture
+def run(session, tmp_path):
+    def go(script, **kwargs):
+        context = build_mapping_context(FIELDS, session.raw_table)
+        dossier = Dossier.create(tmp_path / "runs", FIELDS, session.raw_table, context)
+        run.dossier = dossier
+        run.model = ScriptedModel(script)
+        return run_field_agents(session, context, run.model, dossier, **kwargs)
+
+    run = go
+    return run
+
+
+def field_of(turn: Turn) -> str:
+    return re.search(r"target field of a fixed schema: `(\w+)`", turn.system_prompt)[1]
+
+
+def answer(column, **kwargs):
+    values = dict(recommended_column=column, confidence=0.95, summary="s")
+    return [call("FieldReport", **{**values, **kwargs})]
+
+
+def study(turn: Turn):
+    """Look, take a note, answer."""
+    field = field_of(turn)
+    if turn.number == 1:
+        return [
+            call("run_sql", query='SELECT "ID" FROM raw'),
+            call("write_note", filename="findings.md", content=f"about {field}"),
+        ]
+    return answer(ANSWERS[field])
+
+
+def test_each_subagent_leaves_its_files(run):
+    runs = run(study)
+    assert [r.name for r in runs] == [
+        "field:order_id",
+        "field:order_date",
+        "field:note",
+    ]
+    assert all(r.error is None for r in runs)
+    for field, column in ANSWERS.items():
+        folder = run.dossier.field_folder(field)
+        assert (folder / "notes/findings.md").read_text() == f"about {field}"
+        analysis = run.dossier.read_analysis(field)
+        assert (analysis.status, analysis.report.recommended_column) == ("ok", column)
+        calls = [
+            json.loads(x)
+            for x in (folder / "tool_calls.jsonl").read_text().splitlines()
+        ]
+        sql = next(c for c in calls if c["tool"] == "run_sql")
+        assert sql["ok"] is True
+        assert sql["result"]["rows"] == [["A1"], ["A2"]]
+
+
+def test_subagents_run_at_the_same_time(run):
+    """Each first turn waits for the other two; alone they would time out."""
+    barrier = threading.Barrier(3, timeout=10)
+
+    def script(turn):
+        if turn.number == 1:
+            barrier.wait()
+        return study(turn)
+
+    assert all(r.error is None for r in run(script))
+
+
+def test_subagents_are_blind_to_each_other(run):
+    run(
+        study,
+        agent_config=AgentConfig(
+            cross_field_notes=["ships later"], extra_instructions=["be kind"]
+        ),
+    )
+    for turn in run.model.turns:
+        others = set(ANSWERS) - {field_of(turn)}
+        everything = turn.system_prompt + json.dumps(turn.messages)
+        assert not any(f"about {other}" in everything for other in others)
+        assert "read_files" not in turn.tool_names
+        assert "ships later" in turn.system_prompt
+        assert "be kind" in turn.system_prompt
+    prompts = {field_of(t): t.system_prompt for t in run.model.turns}
+    assert "Below 0.85 means" in prompts["order_date"]
+    assert "Below 0.7 means" in prompts["order_id"]
+    assert "This field is optional" in prompts["note"]
+
+
+def test_failed_attempt_is_retried_from_scratch(run):
+    lock, starts = threading.Lock(), []
+
+    def script(turn):
+        field = field_of(turn)
+        if field != "order_id":
+            return study(turn)
+        if turn.number == 1:
+            with lock:
+                starts.append(field)
+            name = f"try{len(starts)}.md"
+            return [call("write_note", filename=name, content="x")]
+        if len(starts) == 1:
+            return ConnectionError("network down")
+        return answer("ID")
+
+    runs = run(script)
+    assert runs[0].error is None
+    assert runs[0].turns == 4  # both attempts are paid for
+    notes = run.dossier.field_folder("order_id") / "notes"
+    assert [p.name for p in notes.iterdir()] == ["try2.md"]
+
+
+@pytest.mark.parametrize(
+    "reply, problem",
+    [
+        (lambda: ConnectionError("network down"), "network down"),
+        (lambda: answer("Ghost"), "'Ghost' does not exist"),
+    ],
+)
+def test_one_failure_does_not_stop_the_others(run, reply, problem):
+    runs = run(lambda t: reply() if field_of(t) == "order_date" else study(t))
+    assert [r.error is None for r in runs] == [True, False, True]
+    analysis = run.dossier.read_analysis("order_date")
+    assert analysis.status == "failed"
+    assert problem in analysis.error
+    # Code still measures its own shortlist for the arbiter and for people.
+    evidence = run.dossier.field_folder("order_date") / "evidence.json"
+    assert json.loads(evidence.read_text())["columns"][0]["column"] == "Order Date"
+
+
+def test_all_failing_is_an_error(run):
+    config = FieldAgentConfig(max_attempts=1)
+    with pytest.raises(SubagentsFailedError, match="not logged in"):
+        run(lambda turn: RuntimeError("not logged in"), field_agent_config=config)
