@@ -381,6 +381,14 @@ class TestAgentAnswer:
         assert plan.issues[0].message == "why"
         assert plan.issues[0].suggestion == "rename"
 
+    def test_leaning_column_joins_the_candidates(self):
+        answer = AgentAnswer(
+            decisions=[
+                decision("order_date", "B", "ambiguous", issue_candidates=["A", "B"])
+            ]
+        )
+        assert plan_from_answer(FIELDS, answer).issues[0].candidates == ["B", "A"]
+
     def test_unknown_field_kept_for_validation(self):
         plan = plan_from_answer(
             FIELDS, AgentAnswer(decisions=[decision("ghost", None, "no_candidate")])

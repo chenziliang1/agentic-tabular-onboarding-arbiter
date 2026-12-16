@@ -180,11 +180,13 @@ def plan_from_answer(
                 )
             )
         else:
+            # The column an agent leans towards is part of the question too.
+            candidates = [decision.source_column, *decision.issue_candidates]
             issues.append(
                 MappingIssue(
                     field_name=decision.field_name,
                     kind=decision.issue_kind,
-                    candidates=decision.issue_candidates,
+                    candidates=list(dict.fromkeys(c for c in candidates if c)),
                     message=decision.rationale,
                     suggestion=decision.suggestion,
                 )

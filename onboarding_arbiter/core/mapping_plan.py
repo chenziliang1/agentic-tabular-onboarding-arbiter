@@ -13,6 +13,7 @@ Entry point: :class:`MappingPlan`. Plan validation lives in
 from __future__ import annotations
 
 import typing as T
+from pathlib import Path
 
 from pydantic import BaseModel, Field
 
@@ -176,13 +177,43 @@ class AgentRun(BaseModel):
         )
 
 
+#: How the arbiter's decision on one field stands against its subagent's
+#: analysis; see docs/03-arbitration.md.
+Outcome = T.Literal[
+    "agreed",
+    "confirmed_by_code",
+    "reallocated",
+    "settled_by_elimination",
+    "escalated",
+    "asked",
+]
+
+
+class FieldRuling(BaseModel):
+    """
+    The gate's ruling on one field: what the subagent said, what the arbiter
+    decided, and why that may stand or must go to a person.
+    """
+
+    # fmt: off
+    field_name: str = Field()  #: The target field.
+    recommended_column: str | None = Field(default=None)  #: The subagent's column; None when it found none or failed.
+    stance: str = Field()  #: The subagent's stance: sure, ambiguous, another issue kind, or missing.
+    decided_column: str | None = Field(default=None)  #: The arbiter's column; None when it chose none or raised an issue.
+    outcome: Outcome = Field()  #: The ruling; escalated and asked mean a person decides.
+    reason: str = Field(default="")  #: Why, in one sentence.
+    # fmt: on
+
+
 class MappingOutcome(BaseModel):
     """
-    What a Mapping Step returns: the plan, and how the agent got there when an
-    agent made it.
+    What a Mapping Step returns: the plan, and how the agents got there when
+    agents made it.
     """
 
     # fmt: off
     plan: MappingPlan = Field()  #: The plan, before validation.
     agent_run: AgentRun | None = Field(default=None)  #: Cost and course of the agent run; None for a step without an agent.
+    rulings: list[FieldRuling] = Field(default_factory=list)  #: The gate's ruling per field; empty without an arbiter.
+    run_dir: Path | None = Field(default=None)  #: The run folder holding every agent's files; None without an arbiter.
     # fmt: on
