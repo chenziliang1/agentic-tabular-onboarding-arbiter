@@ -59,26 +59,34 @@ Briefing 直接进入提示词, 所以只包含代码算出的值和固定词汇
 
 仲裁崩溃或没给出答案时, 会在同一批文件上重新开始一次对话. 仍然失败的话, `decision.json` 的 `status` 是 `failed`, 结果停在 needs_review, subagent 的文件全部保留.
 
-之后走与单 Agent 模式相同的 Plan 校验: 列复用, 置信度阈值, 平局, 解析率, 主键重复, 字段先后与相加.
+之后走与单 Agent 模式相同的 Plan 校验: 列复用, 置信度阈值, 平局, 解析率, 主键重复, 字段之间的关系.
 
-### 字段先后与相加
+### 字段之间的关系
 
-有些字段的值在同一行里必然有关系: 下单不晚于发货, 净额加税额等于总额. 在设置里声明:
+有些字段的值在同一行里必然有关系: 下单不晚于发货, 净额加税额等于总额, 税额不大于净额. 在设置里声明:
 
 ```python
-from onboarding_arbiter.api import FieldSum, OnboardingConfig, ValidationConfig
+from onboarding_arbiter.api import (
+    FieldSizes,
+    FieldSum,
+    OnboardingConfig,
+    ValidationConfig,
+)
 
 ONBOARDING_CONFIG = OnboardingConfig(
     validation=ValidationConfig(
         field_orders=[("order_date", "ship_date", "delivery_date")],
         field_sums=[FieldSum(parts=("net_amount", "tax_amount"), total="gross_amount")],
+        field_sizes=[
+            FieldSizes(smallest_first=("tax_amount", "net_amount", "gross_amount"))
+        ],
     ),
 )
 ```
 
 规则会写进每个 Agent 的提示词, 也由代码逐行检查. 只要有一行违反, 整个文件就停下来问人. 代码不知道是哪个字段对错了列, 所以问的是整个方案, 不是某个字段. 报告写明违反了多少行, 最多列出 20 个行号和 8 行原始数据. 一行笔误也会拦下整个文件, 改好那一行再重跑即可.
 
-两种规则都跳过空值和解析不了的值. 写错字段名或类型时, 还没调用模型就会报错.
+三种规则都跳过空值和解析不了的值. 写错字段名或类型时, 还没调用模型就会报错.
 
 **先后** (`field_orders`)
 
@@ -90,7 +98,10 @@ ONBOARDING_CONFIG = OnboardingConfig(
 - 默认允许差 0.01, 因为金额往往是逐项四舍五入的. 用 `tolerance` 修改.
 - 只能用于整数和小数字段. 其中任何一个字段没有列, 就整个不检查: 缺少税额不等于税额为零.
 
-它们只能发现违反规则的错误, 下面这些发现不了:
+**大小** (`field_sizes`)
 
-- 错的列恰好也符合先后, 例如把付款到期日当成送达日.
-- 净额和税额对调: 加起来还是总额.
+- 比较绝对值, 所以金额全为负数的退款行也适用. 它补上 "相加" 发现不了的两种错误: 净额和税额对调 (加起来还是总额), 以及没有税额列时净额和总额对调.
+- 和 "相加" 一样默认允许差 0.01, 只能用于整数和小数字段. 中间的字段没有列或者为空时, 仍然比较它两边的字段.
+- 不是每种业务都成立. 税额可能超过净额 (例如高税率的烟酒), 或者税额会抵减总额 (例如代扣税) 时, 不要声明.
+
+它们只能发现违反规则的错误. 错的列恰好也符合所有规则时, 它们发现不了, 例如把付款到期日当成送达日, 或者没有税额列时把折扣前金额当成净额.

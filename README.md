@@ -59,7 +59,7 @@ python3 -m venv .venv
 .venv/bin/python -m onboarding_arbiter evaluate --output runs/scores.json
 ```
 
-字段之间有固定关系时 (例如下单不晚于发货, 净额加税额等于总额), 在设置里声明, 代码会逐行检查: 见 [字段先后与相加](docs/03-arbitration.md#字段先后与相加).
+字段之间有固定关系时 (例如下单不晚于发货, 净额加税额等于总额), 在设置里声明, 代码会逐行检查: 见 [字段之间的关系](docs/03-arbitration.md#字段之间的关系).
 
 在代码里使用:
 
