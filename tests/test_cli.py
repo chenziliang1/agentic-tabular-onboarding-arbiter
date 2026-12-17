@@ -110,7 +110,7 @@ def test_missing_credentials_say_what_to_do(monkeypatch, tmp_path, capsys):
 def test_own_schema_does_not_get_the_examples_settings(monkeypatch, capsys):
     """The example's business notes and golden files belong to its schema."""
     seen = []
-    monkeypatch.setattr(cli, "run_onboard", lambda a: seen.append(a.config) or 0)
+    monkeypatch.setattr(cli, "run_onboard", lambda a, s: seen.append(s.config) or 0)
     own = "onboarding_arbiter.use_cases.shipment_ledger:ShipmentFields"
     cli.main(["onboard", "x.tsv"])
     cli.main(["onboard", "x.tsv", "--schema", own])
@@ -120,6 +120,40 @@ def test_own_schema_does_not_get_the_examples_settings(monkeypatch, capsys):
         cli.main(["evaluate", "--schema", own])
     assert e.value.code == 2
     assert "needs --cases" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "arguments, problem",
+    [
+        (["--schema", "a.b:C", "--use-case", "shipment_ledger"], "not both"),
+        (["--config", "a.b:C"], "need your own --schema"),
+    ],
+)
+def test_contradicting_references(arguments, problem, capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["onboard", "x.tsv", *arguments])
+    assert problem in capsys.readouterr().err
+
+
+def test_every_example_loads():
+    for name in cli.USE_CASES:
+        suite = cli.load_use_case(name)
+        assert suite.cases
+        assert suite.config.validation
+
+
+def test_code_layers_need_no_model(monkeypatch, tmp_path, capsys):
+    """The first two layers over all examples, the same every time."""
+    monkeypatch.setattr(cli, "parse_model", lambda text: pytest.fail)
+    output = tmp_path / "scores.json"
+    arguments = ["evaluate", "--mode", "names", "--mode", "values", "--repeat", "3"]
+    arguments += ["--use-case", "all", "--output", str(output)]
+    assert cli.main(arguments) == 0
+    scores = json.loads(output.read_text())
+    assert [len(scores[mode]["scores"]) for mode in ("names", "values")] == [20, 20]
+    table = capsys.readouterr().out.split("\n\n")[-1].splitlines()
+    assert table[0].startswith("| mode | correct before checks")
+    assert [line.split(" | ")[0] for line in table[2:]] == ["| names", "| values"]
 
 
 def test_a_broken_agent_is_no_score(monkeypatch, tmp_path, capsys):

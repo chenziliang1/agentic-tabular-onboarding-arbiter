@@ -149,3 +149,17 @@ def test_summarize_scores():
     assert summary.mean_tokens == 50.0
     assert summary.mean_seconds == 0.5
     assert summarize_scores([]).mapping_accuracy == 0.0
+
+
+def test_errors_caught_by_the_checks_show_in_the_proposed_plan():
+    """Wrong as returned, a question after validation: not silent, but counted."""
+    wrong = plan_of(order_id="Other", quantity="Qty", note=None)
+    issue = MappingIssue(field_name="order_id", kind="ambiguous", message="m")
+    result = result_of(wrong.model_copy(update={"issues": [issue]}), "needs_review")
+    result.proposed_plan = wrong
+    score = score_case(FIELDS, CLEAN, result)
+    assert (score.silent_errors, score.proposed_silent_errors) == ([], ["order_id"])
+    assert score.proposed_correct_fields == 2
+    summary = summarize_scores([score])
+    assert summary.proposed_silent_error_rate == pytest.approx(1 / 3)
+    assert summary.silent_error_rate == 0.0

@@ -278,6 +278,7 @@ def onboard(
         )
         result = needs_review_result(raw_table, plan)
     result.context = context
+    result.proposed_plan = outcome.plan
     result.agent_run = outcome.agent_run
     result.rulings = outcome.rulings
     result.run_dir = outcome.run_dir

@@ -8,6 +8,7 @@ import re
 import pytest
 
 from onboarding_arbiter.api import onboard
+from onboarding_arbiter.core.baselines import baseline_step
 from onboarding_arbiter.use_cases import distributor_sales, repair_requests
 from tests.agents import decide, fields_of
 from tests.scripted_model import ScriptedModel
@@ -40,9 +41,21 @@ def prompts(request, tmp_path, monkeypatch):
         mode="single",
         onboarding_config=config,
     )
-    single = models[1].turns[0]
+    onboard(
+        fields,
+        case.path,
+        mapping_step=baseline_step(
+            "one_shot", ScriptedModel(lambda turn: "no"), config
+        ),
+        onboarding_config=config,
+    )
+    single, one_shot = models[1].turns[0], models[2].turns[0]
     found = {tuple(fields_of(t)): t.system_prompt for t in models[0].turns}
-    return fields, {**found, "single": single.system_prompt}
+    return fields, {
+        **found,
+        "single": single.system_prompt,
+        "one_shot": one_shot.system_prompt,
+    }
 
 
 def test_layout(prompts):
@@ -56,6 +69,7 @@ def test_layout(prompts):
 
 def test_long_text_is_explained_where_it_is_decided(prompts):
     fields, texts = prompts
+    del texts["one_shot"]  # it has no tools to look further with
     for names, text in texts.items():
         decided = (
             names if isinstance(names, tuple) and names else [f.name for f in fields]

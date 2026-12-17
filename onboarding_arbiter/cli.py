@@ -2,10 +2,11 @@
 Command line::
 
     python -m onboarding_arbiter onboard sales.tsv
-    python -m onboarding_arbiter evaluate --mode single --mode arbitrated
+    python -m onboarding_arbiter evaluate --mode names --mode values --use-case all
 
-Both use the distributor sales example unless ``--schema`` names another Field
-Def Enum as ``package.module:NAME``.
+Both use the distributor sales example unless ``--use-case`` names another one
+or ``--schema`` names a Field Def Enum of your own as ``package.module:NAME``.
+``evaluate`` also takes the baselines of :mod:`.core.baselines` as modes.
 """
 
 from __future__ import annotations
@@ -17,18 +18,30 @@ import typing as T
 from pathlib import Path
 
 from .core.agent import ModelSource
+from .core.baselines import CODE_BASELINES, Baseline, baseline_step
 from .core.dossier import write_json
-from .core.evaluation import CaseScore, GoldenCase, score_case, summarize_scores
+from .core.evaluation import (
+    CaseScore,
+    EvaluationSummary,
+    GoldenCase,
+    score_case,
+    summarize_scores,
+)
 from .core.executor import OnboardingResult
 from .core.pipeline import DEFAULT_RUNS_DIR, Mode, OnboardingConfig, onboard
 from .core.report import make_report_paths, write_report
 from .models.claude_api import claude_api_model
 from .models.claude_cli import ClaudeCliModel
 
-_USE_CASE = "onboarding_arbiter.use_cases.distributor_sales"
-DEFAULT_SCHEMA = f"{_USE_CASE}:OrderFields"
-DEFAULT_CONFIG = f"{_USE_CASE}:ONBOARDING_CONFIG"
-DEFAULT_CASES = f"{_USE_CASE}:GOLDEN_CASES"
+#: The Field Def Enum of each example, by the name of its package.
+USE_CASES = {
+    "distributor_sales": "OrderFields",
+    "shipment_ledger": "ShipmentFields",
+    "repair_requests": "RepairFields",
+}
+DEFAULT_USE_CASE = "distributor_sales"
+#: What ``evaluate`` can compare, simplest first.
+EVALUATION_MODES: tuple[str, ...] = (*T.get_args(Baseline), *T.get_args(Mode)[::-1])
 #: Model used when none is given.
 DEFAULT_MODEL = "claude-api:claude-sonnet-5-5"
 
@@ -55,6 +68,28 @@ def load_object(reference: str) -> T.Any:
         return getattr(importlib.import_module(module_name), name)
     except (ImportError, AttributeError) as e:
         raise argparse.ArgumentTypeError(f"cannot load {reference!r}: {e}") from e
+
+
+class Suite(T.NamedTuple):
+    """
+    A schema with its settings, and its golden files when they are needed.
+    """
+
+    schema: T.Any
+    config: OnboardingConfig
+    cases: list[GoldenCase]
+
+
+def load_use_case(name: str) -> Suite:
+    """
+    One of the examples.
+    """
+    package = f"onboarding_arbiter.use_cases.{name}"
+    return Suite(
+        load_object(f"{package}:{USE_CASES[name]}"),
+        load_object(f"{package}:ONBOARDING_CONFIG"),
+        load_object(f"{package}:GOLDEN_CASES"),
+    )
 
 
 def parse_model(text: str) -> ModelSource:
@@ -98,7 +133,7 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument(
         "--schema",
         metavar="MODULE:NAME",
-        help=f"the Field Def Enum; default {DEFAULT_SCHEMA}",
+        help="your own Field Def Enum, instead of an example's",
     )
     common.add_argument(
         "--config",
@@ -119,6 +154,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     one = commands.add_parser("onboard", parents=[common], help="onboard one file")
     one.add_argument("path", type=Path)
+    one.add_argument(
+        "--use-case",
+        choices=USE_CASES,
+        help=f"the example to use; default {DEFAULT_USE_CASE}",
+    )
     one.add_argument("--mode", choices=T.get_args(Mode), default="arbitrated")
     one.add_argument(
         "--output-dir", type=Path, help="for the report; default: the run folder"
@@ -128,7 +168,17 @@ def build_parser() -> argparse.ArgumentParser:
         "evaluate", parents=[common], help="score the golden files with a real model"
     )
     many.add_argument(
-        "--mode", choices=T.get_args(Mode), action="append", help="may be repeated"
+        "--mode",
+        choices=EVALUATION_MODES,
+        action="append",
+        help="may be repeated; default: single and arbitrated. names and values "
+        "need no model",
+    )
+    many.add_argument(
+        "--use-case",
+        choices=[*USE_CASES, "all"],
+        action="append",
+        help=f"may be repeated; default {DEFAULT_USE_CASE}",
     )
     many.add_argument(
         "--cases",
@@ -141,24 +191,33 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def load_references(
+def load_suites(
     parser: argparse.ArgumentParser, arguments: argparse.Namespace
-) -> None:
+) -> list[Suite]:
     """
-    Replace ``--schema``, ``--config`` and ``--cases`` by what they name. The
-    example's config and cases go only with the example's schema.
+    What ``--use-case``, or ``--schema``, ``--config`` and ``--cases`` name. The
+    settings and golden files of an example go only with its own schema.
     """
-    example = arguments.schema in (None, DEFAULT_SCHEMA)
-    if arguments.command == "evaluate" and not example and arguments.cases is None:
+    own = [arguments.schema, arguments.config, getattr(arguments, "cases", None)]
+    if arguments.schema is None and any(own):
+        parser.error("--config and --cases need your own --schema")
+    if arguments.schema is None:
+        names = arguments.use_case or DEFAULT_USE_CASE
+        names = [names] if isinstance(names, str) else names
+        if "all" in names:
+            names = list(USE_CASES)
+        return [load_use_case(name) for name in dict.fromkeys(names)]
+    if arguments.use_case:
+        parser.error("give --use-case or your own --schema, not both")
+    if arguments.command == "evaluate" and arguments.cases is None:
         parser.error("your own --schema needs --cases")
     try:
-        arguments.schema = load_object(arguments.schema or DEFAULT_SCHEMA)
-        if arguments.config is not None or example:
-            arguments.config = load_object(arguments.config or DEFAULT_CONFIG)
-        else:
-            arguments.config = OnboardingConfig()
+        config, cases = OnboardingConfig(), []
+        if arguments.config is not None:
+            config = load_object(arguments.config)
         if arguments.command == "evaluate":
-            arguments.cases = load_object(arguments.cases or DEFAULT_CASES)
+            cases = load_object(arguments.cases)
+        return [Suite(load_object(arguments.schema), config, cases)]
     except argparse.ArgumentTypeError as e:
         parser.error(str(e))
 
@@ -174,19 +233,19 @@ def broken_agents(result: OnboardingResult) -> list[str]:
     return [f"{p.name}: {p.error}" for p in parts if p.stop_reason == "exception"]
 
 
-def run_onboard(arguments: argparse.Namespace) -> int:
+def run_onboard(arguments: argparse.Namespace, suite: Suite) -> int:
     """
     The ``onboard`` command.
     """
     single = arguments.mode == "single"
     result = onboard(
-        arguments.schema,
+        suite.schema,
         arguments.path,
         model=arguments.model,
         arbiter_model=None if single else arguments.arbiter_model,
         mode=arguments.mode,
         runs_dir=arguments.runs_dir,
-        onboarding_config=arguments.config,
+        onboarding_config=suite.config,
     )
     output_dir = arguments.output_dir or result.run_dir or arguments.runs_dir
     written = write_report(
@@ -216,59 +275,101 @@ def _score_line(mode: str, score: CaseScore) -> str:
     )
 
 
-def run_evaluate(arguments: argparse.Namespace) -> int:
+def _evaluate_one(
+    arguments: argparse.Namespace, suite: Suite, case: GoldenCase, mode: str
+) -> CaseScore:
+    """
+    One file in one mode.
+
+    :raises Exception: whatever breaks the run off, including an agent that did.
+    """
+    how: dict[str, T.Any]
+    if mode in T.get_args(Baseline):
+        how = {"mapping_step": baseline_step(mode, arguments.model, suite.config)}
+    else:
+        how = {"model": arguments.model, "mode": mode}
+        if mode == "arbitrated":
+            how["arbiter_model"] = arguments.arbiter_model
+    result = onboard(
+        suite.schema,
+        case.path,
+        runs_dir=arguments.runs_dir,
+        onboarding_config=suite.config,
+        **how,
+    )
+    broken = broken_agents(result)
+    if broken:
+        raise RuntimeError("; ".join(broken))
+    return score_case(suite.schema, case, result)
+
+
+def comparison_table(summaries: dict[str, EvaluationSummary]) -> str:
+    """
+    The modes side by side, as a Markdown table. A wrong field is one that was
+    filled in wrongly without a question; the checks are those of plan
+    validation, which every mode goes through.
+    """
+    lines = [
+        "| mode | correct before checks | wrong before checks | correct | wrong | asked "
+        "| tokens per file | runs |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for mode, s in summaries.items():
+        shares = (
+            s.proposed_accuracy,
+            s.proposed_silent_error_rate,
+            s.mapping_accuracy,
+            s.silent_error_rate,
+            s.review_rate,
+        )
+        cells = [mode, *(f"{share:.1%}" for share in shares)]
+        cells += [f"{s.mean_tokens:,.0f}", str(s.files)]
+        lines.append(f"| {' | '.join(cells)} |")
+    return "\n".join(lines)
+
+
+def run_evaluate(arguments: argparse.Namespace, suites: list[Suite]) -> int:
     """
     The ``evaluate`` command.
     """
-    cases: list[GoldenCase] = arguments.cases
+    work = [(suite, case) for suite in suites for case in suite.cases]
     if arguments.only:
-        unknown = set(arguments.only) - {case.filename for case in cases}
+        unknown = set(arguments.only) - {case.filename for _, case in work}
         if unknown:
             names = ", ".join(sorted(unknown))
             print(f"no golden case has the file name {names}", file=sys.stderr)
             return 1
-        cases = [case for case in cases if case.filename in arguments.only]
+        work = [(s, case) for s, case in work if case.filename in arguments.only]
     output: dict[str, T.Any] = {}
-    n_errors = 0
-    for mode in dict.fromkeys(arguments.mode or T.get_args(Mode)):
+    summaries: dict[str, EvaluationSummary] = {}
+    for mode in dict.fromkeys(arguments.mode or ("single", "arbitrated")):
         scores, errors = [], []
-        for _ in range(arguments.repeat):
-            for case in cases:
+        # Code gives the same answer every time.
+        repeat = 1 if mode in CODE_BASELINES else arguments.repeat
+        for _ in range(repeat):
+            for suite, case in work:
                 try:
-                    result = onboard(
-                        arguments.schema,
-                        case.path,
-                        model=arguments.model,
-                        arbiter_model=None
-                        if mode == "single"
-                        else arguments.arbiter_model,
-                        mode=mode,
-                        runs_dir=arguments.runs_dir,
-                        onboarding_config=arguments.config,
-                    )
-                    broken = broken_agents(result)
-                    if broken:
-                        raise RuntimeError("; ".join(broken))
+                    score = _evaluate_one(arguments, suite, case, mode)
                 except Exception as e:
                     if arguments.debug:
                         raise
                     errors.append({"filename": case.filename, "error": str(e)})
                     print(f"{mode:<11} {case.filename:<30} error: {e}", flush=True)
                     continue
-                score = score_case(arguments.schema, case, result)
                 scores.append(score)
                 print(_score_line(mode, score), flush=True)
-        n_errors += len(errors)
-        summary = summarize_scores(scores, failed_runs=len(errors))
+        summaries[mode] = summarize_scores(scores, failed_runs=len(errors))
         output[mode] = {
             "scores": [score.model_dump(mode="json") for score in scores],
             "errors": errors,
-            "summary": summary.model_dump(mode="json"),
+            "summary": summaries[mode].model_dump(mode="json"),
         }
-        print(f"{mode}: {summary.model_dump_json()}\n", flush=True)
-    if arguments.output is not None:
-        write_json(arguments.output, output)
-    return 1 if n_errors else 0
+        print(f"{mode}: {summaries[mode].model_dump_json()}\n", flush=True)
+        if arguments.output is not None:
+            # After every mode: a later one may be stopped half way.
+            write_json(arguments.output, output)
+    print(comparison_table(summaries))
+    return 1 if any(s.failed_runs for s in summaries.values()) else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -277,11 +378,11 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = build_parser()
     arguments = parser.parse_args(argv)
-    load_references(parser, arguments)
+    suites = load_suites(parser, arguments)
     if arguments.command == "evaluate":
-        return run_evaluate(arguments)
+        return run_evaluate(arguments, suites)
     try:
-        return run_onboard(arguments)
+        return run_onboard(arguments, suites[0])
     except Exception as e:
         if arguments.debug:
             raise
