@@ -243,6 +243,17 @@ class TestTieCheck:
         assert (issue.kind, issue.candidates[0]) == ("ambiguous", column)
         assert set(issue.candidates) == set(names)
 
+    @pytest.mark.parametrize("column", ["Date", "Date__16", "Date__20"])
+    def test_repeated_headers_tie_by_the_name_in_the_file(self, tmp_path, column):
+        spec = order_date_spec(candidate_columns=("date",), keywords=())
+        fields = make_fields(order_id_spec(), spec)
+        header = "\t".join(["ID", *["Date"] * 20])
+        rows = "".join(f"A{n}" + f"\t2026-10-0{n}" * 20 + "\n" for n in range(1, 4))
+        table = write_table(tmp_path, f"{header}\n{rows}")
+        plan = plan_of(order_id="ID", order_date=column)
+        (issue,) = validate(fields, table, plan).issues
+        assert len(issue.candidates) == 20
+
     def test_used_columns_do_not_tie(self, dated_table):
         # Date 2 feeds another field, so it is not a rival.
         plan = plan_of(

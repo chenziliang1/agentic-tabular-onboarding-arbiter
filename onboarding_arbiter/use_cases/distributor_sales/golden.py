@@ -73,6 +73,7 @@ GOLDEN_CASES: list[GoldenCase] = [
             "status": "Status",
         },
         issue_fields={"quantity": []},
+        issue_kinds={"order_id": "duplicate_identifier"},
         expected_status="needs_review",
         expected_issue_kinds=["duplicate_identifier", "no_candidate"],
     ),

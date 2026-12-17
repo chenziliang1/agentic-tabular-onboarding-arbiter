@@ -43,7 +43,7 @@ class GoldenCase(BaseModel):
     path: Path = Field()  #: The sample file.
     sources: dict[str, str | None] = Field()  #: Field to expected source column; None means an optional field with no column.
     issue_fields: dict[str, list[str]] = Field(default_factory=dict)  #: Field that needs a person, to the columns its issue names.
-    issue_kinds: dict[str, IssueKind] = Field(default_factory=dict)  #: Issue kind per issue field; default ambiguous when columns are named, else no_candidate.
+    issue_kinds: dict[str, IssueKind] = Field(default_factory=dict)  #: Issue kind per issue field; default ambiguous when columns are named, else no_candidate. A field in sources is named here when plan validation reports its right column, such as for repeated identifiers.
     expected_status: Status = Field()  #: Final status of a correct run.
     expected_issue_kinds: list[IssueKind] = Field(default_factory=list)  #: Sorted issue kinds after plan validation.
     expected_quarantine: int = Field(default=0)  #: Rows set aside after execution.
@@ -150,14 +150,13 @@ def _states_the_answer(
     issues: list[MappingIssue], field_name: str, case: GoldenCase
 ) -> bool:
     """
-    Whether an issue names the right column and only adds a fact about its
-    values that plan validation reports for this file too, such as repeated
+    Whether an issue names the right column and only adds the fact about its
+    values that plan validation reports for this field too, such as repeated
     identifiers. Prompts ask for exactly that.
     """
     return any(
         issue.field_name == field_name
-        and issue.kind in ("duplicate_identifier", "bad_values")
-        and issue.kind in case.expected_issue_kinds
+        and issue.kind == case.issue_kinds.get(field_name)
         and issue.candidates == [case.sources.get(field_name)]
         for issue in issues
     )
@@ -217,9 +216,10 @@ def score_case(
     """
     Score one onboarding result against its golden case.
 
-    :param validation_config: the settings of the run. A column answered with
-        less confidence than they ask for counts as a question, not as an
-        error, in the plan before the checks too.
+    :param validation_config: the settings of the run. In the plan before the
+        checks, a column answered with less confidence than they ask for counts
+        as a question, not as an error, and so does a required field answered
+        with no column: plan validation always asks about both.
 
     :raises ValueError: if the case is about other fields than the schema's.
     """
@@ -231,12 +231,13 @@ def score_case(
     specs = list(iter_field_specs(field_def_enum))
     final = _compare(specs, case, result.plan)
     thresholds = validation_config or ValidationConfig()
-    proposed = _compare(
-        specs,
-        case,
-        result.proposed_plan or result.plan,
-        lambda spec, m: m.confidence < thresholds.review_threshold_for(spec),
-    )
+
+    def asked_about(spec: FieldSpec, mapping: ColumnMapping) -> bool:
+        if mapping.source_column is None:
+            return spec.required
+        return mapping.confidence < thresholds.review_threshold_for(spec)
+
+    proposed = _compare(specs, case, result.proposed_plan or result.plan, asked_about)
     required = [spec.field_name for spec in specs if spec.required]
     run = result.agent_run
     return CaseScore(

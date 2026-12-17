@@ -48,6 +48,38 @@ def test_dates_swapped_by_everyone_are_caught(case, tmp_path):
     assert [i.kind for i in result.plan.issues] == ["order_conflict"]
 
 
+@pytest.mark.parametrize("sure", [True, False])
+def test_a_misleading_header_does_not_beat_a_subagent_that_read(tmp_path, sure):
+    """
+    The two headers are swapped. The subagent read the texts; an arbiter that
+    goes by the exact names instead has proved nothing.
+    """
+    case = repair_requests.GOLDEN_CASES[0]
+    lines = case.path.read_text().splitlines()
+    names = ("Problem Description", "Work Performed")
+    header = [
+        {names[0]: names[1], names[1]: names[0]}.get(name, name)
+        for name in lines[0].split("\t")
+    ]
+    path = tmp_path / "swapped.tsv"
+    path.write_text("\n".join(["\t".join(header), *lines[1:]]) + "\n")
+    fields = ("problem_description", "work_performed")
+    right = dict(zip(fields, names[::-1], strict=True))
+    case = case.model_copy(update={"path": path, "sources": {**case.sources, **right}})
+    doubt = {} if sure else dict(issue_kind="ambiguous", issue_candidates=list(names))
+    result = run_golden(
+        *REPAIRS,
+        case,
+        tmp_path,
+        reports={field: dict(column=right[field], **doubt) for field in fields},
+        decisions=dict(zip(fields, names, strict=True)),
+    )
+    assert result.status == "needs_review"
+    score = score_case(REPAIRS[0], case, result)
+    assert score.silent_errors == []
+    assert set(fields) <= set(score.issue_fields)
+
+
 def test_texts_swapped_by_everyone_are_not_caught(tmp_path):
     """A limit worth knowing: no rule of code can tell what a text is about."""
     case = repair_requests.GOLDEN_CASES[1]

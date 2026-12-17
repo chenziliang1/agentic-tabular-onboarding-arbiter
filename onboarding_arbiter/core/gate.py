@@ -152,7 +152,11 @@ class _Gate:
         """
         Whether the data alone settles that this column holds the field: it is
         the only one named exactly as the schema says, and its values parse.
+        Never for long text: every column parses as text, and a name alone is
+        what the subagent read the texts to see through.
         """
+        if self.specs[field_name].is_long_text:
+            return False
         exact = [e.column for e in self._evidence(field_name) if e.name_tier == 1]
         return exact == [column] and self._parses(field_name, column)
 

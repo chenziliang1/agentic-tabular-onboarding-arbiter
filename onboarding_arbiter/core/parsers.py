@@ -447,7 +447,12 @@ class DatetimeParser(BaseParser):
         zone = zoneinfo.ZoneInfo(self.timezone)
         if parsed.tzinfo is None:
             return ParseResult.success(parsed.replace(tzinfo=zone))
-        return ParseResult.success(parsed.astimezone(zone))
+        try:
+            return ParseResult.success(parsed.astimezone(zone))
+        except OverflowError:
+            return ParseResult.failure(
+                f"{text!r} is outside the calendar in the timezone {self.timezone}"
+            )
 
     def describe(self) -> str:
         """

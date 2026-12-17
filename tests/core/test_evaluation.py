@@ -169,6 +169,7 @@ def test_errors_caught_by_the_checks_show_in_the_proposed_plan():
 REPEATED = GoldenCase(
     path=Path("data/04-repeated.tsv"),
     sources={"order_id": "ID", "quantity": "Qty", "note": None},
+    issue_kinds={"order_id": "duplicate_identifier"},
     expected_status="needs_review",
     expected_issue_kinds=["duplicate_identifier"],
 )
@@ -209,3 +210,30 @@ def test_low_confidence_is_a_question_before_the_checks_too():
     strict = ValidationConfig(review_threshold=0.2)
     score = score_case(FIELDS, CLEAN, result, strict)
     assert score.proposed_silent_errors == ["order_id"]
+
+
+def test_a_needless_question_about_another_field_stays_wrong():
+    """The file has repeated order ids; that says nothing about its quantities."""
+    issue = MappingIssue(
+        field_name="quantity",
+        kind="duplicate_identifier",
+        candidates=["Qty"],
+        message="m",
+    )
+    plan = plan_of(order_id="ID", note=None).model_copy(update={"issues": [issue]})
+    score = score_case(FIELDS, REPEATED, result_of(plan, "needs_review"))
+    assert score.correct_fields == 2
+
+
+def test_no_column_before_the_checks():
+    """Code asks when a required field has none, and never for an optional one."""
+    wanted = CLEAN.model_copy(update={"sources": {**CLEAN.sources, "note": "Memo"}})
+    plan = MappingPlan(
+        mappings=[
+            mapping("order_id", "ID"),
+            mapping("quantity", None),
+            mapping("note", None, confidence=0.3),
+        ]
+    )
+    score = score_case(FIELDS, wanted, result_of(plan))
+    assert score.proposed_silent_errors == ["note"]

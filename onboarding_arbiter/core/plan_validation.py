@@ -582,10 +582,11 @@ def _check_tie(
         listed = {candidate.column for candidate in candidates}
         fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
         for column in raw_table.columns:
+            header = raw_table.renamed_columns.get(column, column)
             # A column whose name says nothing ties with none: skip its values.
             if (
                 column not in listed
-                and match_name(spec, column, fuzzy_threshold)[0] <= 3
+                and match_name(spec, header, fuzzy_threshold)[0] <= 3
             ):
                 candidate = assess_column(spec, raw_table, column, ranking_config)
                 if candidate.compatibility != "incompatible":

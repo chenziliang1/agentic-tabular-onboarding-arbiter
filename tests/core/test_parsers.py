@@ -324,3 +324,18 @@ def test_int_outside_int64_is_a_failure(raw):
 
 def test_int64_bounds_are_accepted():
     assert IntParser().parse("9223372036854775807").value == 2**63 - 1
+
+
+@pytest.mark.parametrize(
+    "timezone, text",
+    [
+        ("Asia/Shanghai", "9999-12-31T23:59:59Z"),
+        ("America/New_York", "0001-01-01T00:00:00Z"),
+    ],
+)
+def test_a_placeholder_outside_the_calendar_is_a_bad_value(timezone, text):
+    """Such as the zero value of .NET and Go: one cell must not end the run."""
+    parser = DatetimeParser(formats=("%Y-%m-%dT%H:%M:%S%z",), timezone=timezone)
+    result = parser.parse(text)
+    assert "outside the calendar" in result.error
+    assert parser.parse("2026-10-01T10:00:00Z").error is None
