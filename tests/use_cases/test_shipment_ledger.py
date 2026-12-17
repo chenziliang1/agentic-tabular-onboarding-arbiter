@@ -53,6 +53,15 @@ def test_relations_hold_in_the_data(case):
         assert list(row) == sorted(row)
 
 
+def test_the_decoy_is_a_payment_term():
+    """30 days after the order in every row: no delivery date."""
+    case = GOLDEN_CASES[4]
+    assert case.sources["delivery_date"] is None
+    ordered = parsed(case, "order_date", case.sources["order_date"])
+    due = parsed(case, "delivery_date", "Payment Due")
+    assert {(b - a).days for a, b in zip(ordered, due, strict=True)} == {30}
+
+
 def test_undecidable_dates_are_in_no_order():
     case = GOLDEN_CASES[3]
     a, b = (parsed(case, "order_date", c) for c in ("Date 1", "Date 2"))

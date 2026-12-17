@@ -3,6 +3,7 @@ The repair requests: the files are what the generator writes, the golden answers
 are true of the data, and code hands the agents what they need to find them.
 """
 
+import re
 import statistics
 
 import pytest
@@ -93,12 +94,63 @@ def test_texts_have_the_length_people_write():
     for name in ("Caller Statement", "Visit Report"):
         words = [len(text.split()) for text in column(GOLDEN_CASES[-1], name)]
         assert min(words) >= 30
-        assert 90 <= statistics.median(words) <= 150
+        assert 60 <= statistics.median(words) <= 150
         assert max(words) <= 220
+
+
+def test_length_does_not_give_the_texts_away():
+    """Where the names do not help either, some other text is the longest."""
+    for name in ("02-vague-names.tsv", "03-misleading-names.tsv", "07-wide.tsv"):
+        case = get_golden_case(GOLDEN_CASES, name)
+        table = read_table(case.path)
+        lengths = {
+            c: statistics.median(map(len, table.df[c].to_list())) for c in table.columns
+        }
+        longest = max(lengths, key=lengths.get)
+        texts = (case.sources["problem_description"], case.sources["work_performed"])
+        assert longest not in texts
+
+
+#: Field to what the generator knows about each request.
+TRUTH = {
+    "request_id": "id",
+    "building": "building",
+    "reported_date": "reported",
+    "due_date": "due",
+    "completed_date": "completed",
+    "priority": "priority",
+    "cost": "cost",
+    "labor_hours": "hours",
+}
+
+
+@each_case
+def test_the_golden_columns_are_the_only_true_ones(case):
+    """Every column is compared with the requests the file was made from."""
+    rows = make_data.FILES[case.filename].rows()
+    columns = read_table(case.path).columns
+    for field, key in TRUTH.items():
+        parse = SPECS[field].parser.parse
+        truth = [row[key] for row in rows]
+        right = []
+        for name in columns:
+            values = [parse(value).value for value in column(case, name)]
+            if field == "request_id":
+                values = [re.sub(r"\D", "", value) for value in values]
+            # One file writes some of its dates as a week, which does not parse.
+            known = [
+                (v, t) for v, t in zip(values, truth, strict=True) if v is not None
+            ]
+            if len(known) > len(rows) / 2 and all(v == t for v, t in known):
+                right.append(name)
+        source = case.sources.get(field)
+        expected = case.issue_fields.get(field, [source] if source else [])
+        assert right == expected, field
 
 
 def test_only_one_amount_is_the_total():
     case = GOLDEN_CASES[-1]
+    assert case.sources["cost"] == "Amt 3"
     amounts = [
         [SPECS["cost"].parser.parse(v).value for v in column(case, name)]
         for name in ("Amt 1", "Amt 2", "Amt 3")

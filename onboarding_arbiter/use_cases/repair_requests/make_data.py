@@ -174,9 +174,8 @@ REPORTER_LINES = [
     "I do not know whether it has anything to do with the construction next door.",
     "It was fine when we moved in two years ago.",
     "We are worried that it will get worse over the holidays.",
-    "Other people on my floor have the same trouble, as far as I know.",
-    "I cannot say exactly when it started, I only noticed it when I came back from a trip.",
-    "It comes and goes, and of course it works when somebody is looking.",
+    "I would rather have it looked at now than pay for something bigger later.",
+    "I can be reached by phone in the evening if you have any questions about it.",
     "I am not a technical person, so I hope this explains it well enough.",
     "I took a short video of it in case you need to see it.",
 ]
@@ -185,14 +184,13 @@ REPORTER_LINES = [
 TECHNICIAN_LINES = [
     "Took photos before and after and put them with the job.",
     "Used parts from the van, nothing had to be ordered.",
-    "Had to go back to the depot for one part, that is the second trip on the sheet.",
     "Cleaned up the work area and took the old parts with me.",
-    "Showed the tenant how to shut it off in case it happens again.",
+    "Explained to the tenant what was wrong and what to watch out for.",
     "Should be looked at again at the next yearly inspection.",
     "The rest of the installation is old but in working order, no further work needed now.",
-    "Started at eight and was done shortly before lunch.",
+    "Wiped everything down and checked it once more before leaving.",
     "Wrote the date on the new part with a marker.",
-    "Checked the unit next door too while I was there, no fault found.",
+    "Left a card with the number of the office on the table.",
 ]
 
 #: How to get in: a text about the visit, not about the problem or the work.
@@ -214,7 +212,7 @@ ACCESS_LINES = [
 #: What tenants thought of the visit: it mentions a repair without describing it.
 FEEDBACK_LINES = [
     "The technician was on time and very polite.",
-    "I had to take a whole day off work for a visit that took half an hour.",
+    "I had to take a whole day off work for this visit.",
     "Nobody called me before coming, which I found annoying.",
     "Everything has been working since then, thank you very much.",
     "He explained what he was doing and left everything clean.",
@@ -254,7 +252,11 @@ SAFETY_NOTICE = (
 )
 
 BUILDINGS = ["NW-01", "NW-04", "NW-07", "SE-02", "SE-11", "HB-03", "HB-05", "OT-09"]
+#: The part of town of a building, by the letters of its code.
+REGIONS = {"NW": "North", "SE": "South", "HB": "Harbor", "OT": "Old Town"}
 DEPOTS = ["DP-01", "DP-02", "DP-03"]
+#: One repair request, with everything any of the files shows.
+Row = dict[str, T.Any]
 PEOPLE = ["R. Alvarez", "T. Nowak", "J. Osei", "M. Lindqvist", "K. Tanaka"]
 
 
@@ -281,24 +283,40 @@ class Dice:
         return [left.pop(self.number(0, len(left) - 1)) for _ in range(count)]
 
 
-def _story(dice: Dice, own: list[str], common: list[str]) -> str:
+#: Fewest and most sentences of each text, unless a file says otherwise: those
+#: added to three to five about the trouble itself, and those of other texts.
+SENTENCES = {
+    "problem": (1, 7),
+    "work": (1, 7),
+    "access": (4, 10),
+    "feedback": (4, 10),
+    "planner": (4, 10),
+}
+
+
+def _story(dice: Dice, own: list[str], common: list[str], more: tuple[int, int]) -> str:
     """
     A text of about 50 to 200 words: first what is special, then the rest.
     """
     parts = dice.some(own, dice.number(3, len(own)))
-    parts += dice.some(common, dice.number(1, 7))
+    parts += dice.some(common, dice.number(*more))
     return " ".join(parts)
 
 
-def _remarks(dice: Dice, lines: list[str]) -> str:
-    return " ".join(dice.some(lines, dice.number(4, 10)))
+def _remarks(dice: Dice, lines: list[str], count: tuple[int, int]) -> str:
+    return " ".join(dice.some(lines, dice.number(*count)))
 
 
-def _requests(name: str, n_rows: int) -> list[dict[str, T.Any]]:
+def _requests(
+    name: str, n_rows: int, sentences: dict[str, tuple[int, int]]
+) -> list[Row]:
     """
     Repair requests with everything any of the files shows.
+
+    :param name: the seed.
     """
     dice = Dice(name)
+    sentences = {**SENTENCES, **sentences}
     rows = []
     day = datetime.date(2026, 1, 5)
     for index in range(n_rows):
@@ -331,18 +349,18 @@ def _requests(name: str, n_rows: int) -> list[dict[str, T.Any]]:
                 "asset": asset,
                 "tag": f"{kind[:2].upper()}-{dice.number(1000, 9999)}",
                 "technician": dice.pick(PEOPLE),
-                "problem": _story(dice, problem, REPORTER_LINES),
-                "work": _story(dice, work, TECHNICIAN_LINES),
-                "access": _remarks(dice, ACCESS_LINES),
-                "feedback": _remarks(dice, FEEDBACK_LINES),
-                "planner": _remarks(dice, PLANNER_LINES),
+                "problem": _story(dice, problem, REPORTER_LINES, sentences["problem"]),
+                "work": _story(dice, work, TECHNICIAN_LINES, sentences["work"]),
+                "access": _remarks(dice, ACCESS_LINES, sentences["access"]),
+                "feedback": _remarks(dice, FEEDBACK_LINES, sentences["feedback"]),
+                "planner": _remarks(dice, PLANNER_LINES, sentences["planner"]),
                 "result": dice.pick(["Fixed", "Fixed", "Fixed", "Referred"]),
             }
         )
     return rows
 
 
-Column = T.Callable[[dict[str, T.Any]], T.Any]
+Column = T.Callable[[Row], T.Any]
 
 
 def _get(key: str) -> Column:
@@ -357,16 +375,16 @@ def _usd(key: str) -> Column:
     return lambda row: f"${row[key]:,.2f}"
 
 
-def _write(path: Path, rows: list[dict[str, T.Any]], columns: dict[str, Column]):
+def _write(path: Path, rows: list[Row], columns: dict[str, Column]):
     lines = ["\t".join(columns)]
     lines += ["\t".join(str(get(row)) for get in columns.values()) for row in rows]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
-def _clear_names(path: Path) -> None:
+def _clear_names(path: Path, rows: list[Row]) -> None:
     _write(
         path,
-        _requests("clear", 40),
+        rows,
         {
             "Ticket No": lambda r: f"T-{r['id']}",
             "Building": _get("building"),
@@ -385,10 +403,10 @@ def _clear_names(path: Path) -> None:
     )
 
 
-def _vague_names(path: Path) -> None:
+def _vague_names(path: Path, rows: list[Row]) -> None:
     _write(
         path,
-        _requests("vague", 40),
+        rows,
         {
             "Ref": lambda r: f"R{r['id']}",
             "Site": _get("building"),
@@ -409,10 +427,10 @@ def _vague_names(path: Path) -> None:
     )
 
 
-def _misleading_names(path: Path) -> None:
+def _misleading_names(path: Path, rows: list[Row]) -> None:
     _write(
         path,
-        _requests("misleading", 40),
+        rows,
         {
             "Request No": _get("id"),
             "Building Code": _get("building"),
@@ -430,10 +448,9 @@ def _misleading_names(path: Path) -> None:
     )
 
 
-def _mixed_up_texts(path: Path) -> None:
+def _mixed_up_texts(path: Path, rows: list[Row]) -> None:
     # In every second row the two texts are in each other's column, so neither
     # column holds either field.
-    rows = _requests("mixed", 40)
     for index, row in enumerate(rows):
         pair = (row["problem"], row["work"])
         row["first"], row["second"] = pair if index % 2 == 0 else pair[::-1]
@@ -454,10 +471,10 @@ def _mixed_up_texts(path: Path) -> None:
     )
 
 
-def _no_work_text(path: Path) -> None:
+def _no_work_text(path: Path, rows: list[Row]) -> None:
     _write(
         path,
-        _requests("nowork", 40),
+        rows,
         {
             "Ticket Number": _get("id"),
             "Building": _get("building"),
@@ -473,9 +490,9 @@ def _no_work_text(path: Path) -> None:
     )
 
 
-def _partly_dates(path: Path) -> None:
+def _partly_dates(path: Path, rows: list[Row]) -> None:
     # Two in five of the dates of completion are only a calendar week.
-    def finished(row: dict[str, T.Any]) -> str:
+    def finished(row: Row) -> str:
         day = row["completed"]
         if int(row["id"]) % 5 < 2:
             return f"week {day.isocalendar().week}"
@@ -483,7 +500,7 @@ def _partly_dates(path: Path) -> None:
 
     _write(
         path,
-        _requests("partly", 40),
+        rows,
         {
             "Ticket No": _get("id"),
             "Site": _get("building"),
@@ -498,7 +515,7 @@ def _partly_dates(path: Path) -> None:
     )
 
 
-def _wide(path: Path) -> None:
+def _wide(path: Path, rows: list[Row]) -> None:
     extra = Dice("wide-extra")
 
     def code(prefix: str, high: int) -> Column:
@@ -509,10 +526,10 @@ def _wide(path: Path) -> None:
 
     _write(
         path,
-        _requests("wide", 80),
+        rows,
         {
             "Batch": word("2026A", "2026B"),
-            "Region": word("North", "South", "Harbor"),
+            "Region": lambda r: REGIONS[r["building"][:2]],
             "Depot": _get("depot"),
             "Object": _get("building"),
             "Floor": code("", 9),
@@ -523,7 +540,7 @@ def _wide(path: Path) -> None:
             "Category": _get("kind"),
             "Asset": _get("asset"),
             "Asset Tag": _get("tag"),
-            "Maker": word("Norvent", "Halden", "Brix", "Ostara"),
+            "Maker": word("Brand A", "Brand B", "Brand C", "Brand D"),
             "Model": code("MX", 60),
             "Installed": _us("installed"),
             "Last Inspection": _us("inspected"),
@@ -556,7 +573,7 @@ def _wide(path: Path) -> None:
             "Amt 3": _usd("cost"),
             "Cost Center": code("CC", 30),
             "Ledger": code("", 900),
-            "Supplier": word("Fenwick Supply", "Kordel", "own stock"),
+            "Supplier": word("Supplier 1", "Supplier 2", "own stock"),
             "Invoice No": code("INV-", 99999),
             "Approval": word("auto", "manager", "owner"),
             "Photos": code("", 8),
@@ -568,15 +585,44 @@ def _wide(path: Path) -> None:
     )
 
 
-#: File name to the function that writes it.
-FILES: dict[str, T.Callable[[Path], None]] = {
-    "01-clear-names.tsv": _clear_names,
-    "02-vague-names.tsv": _vague_names,
-    "03-misleading-names.tsv": _misleading_names,
-    "04-mixed-up-texts.tsv": _mixed_up_texts,
-    "05-no-work-text.tsv": _no_work_text,
-    "06-partly-dates.tsv": _partly_dates,
-    "07-wide.tsv": _wide,
+class SampleFile(T.NamedTuple):
+    """
+    How one sample file is made.
+    """
+
+    write: T.Callable[[Path, list[Row]], None]
+    seed: str
+    n_rows: int = 40
+    # Which text is the longest differs, or length alone would tell them apart.
+    sentences: dict[str, tuple[int, int]] = {}
+
+    def rows(self) -> list[Row]:
+        """The requests in it, which are the truth about its columns."""
+        return _requests(self.seed, self.n_rows, self.sentences)
+
+
+#: Every sample file by its name.
+FILES: dict[str, SampleFile] = {
+    "01-clear-names.tsv": SampleFile(_clear_names, "clear"),
+    "02-vague-names.tsv": SampleFile(
+        _vague_names,
+        "vague",
+        sentences={"problem": (0, 2), "work": (2, 5), "feedback": (9, 13)},
+    ),
+    "03-misleading-names.tsv": SampleFile(
+        _misleading_names,
+        "misleading",
+        sentences={"problem": (0, 3), "work": (3, 7), "planner": (9, 12)},
+    ),
+    "04-mixed-up-texts.tsv": SampleFile(_mixed_up_texts, "mixed"),
+    "05-no-work-text.tsv": SampleFile(_no_work_text, "nowork"),
+    "06-partly-dates.tsv": SampleFile(_partly_dates, "partly"),
+    "07-wide.tsv": SampleFile(
+        _wide,
+        "wide",
+        n_rows=80,
+        sentences={"work": (0, 3), "access": (8, 12), "planner": (9, 12)},
+    ),
 }
 
 
@@ -585,8 +631,8 @@ def make_files(folder: Path = DATA_DIR) -> list[Path]:
     Write every sample file into a folder.
     """
     folder.mkdir(parents=True, exist_ok=True)
-    for name, write in FILES.items():
-        write(folder / name)
+    for name, sample in FILES.items():
+        sample.write(folder / name, sample.rows())
     return [folder / name for name in FILES]
 
 
