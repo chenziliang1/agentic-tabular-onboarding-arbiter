@@ -156,6 +156,16 @@ The run failed; nothing was loaded.
 {{ findings_table(result.findings | selectattr("severity", "equalto", "error") | list, last="explanation") }}
 
 {% endif %}
+{% if result.plan.overruled %}
+## What you decided against
+
+The code had doubts about these columns. They were used because a person chose them.
+
+{% for issue in result.plan.overruled %}
+- {{ (issue.field_name | code) if issue.field_name else "The plan" }}: {{ issue.message | prose }}
+{% endfor %}
+
+{% endif %}
 {% if noted %}
 ## Also noted
 
@@ -172,7 +182,7 @@ Noticed in the file; nothing was loaded.
 
 {% set rows = [] %}
 {% for m in result.plan.mappings %}
-{% set _ = rows.append([m.field_name, "(none)" if m.source_column is none else m.source_column | code, m.confidence | num, m.rationale | prose]) %}
+{% set _ = rows.append([m.field_name, "(none)" if m.source_column is none else m.source_column | code, "decided" if m.confirmed else m.confidence | num, m.rationale | prose]) %}
 {% endfor %}
 {% if rows %}
 {{ table(["field", "source column", "confidence", "rationale"], rows) }}

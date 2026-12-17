@@ -220,6 +220,13 @@ def write_text(path: Path, text: str) -> None:
         raise
 
 
+def file_sha256(path: Path) -> str:
+    """
+    What identifies the content of a file.
+    """
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def write_json(path: Path, value: T.Any) -> None:
     """
     Write a pydantic model, or plain data, as indented JSON.
@@ -388,7 +395,7 @@ class Dossier:
         manifest = {
             "run_id": root.name,
             "source_name": source.name,
-            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "source_sha256": file_sha256(source),
             "n_rows": raw_table.n_rows,
             "columns": raw_table.columns,
             "fields": [spec.field_name for spec in specs],

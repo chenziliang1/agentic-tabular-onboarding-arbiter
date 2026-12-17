@@ -1,15 +1,18 @@
 import json
 import runpy
+import shlex
 import sys
 
 import pytest
 from strands.models.anthropic import AnthropicModel
 
 from onboarding_arbiter import cli
-from onboarding_arbiter.api import OnboardingConfig
+from onboarding_arbiter.api import OnboardingConfig, fixed_plan_step, onboard
 from onboarding_arbiter.models.claude_cli import ClaudeCliModel
+from onboarding_arbiter.use_cases import shipment_ledger
 from onboarding_arbiter.use_cases.distributor_sales import DATA_DIR, get_golden_case
 from tests.agents import decide, field_of, read_all, report
+from tests.fixtures import plan_of
 from tests.scripted_model import ScriptedModel
 
 CASE = get_golden_case("01-clean.tsv")
@@ -223,3 +226,76 @@ def test_how_to_read_the_file(scripted, tmp_path, capsys):
     assert cli.main([*arguments, "--encoding", "gb18030", "--separator", ";"]) == 0
     assert "status: success" in capsys.readouterr().out
     assert cli.parse_separator("tab") == cli.parse_separator("\\t") == "\t"
+
+
+def test_confirm(monkeypatch, tmp_path, capsys):
+    """Run, read the command that is printed, fill it in, and run that."""
+    path = str(DATA_DIR / "04-ambiguous.tsv")
+    case = get_golden_case("04-ambiguous.tsv")
+
+    def unsure(turn):
+        issue = dict(
+            source_column=None,
+            issue_kind="ambiguous",
+            issue_candidates=["Date 1", "Date 2"],
+        )
+        return decide(**case.sources, order_date=issue)
+
+    monkeypatch.setattr(cli, "parse_model", lambda text: ScriptedModel(unsure))
+    arguments = ["onboard", path, "--mode", "single", "--output-dir", str(tmp_path)]
+    assert cli.main(arguments) == 3
+    out = capsys.readouterr().out
+    command = shlex.split(out.strip().splitlines()[-1])
+    assert command[:4] == ["python", "-m", "onboarding_arbiter", "confirm"]
+    assert command[-2:] == ["--set", "order_date=COLUMN"]
+    assert cli.main([*command[3:-1], "order_date=COLUMN"]) == cli.EXIT_ERROR
+    assert "no column 'COLUMN'" in capsys.readouterr().err
+    assert cli.main([*command[3:-1], "order_date=Date 1"]) == 0
+    out = capsys.readouterr().out
+    assert "order_date <- Date 1" in out
+    assert "To decide" not in out
+    assert len(list(tmp_path.glob("*.plan.json"))) == 2
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["confirm", "x.json"],
+        ["confirm", "x.json", "--set", "order_date"],
+        ["confirm", "x.json", "--set", "a=b", "--model", "good"],
+    ],
+)
+def test_bad_confirm_arguments(arguments):
+    with pytest.raises(SystemExit) as e:
+        cli.main(arguments)
+    assert e.value.code == 2
+
+
+def test_answers():
+    assert cli.parse_answer("order_date=Date = 1") == ("order_date", "Date = 1")
+    assert cli.parse_answer("order_date=") == ("order_date", None)
+
+
+def test_the_command_names_every_open_field(tmp_path, capsys):
+    """Rows that break a rule name columns, not fields."""
+    case = shipment_ledger.GOLDEN_CASES[0]
+    sources = case.sources
+    swapped = {
+        **sources,
+        "order_date": sources["ship_date"],
+        "ship_date": sources["order_date"],
+    }
+    result = onboard(
+        shipment_ledger.ShipmentFields,
+        case.path,
+        mapping_step=fixed_plan_step(plan_of(**swapped)),
+        onboarding_config=shipment_ledger.ONBOARDING_CONFIG,
+    )
+    arguments = cli.build_parser().parse_args(
+        ["onboard", str(case.path), "--use-case", "shipment_ledger"]
+    )
+    assert cli.show_result(arguments, result, tmp_path) == 3
+    command = shlex.split(capsys.readouterr().out.strip().splitlines()[-1])
+    assert "--use-case" in command
+    named = {a for a in command if a.endswith("_date") or a.endswith("_date=COLUMN")}
+    assert {"order_date", "ship_date"} <= {a.partition("=")[0] for a in named}

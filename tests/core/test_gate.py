@@ -13,10 +13,9 @@ from onboarding_arbiter.core.dossier import (
     FieldAnalysis,
     FieldReport,
 )
-from onboarding_arbiter.core.field_spec import FieldSpec
 from onboarding_arbiter.core.gate import apply_gate
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
-from onboarding_arbiter.core.parsers import BoolParser, DateParser
+from onboarding_arbiter.core.parsers import BoolParser
 from onboarding_arbiter.core.plan_validation import ValidationConfig
 from tests.fixtures import (
     make_fields,
@@ -25,20 +24,9 @@ from tests.fixtures import (
     order_date_spec,
     order_id_spec,
     quantity_spec,
+    ship_date_spec,
     write_table,
 )
-
-
-def ship_date_spec() -> FieldSpec:
-    return FieldSpec(
-        field_name="ship_date",
-        display_name="Ship Date",
-        description="Date shipped.",
-        parser=DateParser(formats=("%Y-%m-%d",)),
-        required=False,
-        keywords=("ship",),
-    )
-
 
 FIELDS = make_fields(order_id_spec(), order_date_spec(), quantity_spec(), note_spec())
 #: Order Date is an exact name. Placed and Sent are dates with no name match.

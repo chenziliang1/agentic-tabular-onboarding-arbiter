@@ -79,6 +79,7 @@ flowchart TD
 | 模块 (`onboarding_arbiter/core/`) | 职责 |
 | --- | --- |
 | `parsers`, `field_spec`, `read_table` | 目标字段的声明与解析, 读文件 |
+| `confirmation` | 人决定之后从保存的方案接着跑, 不调用模型 |
 | `workspace`, `candidates` | 只读 SQL, 候选列排序与列对比 |
 | `agent` | 单 Agent 模式, 以及所有 Agent 共用的工具和设置 |
 | `dossier` | 运行文件夹: subagent 的写入器, 仲裁的阅读台 |

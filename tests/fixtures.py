@@ -130,3 +130,14 @@ def plan_of(**sources: str | None) -> MappingPlan:
     return MappingPlan(
         mappings=[mapping(field_name, source) for field_name, source in sources.items()]
     )
+
+
+def ship_date_spec() -> FieldSpec:
+    return FieldSpec(
+        field_name="ship_date",
+        display_name="Ship Date",
+        description="Date shipped.",
+        parser=DateParser(formats=("%Y-%m-%d",)),
+        required=False,
+        keywords=("ship",),
+    )

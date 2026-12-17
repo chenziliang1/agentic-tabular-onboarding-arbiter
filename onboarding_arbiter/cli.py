@@ -2,9 +2,10 @@
 Command line::
 
     python -m onboarding_arbiter onboard sales.tsv
+    python -m onboarding_arbiter confirm runs/.../sales.plan.json --set order_date="Date 1"
     python -m onboarding_arbiter evaluate --mode names --mode values --use-case all
 
-Both use the distributor sales example unless ``--use-case`` names another one
+All use the distributor sales example unless ``--use-case`` names another one
 or ``--schema`` names a Field Def Enum of your own as ``package.module:NAME``.
 ``evaluate`` also takes the baselines of :mod:`.core.baselines` as modes.
 """
@@ -13,12 +14,14 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import shlex
 import sys
 import typing as T
 from pathlib import Path
 
 from .core.agent import ModelSource
 from .core.baselines import CODE_BASELINES, Baseline, baseline_step
+from .core.confirmation import confirm, save_plan
 from .core.dossier import write_json
 from .core.evaluation import (
     CaseScore,
@@ -126,11 +129,35 @@ def parse_separator(text: str) -> str:
 READ_OPTIONS = ("sheet", "encoding", "separator")
 
 
+def parse_answer(text: str) -> tuple[str, str | None]:
+    """
+    ``FIELD=COLUMN`` from the command line; ``FIELD=`` for a field without one.
+    """
+    field_name, equals, column = text.partition("=")
+    if not equals:
+        raise argparse.ArgumentTypeError(f"{text!r} is not FIELD=COLUMN")
+    return field_name.strip(), column or None
+
+
 def build_parser() -> argparse.ArgumentParser:
     """
     The command line parser.
     """
-    common = argparse.ArgumentParser(add_help=False)
+    target = argparse.ArgumentParser(add_help=False)
+    target.add_argument(
+        "--schema",
+        metavar="MODULE:NAME",
+        help="your own Field Def Enum, instead of an example's",
+    )
+    target.add_argument(
+        "--config",
+        metavar="MODULE:NAME",
+        help="an OnboardingConfig; the framework's defaults with your own --schema",
+    )
+    target.add_argument(
+        "--debug", action="store_true", help="show the traceback of an error"
+    )
+    common = argparse.ArgumentParser(add_help=False, parents=[target])
     common.add_argument(
         "--model",
         type=parse_model,
@@ -139,19 +166,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     common.add_argument(
         "--arbiter-model", type=parse_model, help="another model for the arbiter"
-    )
-    common.add_argument(
-        "--schema",
-        metavar="MODULE:NAME",
-        help="your own Field Def Enum, instead of an example's",
-    )
-    common.add_argument(
-        "--config",
-        metavar="MODULE:NAME",
-        help="an OnboardingConfig; the framework's defaults with your own --schema",
-    )
-    common.add_argument(
-        "--debug", action="store_true", help="show the traceback of an error"
     )
     common.add_argument(
         "--runs-dir",
@@ -182,6 +196,36 @@ def build_parser() -> argparse.ArgumentParser:
         type=parse_separator,
         help="between the cells of a text file, such as ';' or tab; found from "
         "the first lines by default",
+    )
+
+    answer = commands.add_parser(
+        "confirm",
+        parents=[target],
+        help="carry on from a finished run with a person's decisions, without a model",
+    )
+    answer.add_argument("plan", type=Path, help="the .plan.json file of that run")
+    answer.add_argument(
+        "--use-case",
+        choices=USE_CASES,
+        help=f"the example of that run; default {DEFAULT_USE_CASE}",
+    )
+    answer.add_argument(
+        "--set",
+        type=parse_answer,
+        action="append",
+        default=[],
+        metavar="FIELD=COLUMN",
+        help="the column that holds a field; FIELD= when there is none. May be repeated",
+    )
+    answer.add_argument(
+        "--accept",
+        action="append",
+        default=[],
+        metavar="FIELD",
+        help="the column in the plan is right. May be repeated",
+    )
+    answer.add_argument(
+        "--source", type=Path, help="where the source file is now, if it was moved"
     )
 
     many = commands.add_parser(
@@ -269,9 +313,66 @@ def run_onboard(arguments: argparse.Namespace, suite: Suite) -> int:
         **{name: getattr(arguments, name) for name in READ_OPTIONS},
     )
     output_dir = arguments.output_dir or result.run_dir or arguments.runs_dir
-    written = write_report(
-        result, make_report_paths(arguments.path, output_dir=output_dir)
+    return show_result(arguments, result, output_dir)
+
+
+def run_confirm(arguments: argparse.Namespace, suite: Suite) -> int:
+    """
+    The ``confirm`` command.
+    """
+    columns = dict(arguments.set)
+    if len(columns) < len(arguments.set):
+        raise ValueError("two answers for the same field")
+    result = confirm(
+        suite.schema,
+        arguments.plan,
+        columns,
+        arguments.accept,
+        source_path=arguments.source,
+        onboarding_config=suite.config,
     )
+    return show_result(arguments, result, arguments.plan.parent)
+
+
+def confirm_command(
+    arguments: argparse.Namespace, result: OnboardingResult, plan_path: Path
+) -> str:
+    """
+    The command that answers what is open, with COLUMN where a person fills in.
+    """
+    parts = ["python", "-m", "onboarding_arbiter", "confirm", str(plan_path)]
+    for name in ("use_case", "schema", "config"):
+        value = getattr(arguments, name)
+        if value is not None:
+            parts += [f"--{name.replace('_', '-')}", value]
+    asked = [issue.field_name for issue in result.plan.issues if issue.field_name]
+    for name in dict.fromkeys(asked):
+        parts += ["--set", f"{name}=COLUMN"]
+    in_conflict = {
+        column
+        for issue in result.plan.issues
+        if issue.field_name is None
+        for column in issue.candidates
+    }
+    for m in result.plan.mappings:
+        open_ = m.source_column in in_conflict and not m.confirmed
+        if open_ and m.field_name not in asked:
+            parts += ["--accept", m.field_name]
+    return shlex.join(parts)
+
+
+def show_result(
+    arguments: argparse.Namespace, result: OnboardingResult, output_dir: Path
+) -> int:
+    """
+    Write the report and the plan, and print what came out.
+    """
+    paths = make_report_paths(result.source_path, output_dir=output_dir)
+    written = write_report(result, paths)
+    plan_path = paths.report.with_name(
+        paths.report.name.removesuffix(".report.md") + ".plan.json"
+    )
+    written.append(save_plan(result, plan_path))
     print(f"status: {result.status}")
     for mapping in result.plan.mappings:
         print(f"  {mapping.field_name} <- {mapping.source_column or '(none)'}")
@@ -281,6 +382,9 @@ def run_onboard(arguments: argparse.Namespace, suite: Suite) -> int:
         print(f"agent files: {result.run_dir}")
     for path in written:
         print(f"wrote: {path}")
+    if result.status == "needs_review":
+        print("\nTo decide, name the columns and run:")
+        print(f"  {confirm_command(arguments, result, plan_path)}")
     return EXIT_CODES[result.status]
 
 
@@ -422,8 +526,11 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.command == "evaluate":
         check_output(parser, arguments.output)
         return run_evaluate(arguments, suites)
+    if arguments.command == "confirm" and not (arguments.set or arguments.accept):
+        parser.error("confirm needs at least one --set or --accept")
+    run = run_confirm if arguments.command == "confirm" else run_onboard
     try:
-        return run_onboard(arguments, suites[0])
+        return run(arguments, suites[0])
     except Exception as e:
         if arguments.debug:
             raise

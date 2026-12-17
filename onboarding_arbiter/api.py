@@ -39,6 +39,11 @@ from .core.candidates import (
     compare_columns,
     compute_evidence,
 )
+from .core.confirmation import (
+    SavedPlan,
+    confirm,
+    save_plan,
+)
 from .core.dossier import (
     ColumnAssessment,
     Dossier,
@@ -139,6 +144,9 @@ from .models.claude_api import claude_api_model
 from .models.claude_cli import ClaudeCliModel
 
 __all__ = [
+    "save_plan",
+    "confirm",
+    "SavedPlan",
     "AgentAnswer",
     "AgentConfig",
     "AgentRun",

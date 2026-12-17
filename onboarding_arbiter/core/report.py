@@ -109,16 +109,20 @@ def make_report_paths(
     Output paths for one run. Names are format strings with ``{stem}`` (the
     source file name without suffix) and ``{slug}``.
 
-    :param slug: defaults to :func:`default_slug`.
+    :param slug: defaults to :func:`default_slug`, with a number behind it when
+        a run in the same second has written its report already.
     :param output_dir: defaults to the folder of the source file.
     """
     source_path = Path(source_path)
-    if slug is None:
-        slug = default_slug()
     if output_dir is None:
         output_dir = source_path.parent
     output_dir = Path(output_dir)
-    values = {"stem": source_path.stem, "slug": slug}
+    values = {"stem": source_path.stem, "slug": slug or default_slug()}
+    if slug is None:
+        first, number = values["slug"], 1
+        while (output_dir / report_name.format(**values)).exists():
+            number += 1
+            values["slug"] = f"{first}-{number}"
     return ReportPaths(
         report=output_dir / report_name.format(**values),
         normalized=output_dir / normalized_name.format(**values),

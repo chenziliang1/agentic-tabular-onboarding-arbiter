@@ -707,6 +707,10 @@ def validate_plan(
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
     - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
+    What code only doubts goes to ``overruled`` instead when a person confirmed
+    the mapping: a rejected column, a tie, and broken rules between fields that
+    were all confirmed. The other problems stay issues.
+
     :param context: the Mapping Context the plan was made from; the tie check
         reads its shortlists.
     :param ranking_config: the config that built ``context``; the rejected
@@ -720,6 +724,7 @@ def validate_plan(
         ranking_config = RankingConfig()
     specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
     new_issues = _check_structure(plan, list(specs), raw_table.columns)
+    overruled: list[MappingIssue] = []
     if not validation_config.allow_column_reuse:
         new_issues.extend(_check_reused_columns(plan))
     for mapping in plan.mappings:
@@ -735,6 +740,7 @@ def validate_plan(
                     suggestion=f"add a column for {spec.display_name}",
                 )
             )
+        doubts = overruled if mapping.confirmed else new_issues
         threshold = validation_config.review_threshold_for(spec)
         if mapping.source_column is not None and mapping.confidence < threshold:
             new_issues.append(
@@ -754,7 +760,7 @@ def validate_plan(
         if validation_config.review_rejected_columns:
             rejected = _check_rejected_columns(mapping, spec, raw_table, ranking_config)
         if rejected is not None:
-            new_issues.append(rejected)
+            doubts.append(rejected)
         elif validation_config.review_ties:
             used = {
                 m.source_column
@@ -763,27 +769,27 @@ def validate_plan(
             }
             tie = _check_tie(mapping, spec, raw_table, context, used, ranking_config)
             if tie is not None:
-                new_issues.append(tie)
+                doubts.append(tie)
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))
+    conflicts = []
     for order in validation_config.field_orders:
-        conflict = _check_field_order(plan, order, specs, raw_table)
-        if conflict is not None:
-            new_issues.append(conflict)
+        conflicts.append(_check_field_order(plan, order, specs, raw_table))
     for field_sum in validation_config.field_sums:
-        conflict = _check_field_sum(plan, field_sum, specs, raw_table)
-        if conflict is not None:
-            new_issues.append(conflict)
+        conflicts.append(_check_field_sum(plan, field_sum, specs, raw_table))
     for sizes in validation_config.field_sizes:
-        conflict = _check_field_sizes(plan, sizes, specs, raw_table)
+        conflicts.append(_check_field_sizes(plan, sizes, specs, raw_table))
+    unconfirmed = {m.source_column for m in plan.mappings if not m.confirmed}
+    for conflict in conflicts:
         if conflict is not None:
-            new_issues.append(conflict)
+            by_agents = unconfirmed & set(conflict.candidates)
+            (new_issues if by_agents else overruled).append(conflict)
     issues = list(plan.issues)
     reported = {(issue.field_name, issue.kind) for issue in plan.issues}
     for issue in new_issues:
         if issue.field_name is not None and (issue.field_name, issue.kind) in reported:
             continue
         issues.append(issue)
-    return MappingPlan(mappings=list(plan.mappings), issues=issues)
+    return MappingPlan(mappings=list(plan.mappings), issues=issues, overruled=overruled)
 
 
 def _evenly_spaced(indexes: list[int], count: int) -> list[int]:
@@ -922,4 +928,4 @@ def attach_issue_evidence(
             elif issue.kind == "duplicate_identifier" and columns:
                 evidence = _evidence_for_duplicates(spec, raw_table, columns[0])
         issues.append(issue.model_copy(update={"evidence": evidence}))
-    return MappingPlan(mappings=list(plan.mappings), issues=issues)
+    return plan.model_copy(update={"issues": issues})
