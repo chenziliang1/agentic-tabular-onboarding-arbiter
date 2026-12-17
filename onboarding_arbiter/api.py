@@ -130,6 +130,7 @@ from .core.workspace import (
     SqlResult,
     Workspace,
 )
+from .models.claude_api import claude_api_model
 from .models.claude_cli import ClaudeCliModel
 
 __all__ = [
@@ -208,6 +209,7 @@ __all__ = [
     "build_system_prompt",
     "build_user_prompt",
     "check_field_def_enum",
+    "claude_api_model",
     "compare_columns",
     "compute_evidence",
     "execute",

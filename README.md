@@ -33,7 +33,12 @@ python3 -m venv .venv
 
 ## 使用
 
-处理一个文件. 默认模型是本机已登录的 Claude Code (`claude-cli:haiku`), 不需要 API key, 但会消耗该账号的用量:
+默认通过 Claude API 调用 Claude Sonnet 5.5, 费用记在你的 Claude Console 账户上. 先准备凭据, 二选一:
+
+- 运行 `ant auth login`, 在浏览器里登录 ([安装 `ant`](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)).
+- 在 Console 创建 API key, 放进环境变量 `ANTHROPIC_API_KEY`. 不要写进代码或提交到 git.
+
+然后处理一个文件:
 
 ```bash
 .venv/bin/python -m onboarding_arbiter onboard onboarding_arbiter/use_cases/distributor_sales/data/04-ambiguous.tsv
@@ -42,7 +47,7 @@ python3 -m venv .venv
 | 选项 | 说明 |
 | --- | --- |
 | `--mode arbitrated` / `single` | 多 subagent 加仲裁 (默认) / 单个 Agent 决定全部字段 |
-| `--model`, `--arbiter-model` | `claude-cli:<模型>` 或 `bedrock:<模型 ID>`; 仲裁可以用另一个模型 |
+| `--model`, `--arbiter-model` | `claude-api:<模型 ID>` (默认 `claude-api:claude-sonnet-5-5`), 或 `claude-cli:<模型>`: 用本机已登录的 Claude Code, 消耗该账号的用量. 仲裁可以用另一个模型 |
 | `--schema`, `--config` | 自己的 schema 和设置, 写成 `包.模块:名字`. 只给 `--schema` 时用框架默认设置, 不带样例的业务说明 |
 | `--runs-dir` | 运行文件夹放在哪里, 默认 `runs/` |
 
@@ -59,10 +64,10 @@ python3 -m venv .venv
 ```python
 import enum
 from onboarding_arbiter.api import (
-    ClaudeCliModel,
     DateParser,
     FieldSpec,
     StrParser,
+    claude_api_model,
     onboard,
 )
 
@@ -87,7 +92,7 @@ class Fields(enum.Enum):
     )
 
 
-result = onboard(Fields, "sales.tsv", model=lambda: ClaudeCliModel("haiku"))
+result = onboard(Fields, "sales.tsv", model=lambda: claude_api_model())
 print(result.status, result.typed_df, result.run_dir)
 ```
 

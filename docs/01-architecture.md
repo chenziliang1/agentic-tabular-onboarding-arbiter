@@ -65,7 +65,14 @@ flowchart TD
 | `mapping_plan`, `plan_validation`, `executor` | 方案, 校验, 执行 |
 | `report`, `evaluation` | 报告与打分 |
 
-`onboarding_arbiter/models/claude_cli.py` 是一个 Strands 模型, 通过本机的 `claude` 命令调用模型.
+模型在 `onboarding_arbiter/models/` 里, 框架本身接受任何 Strands 模型:
+
+| 模块 | 职责 |
+| --- | --- |
+| `claude_api` | 默认. 通过 Claude API 调用, 默认 Claude Sonnet 5.5, 思考深度 `medium`, 开启提示词缓存 |
+| `claude_cli` | 通过本机的 `claude` 命令调用, 不需要 API 凭据 |
+
+Agent 每一轮都会重发整段对话, 所以缓存对费用影响很大. 每次运行读到多少缓存, 记在 `run.json` 的 `cache_read_tokens`.
 
 ## 并发与失败
 

@@ -3,6 +3,7 @@ import runpy
 import sys
 
 import pytest
+from strands.models.anthropic import AnthropicModel
 
 from onboarding_arbiter import cli
 from onboarding_arbiter.api import OnboardingConfig
@@ -37,7 +38,10 @@ def scripted(monkeypatch):
 
 def test_models():
     assert isinstance(cli.parse_model("claude-cli:haiku")(), ClaudeCliModel)
-    assert cli.parse_model("bedrock:us.x-v1:0") == "us.x-v1:0"
+    model = cli.parse_model("claude-api:claude-sonnet-5-5")()
+    assert isinstance(model, AnthropicModel)
+    assert model.get_config()["model_id"] == "claude-sonnet-5-5"
+    assert cli.DEFAULT_MODEL == "claude-api:claude-sonnet-5-5"
 
 
 @pytest.mark.parametrize(
@@ -91,6 +95,16 @@ def test_errors_are_one_line(scripted, tmp_path, capsys):
     assert capsys.readouterr().err.startswith("error: FileNotFoundError")
     with pytest.raises(FileNotFoundError):
         cli.main([*arguments, "--debug"])
+
+
+def test_missing_credentials_say_what_to_do(monkeypatch, tmp_path, capsys):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    arguments = ["onboard", str(CASE.path), "--runs-dir", str(tmp_path)]
+    for mode in ("single", "arbitrated"):
+        assert cli.main([*arguments, "--mode", mode]) == cli.EXIT_ERROR
+        assert "ant auth login" in capsys.readouterr().err
 
 
 def test_own_schema_does_not_get_the_examples_settings(monkeypatch, capsys):

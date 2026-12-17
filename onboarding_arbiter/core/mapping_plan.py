@@ -131,7 +131,8 @@ class AgentRun(BaseModel):
     model_id: str | None = Field(default=None)  #: Model that ran, when known.
     stop_reason: str = Field(default="")  #: Why the agent stopped, such as end_turn or limit_turns.
     turns: int = Field(default=0)  #: Model turns (event loop cycles).
-    input_tokens: int = Field(default=0)  #: Tokens sent to the model, summed over turns.
+    input_tokens: int = Field(default=0)  #: Tokens sent to the model, summed over turns, cached ones included.
+    cache_read_tokens: int = Field(default=0)  #: Input tokens read from the provider's cache, which cost much less; 0 when it does not say.
     output_tokens: int = Field(default=0)  #: Tokens the model generated.
     total_tokens: int = Field(default=0)  #: Input plus output tokens, cached ones included.
     seconds: float = Field(default=0.0)  #: Wall time of all turns.
@@ -169,6 +170,7 @@ class AgentRun(BaseModel):
             stop_reason=parts[-1].stop_reason if parts else "",
             turns=sum(part.turns for part in parts),
             input_tokens=sum(part.input_tokens for part in parts),
+            cache_read_tokens=sum(part.cache_read_tokens for part in parts),
             output_tokens=sum(part.output_tokens for part in parts),
             total_tokens=sum(part.total_tokens for part in parts),
             seconds=seconds,

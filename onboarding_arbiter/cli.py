@@ -22,14 +22,21 @@ from .core.evaluation import CaseScore, GoldenCase, score_case, summarize_scores
 from .core.executor import OnboardingResult
 from .core.pipeline import DEFAULT_RUNS_DIR, Mode, OnboardingConfig, onboard
 from .core.report import make_report_paths, write_report
+from .models.claude_api import claude_api_model
 from .models.claude_cli import ClaudeCliModel
 
 _USE_CASE = "onboarding_arbiter.use_cases.distributor_sales"
 DEFAULT_SCHEMA = f"{_USE_CASE}:OrderFields"
 DEFAULT_CONFIG = f"{_USE_CASE}:ONBOARDING_CONFIG"
 DEFAULT_CASES = f"{_USE_CASE}:GOLDEN_CASES"
-#: Model used when none is given: the local Claude Code login, no API key.
-DEFAULT_MODEL = "claude-cli:haiku"
+#: Model used when none is given.
+DEFAULT_MODEL = "claude-api:claude-sonnet-5-5"
+
+#: Shown when the Claude API has no valid credentials.
+CREDENTIALS_HINT = (
+    "The Claude API needs credentials: sign in with `ant auth login`, "
+    "or set ANTHROPIC_API_KEY."
+)
 
 #: Exit code per final status; argparse itself uses 2.
 EXIT_CODES = {"success": 0, "partial": 0, "failed": 1, "needs_review": 3}
@@ -52,18 +59,18 @@ def load_object(reference: str) -> T.Any:
 
 def parse_model(text: str) -> ModelSource:
     """
-    A model from the command line: ``claude-cli:<model>`` runs on the local
-    Claude Code login, ``bedrock:<model ID>`` on Amazon Bedrock.
+    A model from the command line: ``claude-api:<model ID>`` calls the Claude
+    API, ``claude-cli:<model>`` runs on the local Claude Code login.
     """
     provider, _, name = text.partition(":")
     if not name:
         raise argparse.ArgumentTypeError(f"{text!r} is not provider:model")
+    if provider == "claude-api":
+        return lambda: claude_api_model(name)
     if provider == "claude-cli":
         return lambda: ClaudeCliModel(name)
-    if provider == "bedrock":
-        return name
     raise argparse.ArgumentTypeError(
-        f"unknown provider {provider!r}; use claude-cli or bedrock"
+        f"unknown provider {provider!r}; use claude-api or claude-cli"
     )
 
 
@@ -83,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         type=parse_model,
         default=DEFAULT_MODEL,
-        help=f"claude-cli:<model> or bedrock:<model ID>; default {DEFAULT_MODEL}",
+        help=f"claude-api:<model ID> or claude-cli:<model>; default {DEFAULT_MODEL}",
     )
     common.add_argument(
         "--arbiter-model", type=parse_model, help="another model for the arbiter"
@@ -279,4 +286,6 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.debug:
             raise
         print(f"error: {type(e).__name__}: {e}", file=sys.stderr)
+        if "authentication" in str(e):
+            print(CREDENTIALS_HINT, file=sys.stderr)
         return EXIT_ERROR

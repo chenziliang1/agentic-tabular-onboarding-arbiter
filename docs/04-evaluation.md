@@ -4,7 +4,7 @@
 
 ## 结果
 
-模型是 Claude Haiku (`claude-cli:haiku`), 每次运行都从头开始. "字段正确" 指给出了标准答案的列, 或者在该问人的字段上问了人.
+模型是 Claude Haiku (`claude-cli:haiku`), 不是现在默认的 Claude Sonnet 5.5, 后者还没有测过. 每次运行都从头开始. "字段正确" 指给出了标准答案的列, 或者在该问人的字段上问了人.
 
 | 样例 | 模式 | 运行次数 | 字段正确 | 最终状态正确 | 静默错误 | 平均 token | 平均耗时 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -48,12 +48,12 @@
 ## 重现
 
 ```bash
-.venv/bin/python -m onboarding_arbiter evaluate --output runs/easy.json
+.venv/bin/python -m onboarding_arbiter evaluate --model claude-cli:haiku --output runs/easy.json
 ```
 
 ```bash
 M=onboarding_arbiter.use_cases.shipment_ledger
-.venv/bin/python -m onboarding_arbiter evaluate --repeat 2 --output runs/hard.json \
+.venv/bin/python -m onboarding_arbiter evaluate --model claude-cli:haiku --repeat 2 --output runs/hard.json \
   --schema $M:ShipmentFields --config $M:ONBOARDING_CONFIG --cases $M:GOLDEN_CASES
 ```
 

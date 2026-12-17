@@ -512,6 +512,8 @@ def agent_run_from_metrics(
     ``Agent.event_loop_metrics``) as an :class:`~.mapping_plan.AgentRun`.
     """
     usage = metrics.accumulated_usage or {}
+    total_tokens = usage.get("totalTokens", 0)
+    output_tokens = usage.get("outputTokens", 0)
     tools = [
         ToolUsage(
             name=name,
@@ -525,9 +527,11 @@ def agent_run_from_metrics(
         model_id=model_id,
         stop_reason=stop_reason,
         turns=metrics.cycle_count,
-        input_tokens=usage.get("inputTokens", 0),
-        output_tokens=usage.get("outputTokens", 0),
-        total_tokens=usage.get("totalTokens", 0),
+        # Some providers leave cached tokens out of inputTokens.
+        input_tokens=total_tokens - output_tokens,
+        cache_read_tokens=usage.get("cacheReadInputTokens", 0),
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
         seconds=sum(metrics.cycle_durations),
         tools=tools,
         error=error,
