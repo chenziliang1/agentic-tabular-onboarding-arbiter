@@ -51,6 +51,7 @@ class RankingConfig(BaseModel):
     partial_parse_rate: float = Field(default=0.2, ge=0.0, le=1.0)  #: A column parsing less than this is no candidate at all; from here up to min_parse_rate it is a partial one.
     fuzzy_threshold: float = Field(default=0.75, ge=0.0, le=1.0)  #: Lowest name similarity for tier 3.
     max_candidates: int = Field(default=7, ge=1)  #: Compatible candidates kept per field.
+    max_tied: int = Field(default=8, ge=0)  #: Compatible candidates kept beyond that when they rank exactly as high as the last one kept: cutting between them would go by their place in the file.
     max_partial: int = Field(default=3, ge=0)  #: Partial candidates kept per field, in addition; 0 leaves them out.
     sample_size: int = Field(default=20, ge=1)  #: Sample values kept per column.
     long_text_chars: int = Field(default=200, ge=1)  #: A column whose median value has at least this many characters counts as long text.
@@ -444,7 +445,8 @@ def rank_candidates(
     """
     The shortlist of one field, best first.
 
-    Compatible columns come first, up to ``max_candidates``. Partial ones, below
+    Compatible columns come first, up to ``max_candidates`` and those that tie
+    with the last of them (``max_tied``). Partial ones, below
     the field's ``min_parse_rate`` but not below ``partial_parse_rate``, follow
     with a limit of their own, so they never push a compatible one out. Others
     are dropped. Both parts are sorted by name tier, name score,
@@ -462,11 +464,18 @@ def rank_candidates(
         found[candidate.compatibility].append(candidate)
     for candidates in found.values():
         candidates.sort(key=lambda c: _sort_key(c, ranking_config))
-    kept = found["compatible"][: ranking_config.max_candidates]
+    compatible = found["compatible"]
+    kept = compatible[: ranking_config.max_candidates]
+    # Past the long columns, the list of a long text field is padding anyway.
+    max_tied = 0 if spec.is_long_text else ranking_config.max_tied
+    for candidate in compatible[len(kept) :][:max_tied]:
+        if _sort_key(candidate, ranking_config) != _sort_key(kept[-1], ranking_config):
+            break
+        kept.append(candidate)
     return FieldContext(
         field_name=spec.field_name,
         candidates=kept + found["partial"][: ranking_config.max_partial],
-        left_out=len(found["compatible"]) - len(kept),
+        left_out=len(compatible) - len(kept),
     )
 
 

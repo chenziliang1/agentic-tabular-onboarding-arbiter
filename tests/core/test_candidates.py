@@ -201,6 +201,30 @@ class TestRankCandidates:
         assert len(rank_candidates(ORDER_ID, table, config).candidates) == 2
 
 
+class TestTies:
+    """Columns that rank the same are not cut by their place in the file."""
+
+    def fields(self, tmp_path, n_columns, **config):
+        header = "\t".join(["Qty", *(f"N{i}" for i in range(n_columns))])
+        table = write_table(tmp_path, f"{header}\n" + "\t".join("1" * (n_columns + 1)))
+        return rank_candidates(QUANTITY, table, RankingConfig(**config))
+
+    def test_ties_with_the_last_one_are_kept(self, tmp_path):
+        field = self.fields(tmp_path, 11)
+        assert (len(field.candidates), field.left_out) == (12, 0)
+
+    def test_up_to_a_limit(self, tmp_path):
+        field = self.fields(tmp_path, 30)
+        assert (len(field.candidates), field.left_out) == (15, 16)
+        field = self.fields(tmp_path, 30, max_tied=0)
+        assert (len(field.candidates), field.left_out) == (7, 24)
+
+    def test_a_lower_rank_is_still_cut(self, tmp_path):
+        field = self.fields(tmp_path, 5, max_candidates=1)
+        assert [c.column for c in field.candidates] == ["Qty"]
+        assert field.left_out == 5
+
+
 class TestPartialCandidates:
     """Columns whose values only partly parse are kept, and marked as doubtful."""
 
@@ -237,8 +261,7 @@ class TestPartialCandidates:
         table = self.table(tmp_path, n_partial=5, n_full=9)
         field = rank_candidates(QUANTITY, table, RankingConfig())
         kinds = [c.compatibility for c in field.candidates]
-        assert kinds == ["compatible"] * 7 + ["partial"] * 3
-        assert field.left_out == 2
+        assert kinds == ["compatible"] * 9 + ["partial"] * 3
 
     @pytest.mark.parametrize("lowest, listed", [(0.1, True), (0.11, False)])
     def test_lowest_rate(self, tmp_path, lowest, listed):

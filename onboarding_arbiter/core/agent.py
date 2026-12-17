@@ -276,6 +276,7 @@ def build_system_prompt(
         table_name=TABLE_NAME,
         row_no_column=ROW_NO_COLUMN,
         max_candidates=ranking_config.max_candidates,
+        max_tied=ranking_config.max_tied,
         max_partial=ranking_config.max_partial,
         context_doc=docstring_paragraph(MappingContext),
         context_fields=describe_model(MappingContext),

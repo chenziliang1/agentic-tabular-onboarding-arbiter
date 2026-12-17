@@ -136,10 +136,7 @@ class TestBuildSystemPrompt:
         ]:
             assert heading in prompt
         assert "- `compare_columns`: Parse two source columns" in prompt
-        assert (
-            "Shortlists hold at most 7 compatible candidates, then at most\n3 partial ones."
-            in prompt
-        )
+        assert "Shortlists hold up to 7 compatible candidates, up to 8 more" in prompt
         assert "2. One source column feeds at most one field." in prompt
         assert "- 0.7 to 0.9: a good fit" in prompt
         assert "- Below 0.7: you are not sure." in prompt
@@ -159,13 +156,10 @@ class TestBuildSystemPrompt:
             validation_config=ValidationConfig(
                 review_threshold=0.95, allow_column_reuse=True
             ),
-            ranking_config=RankingConfig(max_candidates=3, max_partial=1),
+            ranking_config=RankingConfig(max_candidates=3, max_tied=0),
         )
         assert "- `lookup_sku`: Look up a product by SKU." in prompt
-        assert (
-            "Shortlists hold at most 3 compatible candidates, then at most\n1 partial ones."
-            in prompt
-        )
+        assert "Shortlists hold up to 3 compatible candidates, up to 0 more" in prompt
         assert "2. One source column may feed more than one field" in prompt
         assert "to 0.9: a good fit" not in prompt  # threshold above 0.9
         assert "- Below 0.95: you are not sure." in prompt
