@@ -46,8 +46,8 @@ MAX_EVIDENCE_ROWS = 8
 MAX_DUPLICATE_ROWS = 16
 #: Row numbers named in the message of an issue about rows that break a rule.
 MAX_NAMED_ROWS = 20
-#: Difference every field sum allows by default: amounts rounded one by one.
-DEFAULT_SUM_TOLERANCE = 0.01
+#: Difference that rules about amounts allow by default: amounts rounded one by one.
+DEFAULT_TOLERANCE = 0.01
 #: Most columns compared pairwise in the evidence of an issue.
 MAX_COMPARED_COLUMNS = 4
 
@@ -63,7 +63,24 @@ class FieldSum(BaseModel):
     # fmt: off
     parts: tuple[str, ...] = Field(min_length=2)  #: The fields that are added.
     total: str = Field()  #: The field that holds their sum.
-    tolerance: float = Field(default=DEFAULT_SUM_TOLERANCE, ge=0.0, allow_inf_nan=False)  #: Largest difference that still counts as equal, for amounts rounded one by one. Agents are told it when it is above the default.
+    tolerance: float = Field(default=DEFAULT_TOLERANCE, ge=0.0, allow_inf_nan=False)  #: Largest difference that still counts as equal, for amounts rounded one by one. Agents are told it when it is above the default.
+    # fmt: on
+
+
+class FieldSizes(BaseModel):
+    """
+    Number fields whose sizes, ignoring the sign, never decrease along a row,
+    such as ``FieldSizes(smallest_first=("tax_amount", "net_amount", "gross_amount"))``.
+    It tells apart what a :class:`FieldSum` cannot: its parts from each other,
+    and a part from the total when another part has no column. Refunds, where
+    every amount is negative, fit the rule; a tax that lowers the total does not.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # fmt: off
+    smallest_first: tuple[str, ...] = Field(min_length=2)  #: The fields, from the smallest to the largest.
+    tolerance: float = Field(default=DEFAULT_TOLERANCE, ge=0.0, allow_inf_nan=False)  #: How much larger a value may be than that of any later field. Agents are told it when it is above the default.
     # fmt: on
 
 
@@ -79,6 +96,7 @@ class ValidationConfig(BaseModel):
     review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another shortlisted column has the same name tier (1 to 3) and parse rate.
     field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
     field_sums: list[FieldSum] = Field(default_factory=list)  #: Fields that add up to another field. One row that does not add up needs review.
+    field_sizes: list[FieldSizes] = Field(default_factory=list)  #: Number fields whose sizes never decrease along a row, ignoring the sign. One row that breaks this needs review.
     review_rejected_columns: bool = Field(default=True)  #: Turn a mapping into an issue when it uses a column below the field's minimum parse rate, or ignores such a column that has the field's exact name.
     # fmt: on
 
@@ -95,14 +113,22 @@ def _is_time(spec: FieldSpec) -> bool:
     return spec.parser.kind in ("date", "datetime")
 
 
+def _describe_steps(names: tuple[str, ...], more: str) -> str:
+    steps = zip(names, names[1:], strict=False)
+    return ", and ".join(f"{a} is never {more} than {b}" for a, b in steps)
+
+
+def _describe_tolerance(tolerance: float) -> str:
+    return f", give or take {tolerance:g}" if tolerance > DEFAULT_TOLERANCE else ""
+
+
 def describe_field_order(order: tuple[str, ...], specs: dict[str, FieldSpec]) -> str:
     """
     One of ``field_orders`` as a sentence for agents and people, such as
     "order_date is never later than ship_date."
     """
     more = "later" if _is_time(specs[order[0]]) else "larger"
-    steps = zip(order, order[1:], strict=False)
-    return ", and ".join(f"{a} is never {more} than {b}" for a, b in steps) + "."
+    return _describe_steps(order, more) + "."
 
 
 def describe_field_sum(field_sum: FieldSum) -> str:
@@ -111,26 +137,40 @@ def describe_field_sum(field_sum: FieldSum) -> str:
     "net_amount plus tax_amount equals gross_amount in every row."
     """
     text = f"{' plus '.join(field_sum.parts)} equals {field_sum.total} in every row"
-    if field_sum.tolerance > DEFAULT_SUM_TOLERANCE:
-        text += f", give or take {field_sum.tolerance:g}"
-    return f"{text}."
+    return f"{text}{_describe_tolerance(field_sum.tolerance)}."
+
+
+def describe_field_sizes(sizes: FieldSizes) -> str:
+    """
+    One of ``field_sizes`` as a sentence for agents and people, such as
+    "tax_amount is never larger than net_amount, ignoring the sign."
+    """
+    text = f"{_describe_steps(sizes.smallest_first, 'larger')}, ignoring the sign"
+    return f"{text}{_describe_tolerance(sizes.tolerance)}."
 
 
 def _check_relation_fields(
-    what: str, names: tuple[str, ...], specs: dict[str, FieldSpec]
+    what: str,
+    names: tuple[str, ...],
+    specs: dict[str, FieldSpec],
+    *,
+    numbers: bool = False,
 ) -> None:
     if len(names) < 2 or len(set(names)) < len(names):
         raise ValueError(f"{what} needs two or more different fields")
     unknown = [name for name in names if name not in specs]
     if unknown:
         raise ValueError(f"{what} names unknown fields: {unknown}")
+    if numbers and any(specs[n].parser.kind not in ("int", "float") for n in names):
+        raise ValueError(f"{what} needs int or float fields")
 
 
 def check_field_relations(
     field_def_enum: type[enum.Enum], validation_config: ValidationConfig
 ) -> None:
     """
-    Check that every field order and field sum can be checked with this schema.
+    Check that every rule between fields (``field_orders``, ``field_sums``, and
+    ``field_sizes``) can be checked with this schema.
 
     :raises ValueError: if one names too few fields, a field twice, an unknown
         field, or fields whose values cannot be compared or added.
@@ -150,9 +190,10 @@ def check_field_relations(
     for field_sum in validation_config.field_sums:
         names = (*field_sum.parts, field_sum.total)
         what = f"field sum {' + '.join(field_sum.parts)} = {field_sum.total}"
-        _check_relation_fields(what, names, specs)
-        if any(specs[name].parser.kind not in ("int", "float") for name in names):
-            raise ValueError(f"{what} needs int or float fields")
+        _check_relation_fields(what, names, specs, numbers=True)
+    for sizes in validation_config.field_sizes:
+        what = f"field sizes {sizes.smallest_first}"
+        _check_relation_fields(what, sizes.smallest_first, specs, numbers=True)
 
 
 def _check_structure(
@@ -392,6 +433,43 @@ def _is_greater(a: T.Any, b: T.Any) -> bool:
     return a > b
 
 
+def _exceeds(
+    difference: T.Callable[..., Fraction], values: T.Sequence[float], tolerance: float
+) -> bool:
+    """
+    Whether a difference computed from numbers is above the tolerance. The
+    difference is computed exactly, from the values as fractions.
+    """
+    if not all(math.isfinite(value) for value in values):
+        return True  # such as 1e999, which can confirm no rule
+    # What reading the numbers as floats can add: 119.01 is not exactly 119.01,
+    # so it is a little more than 0.01 away from 100 + 19.
+    ulps = [math.ulp(value) for value in values if isinstance(value, float)]
+    rounding = len(values) * max(ulps, default=0.0)
+    return difference(*map(Fraction, values)) > tolerance + rounding
+
+
+def _find_pair_conflicts(
+    raw_table: RawTable,
+    fields: list[_MappedField],
+    is_broken: T.Callable[[T.Any, T.Any], bool],
+    more: str,
+) -> tuple[list[_Conflict], list[_MappedField]]:
+    """
+    The conflicts between any two fields that should be in ascending order,
+    and the fields involved. Every pair is compared, so an unmapped field or an
+    empty value in the middle hides nothing.
+    """
+    conflicts = []
+    involved: set[str] = set()
+    for a, b in itertools.combinations(fields, 2):
+        conflict = _find_conflict(raw_table, [a, b], is_broken, f"{a} is {more} {b}")
+        if conflict is not None:
+            conflicts.append(conflict)
+            involved |= {a.name, b.name}
+    return conflicts, [field for field in fields if field.name in involved]
+
+
 def _check_field_order(
     plan: MappingPlan,
     order: tuple[str, ...],
@@ -400,30 +478,43 @@ def _check_field_order(
 ) -> MappingIssue | None:
     """
     An order_conflict issue when the mapped columns break one of
-    ``field_orders`` in any row. Every pair of mapped fields is compared, so an
-    unmapped field or an empty value in the middle hides nothing. Empty values
-    and values that fail to parse are left to the executor.
+    ``field_orders`` in any row. Empty values and values that fail to parse are
+    left to the executor.
     """
     fields = _mapped_fields(plan, order, specs, raw_table)
     more = "later" if _is_time(specs[order[0]]) else "larger"
-    conflicts = []
-    involved: set[str] = set()
-    for a, b in itertools.combinations(fields, 2):
-        conflict = _find_conflict(
-            raw_table, [a, b], _is_greater, f"{a} is {more} than {b}"
-        )
-        if conflict is not None:
-            conflicts.append(conflict)
-            involved |= {a.name, b.name}
+    conflicts, involved = _find_pair_conflicts(
+        raw_table, fields, _is_greater, f"{more} than"
+    )
     if not conflicts:
         return None
-    return _conflict_issue(
-        "order_conflict",
-        describe_field_order(order, specs),
-        conflicts,
-        [field for field in fields if field.name in involved],
-        raw_table,
-    )
+    rule = describe_field_order(order, specs)
+    return _conflict_issue("order_conflict", rule, conflicts, involved, raw_table)
+
+
+def _check_field_sizes(
+    plan: MappingPlan,
+    sizes: FieldSizes,
+    specs: dict[str, FieldSpec],
+    raw_table: RawTable,
+) -> MappingIssue | None:
+    """
+    An order_conflict issue when the mapped columns break one of
+    ``field_sizes`` in any row.
+    """
+
+    def is_broken(a: float, b: float) -> bool:
+        if math.isinf(a) or math.isinf(b):  # such as 1e999
+            return abs(a) > abs(b)
+        return _exceeds(lambda a, b: abs(a) - abs(b), (a, b), sizes.tolerance)
+
+    fields = _mapped_fields(plan, sizes.smallest_first, specs, raw_table)
+    more = f"more than {sizes.tolerance:g} larger than"
+    conflicts, involved = _find_pair_conflicts(raw_table, fields, is_broken, more)
+    if not conflicts:
+        return None
+    rule = describe_field_sizes(sizes)
+    return _conflict_issue("order_conflict", rule, conflicts, involved, raw_table)
 
 
 def _check_field_sum(
@@ -443,14 +534,11 @@ def _check_field_sum(
         return None
 
     def is_broken(*values: float) -> bool:
-        if not all(math.isfinite(value) for value in values):
-            return True  # such as 1e999, which no sum can confirm
-        *parts, total = (Fraction(value) for value in values)
-        # What reading the numbers as floats can add: 119.01 is not exactly
-        # 119.01, so it is a little more than 0.01 away from 100 + 19.
-        ulps = [math.ulp(value) for value in values if isinstance(value, float)]
-        rounding = len(values) * max(ulps, default=0.0)
-        return abs(sum(parts) - total) > field_sum.tolerance + rounding
+        return _exceeds(
+            lambda *numbers: abs(sum(numbers[:-1]) - numbers[-1]),
+            values,
+            field_sum.tolerance,
+        )
 
     *parts, total = fields
     what = (
@@ -595,13 +683,13 @@ def validate_plan(
       field's review threshold; then a rejected column (``review_rejected_columns``),
       or else a tie with another shortlisted column (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
-    - rows that break one of ``field_orders`` or ``field_sums``.
+    - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
     :param context: the Mapping Context the plan was made from; the tie check
         reads its shortlists.
     :param ranking_config: the config that built ``context``; the rejected
         column check reads its minimum parse rates.
-    :raises ValueError: if a field order or field sum does not fit the schema.
+    :raises ValueError: if a rule between fields does not fit the schema.
     """
     if validation_config is None:
         validation_config = ValidationConfig()
@@ -661,6 +749,10 @@ def validate_plan(
             new_issues.append(conflict)
     for field_sum in validation_config.field_sums:
         conflict = _check_field_sum(plan, field_sum, specs, raw_table)
+        if conflict is not None:
+            new_issues.append(conflict)
+    for sizes in validation_config.field_sizes:
+        conflict = _check_field_sizes(plan, sizes, specs, raw_table)
         if conflict is not None:
             new_issues.append(conflict)
     issues = list(plan.issues)

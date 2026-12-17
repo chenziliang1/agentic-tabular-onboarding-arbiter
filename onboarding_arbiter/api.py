@@ -104,6 +104,7 @@ from .core.pipeline import (
     single_mapping_step,
 )
 from .core.plan_validation import (
+    FieldSizes,
     FieldSum,
     ValidationConfig,
     attach_issue_evidence,
@@ -167,6 +168,7 @@ __all__ = [
     "FieldDefEnumError",
     "FieldReport",
     "FieldRuling",
+    "FieldSizes",
     "FieldSpec",
     "FieldSum",
     "FileFormat",

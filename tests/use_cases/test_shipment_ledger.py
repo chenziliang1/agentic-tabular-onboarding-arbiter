@@ -106,22 +106,32 @@ def test_every_mix_up_of_the_dates_is_caught(case):
 
 
 @pytest.mark.parametrize("case", GOLDEN_CASES, ids=lambda case: case.filename)
-def test_a_wrong_total_is_caught(case):
+def test_every_mix_up_of_the_amounts_is_caught(case):
     """
-    Net and tax swapped still add up, so only mix-ups that move the total to
-    another column can be caught.
+    The sum notices a wrong total. Net and tax swapped still add up: only their
+    sizes tell, as they do for net and gross when tax has no column.
     """
     amounts = {f: c for f, c in case.sources.items() if f.endswith("_amount")}
-    for columns in itertools.permutations(amounts.values()):
-        mixed = dict(zip(amounts, columns, strict=True))
+    net, _, gross = (amounts[f] for f in ("net_amount", "tax_amount", "gross_amount"))
+    mix_ups = [
+        dict(zip(amounts, columns, strict=True))
+        for columns in itertools.permutations(amounts.values())
+    ]
+    mix_ups.append({"net_amount": gross, "tax_amount": None, "gross_amount": net})
+    for mixed in mix_ups:
         result = onboard_with(case, **mixed)
-        kinds = [i.kind for i in result.plan.issues]
-        if mixed["gross_amount"] == amounts["gross_amount"]:
-            assert "sum_conflict" not in kinds
-        else:
-            assert "sum_conflict" in kinds
-            report = render_report(result)
-            assert "rows contradict the sum of its fields" in report
+        kinds = {i.kind for i in result.plan.issues if i.field_name is None}
+        if mixed == amounts:
+            assert kinds == set()
+            continue
+        wrong_sum = mixed["gross_amount"] != gross and mixed["tax_amount"] is not None
+        assert kinds == {"order_conflict"} | ({"sum_conflict"} if wrong_sum else set())
+        assert result.status == "needs_review"
+        wrong = {f for f in amounts if mixed[f] not in (amounts[f], None)}
+        assert wrong <= set(score_case(ShipmentFields, case, result).issue_fields)
+        report = render_report(result)
+        assert "rows contradict the order of its fields" in report
+        assert ("rows contradict the sum of its fields" in report) == wrong_sum
 
 
 @pytest.mark.parametrize("dates", [("Date 1", "Date 2"), ("Date 2", "Date 1")])

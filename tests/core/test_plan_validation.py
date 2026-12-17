@@ -12,11 +12,13 @@ from onboarding_arbiter.core.field_spec import Policy
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
 from onboarding_arbiter.core.parsers import DatetimeParser, FloatParser, IntParser
 from onboarding_arbiter.core.plan_validation import (
+    FieldSizes,
     FieldSum,
     ValidationConfig,
     attach_issue_evidence,
     check_field_relations,
     describe_field_order,
+    describe_field_sizes,
     describe_field_sum,
     validate_plan,
 )
@@ -697,3 +699,97 @@ class TestFieldSums:
         field_sum = FieldSum(parts=("net", "vat"), total="gross")
         with pytest.raises(ValueError, match="unknown fields"):
             self.check(tmp_path, "1\t100\t19\t119\n", field_sum)
+
+
+class TestFieldSizes:
+    FIELDS = TestFieldSums.FIELDS
+    SIZES = FieldSizes(smallest_first=("tax", "net", "gross"))
+
+    def check(self, tmp_path, rows, sizes=SIZES, **sources):
+        table = write_table(tmp_path, "ID\tA\tB\tC\n" + rows)
+        sources = {"net": "A", "tax": "B", "gross": "C", **sources}
+        config = ValidationConfig(field_sizes=[sizes])
+        plan = validate(self.FIELDS, table, plan_of(order_id="ID", **sources), config)
+        return attach_issue_evidence(self.FIELDS, table, plan).issues
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            "100\t19\t119",
+            "-100\t-19\t-119",  # a refund
+            "0\t0\t0",
+            "100\t0\t100",
+            "100.01\t0\t100",  # off by one cent, as rounding can be
+            "100\t\t119",
+        ],
+    )
+    def test_rows_that_fit(self, tmp_path, row):
+        assert self.check(tmp_path, f"1\t{row}\n") == []
+
+    def test_swapped_parts(self, tmp_path):
+        """Net and tax still add up to gross when swapped; only their size tells."""
+        rows = "1\t100\t19\t119\n2\t-50\t-5\t-55\n3\t0\t0\t0\n"
+        [issue] = self.check(tmp_path, rows, net="B", tax="A")
+        assert (issue.field_name, issue.kind) == (None, "order_conflict")
+        assert issue.candidates == ["A", "B"]
+        assert issue.message == (
+            "In correct data, tax is never larger than net, and net is never larger than "
+            "gross, ignoring the sign. With the chosen columns, tax (`A`) is more than 0.01 "
+            "larger than net (`B`) in 2 of the 3 rows where all of them have a value (rows 1, 2)."
+        )
+        assert [r[1:] for r in issue.evidence.sample_rows] == [
+            ["100", "19"],
+            ["-50", "-5"],
+        ]
+
+    def test_swapped_total_without_a_tax_column(self, tmp_path):
+        rows = "1\t100\t19\t119\n"
+        [issue] = self.check(tmp_path, rows, net="C", gross="A", tax=None)
+        assert issue.candidates == ["C", "A"]
+
+    def test_a_gap_in_the_middle_hides_nothing(self, tmp_path):
+        [issue] = self.check(tmp_path, "1\t\t19\t5\n")
+        assert issue.candidates == ["B", "C"]
+
+    def test_tolerance(self, tmp_path):
+        row = "1\t100.02\t0\t100\n"
+        assert len(self.check(tmp_path, row)) == 1
+        loose = self.SIZES.model_copy(update={"tolerance": 0.02})
+        assert self.check(tmp_path, row, loose) == []
+
+    def test_extreme_numbers(self, tmp_path):
+        for row in (
+            "1e999\t1\t5",
+            "1e308\t1\t1",
+            "1000000000001\t0\t1000000000000",
+        ):
+            [issue] = self.check(tmp_path, f"1\t{row}\n")
+            assert (
+                "net (`A`) is more than 0.01 larger than gross (`C`)" in issue.message
+            )
+            assert "tax (`B`) is" not in issue.message
+        for row in ("100\t19\t1e999", "1e999\t1\t1e999", "-1e999\t1\t1e999"):
+            assert self.check(tmp_path, f"1\t{row}\n") == []
+
+    def test_description(self):
+        pair = FieldSizes(smallest_first=("tax", "net"), tolerance=2)
+        assert describe_field_sizes(pair) == (
+            "tax is never larger than net, ignoring the sign, give or take 2."
+        )
+        exact = pair.model_copy(update={"tolerance": 0.0})
+        assert describe_field_sizes(exact) == (
+            "tax is never larger than net, ignoring the sign."
+        )
+
+    @pytest.mark.parametrize(
+        "names, error",
+        [
+            (("tax", "tax"), "different fields"),
+            (("tax", "vat"), "unknown fields: ['vat']"),
+            (("tax", "order_id"), "int or float"),
+        ],
+    )
+    def test_sizes_that_cannot_be_checked(self, names, error):
+        config = ValidationConfig(field_sizes=[FieldSizes(smallest_first=names)])
+        with pytest.raises(ValueError, match=re.escape(error)):
+            check_field_relations(self.FIELDS, config)

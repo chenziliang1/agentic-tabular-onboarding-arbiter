@@ -210,8 +210,8 @@ def onboard(
     :param mapping_step: a replacement for the agents, returning a plan.
     :param extra_tools: Strands tools added to every agent's tools; they must be
         safe to call from several threads at once.
-    :raises ValueError: if the arguments contradict each other, or a field
-        order or field sum in the settings does not fit the schema.
+    :raises ValueError: if the arguments contradict each other, or a rule
+        between fields in the settings does not fit the schema.
     :raises SubagentsFailedError: if every subagent failed, which means the
         model cannot be used at all.
     :raises FieldDefEnumError: if the Field Def Enum is invalid.

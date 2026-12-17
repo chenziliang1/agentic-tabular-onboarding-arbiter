@@ -20,6 +20,7 @@ from onboarding_arbiter.core.pipeline import (
     single_mapping_step,
 )
 from onboarding_arbiter.core.plan_validation import (
+    FieldSizes,
     FieldSum,
     ValidationConfig,
 )
@@ -160,12 +161,16 @@ class TestRelations:
         validation = ValidationConfig(
             field_orders=[("a", "b")],
             field_sums=[FieldSum(parts=("a", "b"), total="c")],
+            field_sizes=[FieldSizes(smallest_first=("b", "c"))],
         )
         assert self.run(tmp_path, mode, validation).status == "success"
         assert self.model.turns
         for turn in self.model.turns:
             assert "- a is never larger than b.\n" in turn.system_prompt
             assert "- a plus b equals c in every row.\n" in turn.system_prompt
+            assert (
+                "- b is never larger than c, ignoring the sign.\n" in turn.system_prompt
+            )
 
     @pytest.mark.parametrize("mode", ["single", "arbitrated"])
     @pytest.mark.parametrize(
@@ -173,6 +178,7 @@ class TestRelations:
         [
             dict(field_orders=[("a", "typo")]),
             dict(field_sums=[FieldSum(parts=("a", "typo"), total="c")]),
+            dict(field_sizes=[FieldSizes(smallest_first=("a", "typo"))]),
         ],
     )
     def test_a_misspelled_rule_costs_nothing(self, tmp_path, mode, rules):
