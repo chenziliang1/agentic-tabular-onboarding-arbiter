@@ -367,12 +367,13 @@ def run_arbiter(
     }
     rulings: list[FieldRuling] = []
     if answer is None:
-        plan = no_plan_returned(run.error or run.stop_reason)
+        answered = plan = no_plan_returned(run.error or run.stop_reason)
     else:
+        answered = plan_from_answer(session.field_def_enum, answer)
         plan, rulings = apply_gate(
             session.field_def_enum,
             session.raw_table,
-            plan_from_answer(session.field_def_enum, answer),
+            answered,
             analyses,
             set(unread_fields),
             validation_config=validation_config,
@@ -390,5 +391,9 @@ def run_arbiter(
     write_jsonl(dossier.arbitration / "tool_calls.jsonl", attempt.log.calls)
     write_json(dossier.arbitration / "run.json", run)
     return MappingOutcome(
-        plan=plan, agent_run=run, rulings=rulings, run_dir=dossier.root
+        plan=plan,
+        answered_plan=answered,
+        agent_run=run,
+        rulings=rulings,
+        run_dir=dossier.root,
     )

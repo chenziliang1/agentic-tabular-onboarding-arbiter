@@ -243,7 +243,12 @@ def comparable(value: T.Any) -> T.Any:
     is wrong in the hour that is repeated when summer time ends.
     """
     if isinstance(value, datetime.datetime) and value.tzinfo is not None:
-        return value.astimezone(datetime.timezone.utc)
+        try:
+            return value.astimezone(datetime.timezone.utc)
+        except OverflowError:
+            # Within hours of year 1 or 9999, such as a "no end date" of
+            # 9999-12-31 23:59:59. The clock on the wall is close enough there.
+            return value.replace(tzinfo=datetime.timezone.utc)
     return value
 
 

@@ -110,6 +110,24 @@ class TestOneShot:
         assert len(lines) == 1 + ONE_SHOT_ROWS
         assert 0 < len(lines[1][2]) < ONE_SHOT_CELL_CHARS + 50
 
+    def test_slips_in_the_format_cost_nothing(self, tmp_path):
+        good = self.model().script(None)
+        bad = [call("OneShotAnswer", fields=[{"source_column": "ID"}])]
+        replies = iter(["Let me see.", bad, good])
+        model = ScriptedModel(lambda turn: next(replies))
+        mapped, _ = propose("one_shot", tmp_path, "Order ID\tQty\nA1\t1\n", model=model)
+        assert mapped == self.ANSWER
+
+    def test_no_reason_is_no_mistake(self, tmp_path):
+        fields = [
+            {"field_name": name, "source_column": column, "reason": None}
+            for name, column in self.ANSWER.items()
+        ]
+        model = ScriptedModel(lambda turn: [call("OneShotAnswer", fields=fields)])
+        mapped, _ = propose("one_shot", tmp_path, "Order ID\tQty\nA1\t1\n", model=model)
+        assert mapped == self.ANSWER
+        assert len(model.turns) == 1
+
     def test_null_for_a_required_field_is_a_question(self, tmp_path):
         model = self.model(quantity=None)
         mapped, issues = propose(
@@ -141,6 +159,7 @@ class TestOneShot:
         step = baseline_step("one_shot", model, config)
         result = onboard(fields, path, mapping_step=step, onboarding_config=config)
         assert "a is never larger than b" in model.turns[0].system_prompt
+        assert "feeds at most one field" in model.turns[0].system_prompt
         # The mistake is in the plan it proposed, and caught by the checks.
         assert result.proposed_plan.is_resolved
         assert [i.kind for i in result.plan.issues] == ["order_conflict"]

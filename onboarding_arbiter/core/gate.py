@@ -156,6 +156,13 @@ class _Gate:
         exact = [e.column for e in self._evidence(field_name) if e.name_tier == 1]
         return exact == [column] and self._parses(field_name, column)
 
+    def _same_subagent(self, field_name: str, other: str) -> bool:
+        groups = [
+            self.analyses[name].group if name in self.analyses else None
+            for name in (field_name, other)
+        ]
+        return groups[0] is not None and groups[0] == groups[1]
+
     def _owned_by_another(
         self, column: str, field_name: str, decided: str | None
     ) -> bool:
@@ -169,6 +176,10 @@ class _Gate:
         proves nothing: giving it to the other field would look just as good.
         Then the holder must have no other option, and the opposite assignment
         must be impossible.
+
+        Two fields of one group were studied by the same subagent. It knew which
+        column it was giving to the other field when it stated its doubt, so
+        that column being taken is no news: only code can settle it.
 
         :param decided: the column the arbiter gave this field instead.
         """
@@ -186,6 +197,8 @@ class _Gate:
                 continue
             if self._confirmed(other, column):
                 return True
+            if self._same_subagent(field_name, other):
+                continue
             holder = self.stances[other]
             if holder.kind != "sure" or holder.column != column:
                 continue

@@ -17,9 +17,14 @@ from onboarding_arbiter.core.candidates import (
     rank_candidates,
 )
 from onboarding_arbiter.core.field_spec import FieldSpec
-from onboarding_arbiter.core.parsers import DateParser, IntParser, StrParser
+from onboarding_arbiter.core.parsers import (
+    DateParser,
+    DatetimeParser,
+    IntParser,
+    StrParser,
+)
 from onboarding_arbiter.core.read_table import RawTable
-from tests.fixtures import write_table
+from tests.fixtures import order_date_spec, write_table
 
 ORDER_ID = FieldSpec(
     field_name="order_id",
@@ -479,3 +484,22 @@ class TestCompareColumns:
             len(compare_columns(QUANTITY, table, "A", "B").examples["a_less_than_b"])
             == 3
         )
+
+
+@pytest.mark.parametrize(
+    "timezone, value",
+    [
+        ("America/New_York", "9999-12-31 23:59:59"),
+        ("Asia/Shanghai", "0001-01-01 00:00:00"),
+    ],
+)
+def test_the_ends_of_the_calendar_do_not_break_a_timezone(tmp_path, timezone, value):
+    """ "No end date" is often written as the last second of the calendar."""
+    parser = DatetimeParser(formats=("%Y-%m-%d %H:%M:%S",), timezone=timezone)
+    spec = order_date_spec(parser=parser)
+    table = write_table(tmp_path, f"Until\tAt\n{value}\t2026-10-01 10:00:00\n")
+    field = rank_candidates(spec, table, RankingConfig())
+    assert [c.column for c in field.candidates] == ["Until", "At"]
+    counts = compare_columns(spec, table, "Until", "At").counts
+    later = value.startswith("9999")
+    assert counts["a_greater_than_b"] == later

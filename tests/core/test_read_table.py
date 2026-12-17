@@ -7,6 +7,7 @@ import pytest
 from onboarding_arbiter.core.read_table import (
     ROW_NO_COLUMN,
     RawTable,
+    clip_value,
     detect_file_format,
     read_table,
 )
@@ -116,3 +117,11 @@ class TestReadTable:
         assert table.columns == ["Order ID", "Qty", "When"]
         assert table.df["Qty"].to_list() == ["3", "4"]
         assert table.df["When"].to_list() == ["2026-10-05 00:00:00", None]
+
+
+def test_clipping_twice_keeps_the_full_length():
+    once = clip_value("x" * 5001, 1500)
+    assert once.endswith("[5001 characters in all]")
+    assert clip_value(once, 300) == "x" * 300 + "… [5001 characters in all]"
+    assert clip_value(once, 1500) == once
+    assert clip_value(once, 1510) == once

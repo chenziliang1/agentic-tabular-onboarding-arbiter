@@ -274,6 +274,32 @@ class TestGroups:
         run(script, field_agent_config=self.CONFIG)
         assert "2 reports" in run.dossier.read_analysis("order_id").error
 
+    def test_a_worse_retry_does_not_replace_the_better_attempt(self, run):
+        """Whole attempts compete; their reports are never mixed."""
+        tries = []
+
+        def script(turn):
+            if len(fields_of(turn)) < 2:
+                return self.study(turn)
+            if turn.number == 1:
+                tries.append(1)
+                name = f"try{len(tries)}.md"
+                return [call("write_note", filename=name, content="x")]
+            if len(tries) == 1:
+                return group_report(order_id="ID", order_date="order date")
+            return ConnectionError("rate limit")
+
+        runs = run(script, field_agent_config=self.CONFIG)
+        assert run.dossier.read_analysis("order_id").status == "ok"
+        failed = run.dossier.read_analysis("order_date")
+        assert "'order date' does not exist" in failed.error
+        folder = run.dossier.root / "groups/both"
+        assert [p.name for p in (folder / "notes").iterdir()] == ["try1.md"]
+        assert "try1.md" in (folder / "tool_calls.jsonl").read_text()
+        assert "does not exist" in runs[0].error
+        assert "rate limit" in runs[0].error
+        assert runs[0].stop_reason == "exception"  # an evaluation leaves it out
+
     @pytest.mark.parametrize(
         "groups, problem",
         [
@@ -301,3 +327,25 @@ def test_a_subagent_sees_only_its_own_candidates(run):
     assert [f["field_name"] for f in dates["fields"]] == ["order_date"]
     assert [c["column"] for c in dates["columns"]] == ["Order Date"]
     assert dates["other_columns"] == ["ID"]
+
+
+def test_all_answering_badly_is_for_a_person(run):
+    """The model works, so the run goes on, as in single mode."""
+    runs = run(lambda turn: "I would rather not")
+    assert all(r.error for r in runs)
+    assert run.dossier.read_analysis("order_id").status == "failed"
+
+
+def test_templates_may_use_the_names_for_one_field(run, tmp_path):
+    system, user = tmp_path / "system.jinja", tmp_path / "user.jinja"
+    system.write_text(
+        "one target field of a fixed schema: `{{ spec.field_name }}`. {{ review_threshold }}"
+    )
+    user.write_text("Study {{ field_name }}")
+    config = FieldAgentConfig(
+        system_prompt_template=system, user_prompt_template=user, max_workers=1
+    )
+    run(lambda turn: report(ANSWERS[field_of(turn)]), field_agent_config=config)
+    first, second, _ = run.model.turns
+    assert "Study order_id" in first.user_text
+    assert "0.85" in second.system_prompt

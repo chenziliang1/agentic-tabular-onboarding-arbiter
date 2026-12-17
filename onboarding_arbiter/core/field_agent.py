@@ -35,6 +35,7 @@ from .dossier import (
     Dossier,
     FieldAnalysis,
     FieldReport,
+    FieldWriter,
     GroupReport,
     measure_evidence,
 )
@@ -151,7 +152,8 @@ class FieldBrief(BaseModel):
 
 class SubagentsFailedError(RuntimeError):
     """
-    Every subagent failed, which points at the model or its login, not the data.
+    No subagent got through and at least one broke off, which points at the model
+    or its login, not the data.
     """
 
 
@@ -168,6 +170,9 @@ def build_field_system_prompt(
     Render the system prompt of one subagent.
     """
     specs = assignment.specs
+    thresholds = {
+        spec.field_name: validation_config.review_threshold_for(spec) for spec in specs
+    }
     return render_template(
         field_agent_config.system_prompt_template or FIELD_SYSTEM_PROMPT_TEMPLATE,
         group=assignment.group,
@@ -178,10 +183,8 @@ def build_field_system_prompt(
         table_name=TABLE_NAME,
         row_no_column=ROW_NO_COLUMN,
         context_fields=describe_model(FieldBrief),
-        thresholds={
-            spec.field_name: validation_config.review_threshold_for(spec)
-            for spec in specs
-        },
+        thresholds=thresholds,
+        review_threshold=thresholds[specs[0].field_name],
         allow_column_reuse=validation_config.allow_column_reuse,
         cross_field_notes=cross_field_facts(
             [*specs, *other_specs], agent_config, validation_config
@@ -211,8 +214,19 @@ def build_field_user_prompt(
     return render_template(
         field_agent_config.user_prompt_template or FIELD_USER_PROMPT_TEMPLATE,
         field_names=names,
+        field_name=names[0],
         context_json=brief.model_dump_json(indent=2),
     )
+
+
+class _Attempt(T.NamedTuple):
+    """What one attempt of a subagent came to."""
+
+    reports: dict[str, FieldReport]  # The usable ones, by field.
+    problems: dict[str, str]  # What is wrong with the others.
+    run: AgentRun
+    notes: dict[str, str]
+    tool_calls: list[dict[str, T.Any]]
 
 
 def _split_answer(
@@ -257,18 +271,24 @@ def _run_one(
     extra_tools: list[T.Any],
 ) -> tuple[AgentRun, bool]:
     """
-    Run one subagent, again if it fails, and write its files either way.
+    Run one subagent, again if it fails, and write its files either way. When no
+    attempt gave every report, the one with the most counts, the later of two
+    equal ones. Reports of different attempts are never mixed, because those of
+    one attempt were decided together.
 
     :returns: its cost, and whether any field got a usable report.
     """
     names = [spec.field_name for spec in assignment.specs]
     others = [spec for name, spec in session.specs.items() if name not in names]
-    runs: list[AgentRun] = []
-    for attempt in range(1, field_agent_config.max_attempts + 1):
+
+    def open_writer() -> FieldWriter:
         if assignment.group is None:
-            writer = dossier.open_field(names[0])
-        else:
-            writer = dossier.open_group(assignment.group, names)
+            return dossier.open_field(names[0])
+        return dossier.open_group(assignment.group, names)
+
+    attempts: list[_Attempt] = []
+    while True:
+        writer = open_writer()
         log = ToolCallLog()
         tools = [writer.write_note, *session.tools(), *extra_tools]
 
@@ -297,11 +317,22 @@ def _run_one(
         reports, problems = _split_answer(assignment, answer, session.raw_table.columns)
         if problems:
             run.error = "; ".join(problems.values())
-        runs.append(run)
-        if len(reports) == len(names) or attempt == field_agent_config.max_attempts:
+        attempt = _Attempt(reports, problems, run, writer.read_notes(), log.calls)
+        attempts.append(attempt)
+        if len(reports) == len(names):
+            break
+        if len(attempts) == field_agent_config.max_attempts:
             break
         writer.abandon()
-    run = sum_attempts(assignment.run_name, runs)
+    run = sum_attempts(assignment.run_name, [attempt.run for attempt in attempts])
+    best = max(reversed(attempts), key=lambda attempt: len(attempt.reports))
+    if best is not attempts[-1]:
+        writer.abandon()
+        writer = open_writer()
+        for filename, content in best.notes.items():
+            writer.write_note(filename=filename, content=content)
+        run.error = f"{best.run.error}; then, on another attempt: {run.error}"
+    reports, problems = best.reports, best.problems
     findings = []
     for spec in assignment.specs:
         report = reports.get(spec.field_name)
@@ -316,7 +347,7 @@ def _run_one(
             spec, session.raw_table, context, report, session.ranking_config
         )
         findings.append((analysis, evidence))
-    writer.finish(findings, log.calls, run)
+    writer.finish(findings, best.tool_calls, run)
     return run, bool(reports)
 
 
@@ -339,7 +370,8 @@ def run_field_agents(
     so, and the arbiter's gate sends those fields to a person.
 
     :raises ValueError: if a group does not fit the schema.
-    :raises SubagentsFailedError: when every subagent failed.
+    :raises SubagentsFailedError: when no subagent gave a usable report and at
+        least one broke off, such as by a network error.
     """
     field_agent_config = field_agent_config or FieldAgentConfig()
     check_field_groups(session.field_def_enum, field_agent_config.groups)
@@ -361,8 +393,9 @@ def run_field_agents(
     with ThreadPoolExecutor(max_workers=field_agent_config.max_workers) as pool:
         results = list(pool.map(run_one, assignments))
     runs = [run for run, _ in results]
-    if not any(usable for _, usable in results):
+    broken = [run for run in runs if run.stop_reason == "exception"]
+    if broken and not any(usable for _, usable in results):
         raise SubagentsFailedError(
-            f"all {len(runs)} subagents failed; the first one with: {runs[0].error}"
+            f"all {len(runs)} subagents failed; the first one with: {broken[0].error}"
         )
     return runs

@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from .executor import OnboardingResult, Status
 from .field_spec import FieldSpec, iter_field_specs
 from .mapping_plan import ColumnMapping, IssueKind, MappingIssue, MappingPlan
+from .plan_validation import ValidationConfig
 
 #: Confidence given to every mapping of a golden plan.
 GOLDEN_CONFIDENCE = 0.95
@@ -119,7 +120,7 @@ class CaseScore(BaseModel):
     correct_required_fields: int = Field()  #: Required fields decided as the golden case says.
     silent_errors: list[str] = Field(default_factory=list)  #: Fields resolved without an issue, but not as the golden case says.
     issue_fields: list[str] = Field(default_factory=list)  #: Fields with an issue in the result.
-    proposed_correct_fields: int = Field(default=0)  #: Correct fields in the plan as it was returned, before the checks of plan validation.
+    proposed_correct_fields: int = Field(default=0)  #: Correct fields in the plan as the last agent answered it, before every check by code.
     proposed_silent_errors: list[str] = Field(default_factory=list)  #: Silent errors in that plan: those also in silent_errors got past the checks, the others were caught.
     status: Status = Field()  #: Final status of the run.
     expected_status: Status = Field()  #: Final status of a correct run.
@@ -145,10 +146,35 @@ class _Comparison(T.NamedTuple):
     issue_fields: list[str]
 
 
+def _states_the_answer(
+    issues: list[MappingIssue], field_name: str, case: GoldenCase
+) -> bool:
+    """
+    Whether an issue names the right column and only adds a fact about its
+    values that plan validation reports for this file too, such as repeated
+    identifiers. Prompts ask for exactly that.
+    """
+    return any(
+        issue.field_name == field_name
+        and issue.kind in ("duplicate_identifier", "bad_values")
+        and issue.kind in case.expected_issue_kinds
+        and issue.candidates == [case.sources.get(field_name)]
+        for issue in issues
+    )
+
+
 def _compare(
-    specs: list[FieldSpec], case: GoldenCase, plan: MappingPlan
+    specs: list[FieldSpec],
+    case: GoldenCase,
+    plan: MappingPlan,
+    doubted: T.Callable[[FieldSpec, ColumnMapping], bool] | None = None,
 ) -> _Comparison:
     issue_fields = {issue.field_name for issue in plan.issues if issue.field_name}
+    if doubted is not None:
+        for spec in specs:
+            mapping = plan.get_mapping(spec.field_name)
+            if mapping is not None and doubted(spec, mapping):
+                issue_fields.add(spec.field_name)
     # An issue about the plan as a whole, such as one column used twice, asks
     # about every field mapped to its columns.
     for issue in plan.issues:
@@ -177,6 +203,8 @@ def _compare(
                 correct.append(field_name)
             elif not has_issue:
                 silent_errors.append(field_name)
+        elif _states_the_answer(plan.issues, field_name, case):
+            correct.append(field_name)
     return _Comparison(correct, silent_errors, sorted(issue_fields))
 
 
@@ -184,9 +212,14 @@ def score_case(
     field_def_enum: type[enum.Enum],
     case: GoldenCase,
     result: OnboardingResult,
+    validation_config: ValidationConfig | None = None,
 ) -> CaseScore:
     """
     Score one onboarding result against its golden case.
+
+    :param validation_config: the settings of the run. A column answered with
+        less confidence than they ask for counts as a question, not as an
+        error, in the plan before the checks too.
 
     :raises ValueError: if the case is about other fields than the schema's.
     """
@@ -197,7 +230,13 @@ def score_case(
         )
     specs = list(iter_field_specs(field_def_enum))
     final = _compare(specs, case, result.plan)
-    proposed = _compare(specs, case, result.proposed_plan or result.plan)
+    thresholds = validation_config or ValidationConfig()
+    proposed = _compare(
+        specs,
+        case,
+        result.proposed_plan or result.plan,
+        lambda spec, m: m.confidence < thresholds.review_threshold_for(spec),
+    )
     required = [spec.field_name for spec in specs if spec.required]
     run = result.agent_run
     return CaseScore(
@@ -236,7 +275,7 @@ class EvaluationSummary(BaseModel):
     mapping_accuracy: float = Field()  #: Share of fields decided as the golden cases say.
     required_mapping_accuracy: float = Field()  #: The same, over required fields only.
     silent_error_rate: float = Field()  #: Share of fields resolved wrongly without an issue. The most important metric.
-    proposed_accuracy: float = Field()  #: Mapping accuracy of the plans before the checks of plan validation.
+    proposed_accuracy: float = Field()  #: Mapping accuracy of the plans before every check by code: the gate and plan validation.
     proposed_silent_error_rate: float = Field()  #: Silent error rate of the plans before those checks.
     review_rate: float = Field()  #: Share of fields with an issue; too high means the agent is too cautious.
     status_accuracy: float = Field()  #: Share of files whose final status matches.

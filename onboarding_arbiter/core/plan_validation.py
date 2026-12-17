@@ -23,6 +23,7 @@ from .candidates import (
     ORDERED_KINDS,
     MappingContext,
     RankingConfig,
+    assess_column,
     comparable,
     compare_columns,
     compute_evidence,
@@ -93,7 +94,7 @@ class ValidationConfig(BaseModel):
     # fmt: off
     review_threshold: float = Field(default=0.7, ge=0.0, le=1.0)  #: A mapping below this confidence needs review; FieldSpec.review_threshold overrides it.
     allow_column_reuse: bool = Field(default=False)  #: Whether one source column may feed several fields.
-    review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another shortlisted column has the same name tier (1 to 3) and parse rate.
+    review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another column has the same name tier (1 to 3) and parse rate.
     field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
     field_sums: list[FieldSum] = Field(default_factory=list)  #: Fields that add up to another field. One row that does not add up needs review.
     field_sizes: list[FieldSizes] = Field(default_factory=list)  #: Number fields whose sizes never decrease along a row, ignoring the sign. One row that breaks this needs review.
@@ -555,15 +556,17 @@ def _check_field_sum(
 
 def _check_tie(
     mapping: ColumnMapping,
+    spec: FieldSpec,
+    raw_table: RawTable,
     context: MappingContext,
     used_columns: set[str],
-    *,
-    is_long_text: bool = False,
+    ranking_config: RankingConfig,
 ) -> MappingIssue | None:
     """
     An ambiguous issue when the chosen column cannot be told apart from another
-    shortlisted column: same name tier (1 to 3, so the names carry meaning) and
-    same parse rate. Columns already used by other fields do not count.
+    column: same name tier (1 to 3, so the names carry meaning) and same parse
+    rate. Columns already used by other fields do not count. A column that did
+    not fit on a full shortlist counts like any other.
 
     For long text only two exact names tie: every column parses, and it is what
     the texts say that tells the others apart.
@@ -574,14 +577,27 @@ def _check_tie(
             field_context = candidate_field
     if field_context is None or mapping.source_column is None:
         return None
+    candidates = list(field_context.candidates)
+    if field_context.left_out:
+        listed = {candidate.column for candidate in candidates}
+        fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
+        for column in raw_table.columns:
+            # A column whose name says nothing ties with none: skip its values.
+            if (
+                column not in listed
+                and match_name(spec, column, fuzzy_threshold)[0] <= 3
+            ):
+                candidate = assess_column(spec, raw_table, column, ranking_config)
+                if candidate.compatibility != "incompatible":
+                    candidates.append(candidate)
     chosen = None
-    for candidate in field_context.candidates:
+    for candidate in candidates:
         if candidate.column == mapping.source_column:
             chosen = candidate
-    if chosen is None or chosen.name_tier > (1 if is_long_text else 3):
+    if chosen is None or chosen.name_tier > (1 if spec.is_long_text else 3):
         return None
     tied = []
-    for candidate in field_context.candidates:
+    for candidate in candidates:
         same = (
             candidate.name_tier == chosen.name_tier
             and abs(candidate.parse_rate - chosen.parse_rate) < 1e-9
@@ -686,7 +702,7 @@ def validate_plan(
     - column reuse, unless ``allow_column_reuse``;
     - per mapping: a required field without a column; confidence below the
       field's review threshold; then a rejected column (``review_rejected_columns``),
-      or else a tie with another shortlisted column (``review_ties``);
+      or else a tie with another column (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
     - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
@@ -744,7 +760,7 @@ def validate_plan(
                 for m in plan.mappings
                 if m.field_name != mapping.field_name and m.source_column
             }
-            tie = _check_tie(mapping, context, used, is_long_text=spec.is_long_text)
+            tie = _check_tie(mapping, spec, raw_table, context, used, ranking_config)
             if tie is not None:
                 new_issues.append(tie)
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))

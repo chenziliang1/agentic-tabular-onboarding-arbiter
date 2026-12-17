@@ -18,15 +18,17 @@ from __future__ import annotations
 import json
 import typing as T
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .agent import (
+    MAX_ANSWER_ATTEMPTS,
     ModelSource,
     OnboardingSession,
     ask,
     cross_field_facts,
     new_agent,
     no_plan_returned,
+    none_to_text,
 )
 from .candidates import Candidate, MappingContext, assess_column
 from .field_spec import FieldSpec
@@ -153,6 +155,8 @@ class OneShotField(BaseModel):
     reason: str = Field(default="", description="Why this column.")
     # fmt: on
 
+    _texts = field_validator("reason", mode="before")(none_to_text)
+
 
 class OneShotAnswer(BaseModel):
     """
@@ -179,6 +183,8 @@ def one_shot_step(
         prompt = render_template(
             ONE_SHOT_PROMPT_TEMPLATE,
             specs=list(specs.values()),
+            tools=[],
+            allow_column_reuse=config.validation.allow_column_reuse,
             cross_field_notes=cross_field_facts(
                 specs.values(), config.agent, config.validation
             ),
@@ -195,9 +201,12 @@ def one_shot_step(
             f"The file has {session.raw_table.n_rows} rows. The column names, then "
             f"the first {rows.height} rows:\n\n" + "\n".join(lines)
         )
-        # The second turn is for an answer that does not fit the format.
+        # One message is enough; the other turns are for a reply in the wrong
+        # format, as many as the agents get.
         agent = new_agent(model, prompt, [])
-        answer, run = ask(agent, message, OneShotAnswer, max_turns=2)
+        answer, run = ask(
+            agent, message, OneShotAnswer, max_turns=1 + MAX_ANSWER_ATTEMPTS
+        )
         run.name = "one_shot"
         if answer is None:
             return MappingOutcome(plan=no_plan_returned(run.error), agent_run=run)

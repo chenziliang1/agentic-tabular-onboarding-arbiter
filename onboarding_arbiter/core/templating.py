@@ -43,7 +43,8 @@ def render_template(
     """
     template_path = Path(template_path)
     env = jinja2.Environment(
-        loader=jinja2.FileSystemLoader(str(template_path.parent)),
+        # A template copied from here still finds the parts that it includes.
+        loader=jinja2.FileSystemLoader([str(template_path.parent), str(TEMPLATES_DIR)]),
         trim_blocks=True,
         lstrip_blocks=True,
         keep_trailing_newline=True,

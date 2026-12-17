@@ -78,7 +78,7 @@ class OnboardingResult(BaseModel):
     status: Status = Field()  #: See the output contract.
     source_path: str = Field()  #: Path of the source file.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.
-    proposed_plan: MappingPlan | None = Field(default=None)  #: The plan as the agents returned it, before plan validation; set by onboard.
+    proposed_plan: MappingPlan | None = Field(default=None)  #: The plan as the last agent answered it, before the gate and plan validation; set by onboard.
     mapped_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, raw strings.
     normalized_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, canonical strings.
     typed_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, typed values.

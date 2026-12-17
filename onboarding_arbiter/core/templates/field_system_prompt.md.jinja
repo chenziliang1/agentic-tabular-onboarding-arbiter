@@ -4,7 +4,8 @@ System prompt of one subagent, which studies one field or a group of fields.
 Variables: group (name of the group, None for a single field), specs (the
 FieldSpecs it works on), spec (the first of them), other_specs (the other target
 fields), tools (list of {name, description}), table_name, row_no_column,
-context_fields, thresholds (review threshold by field name), allow_column_reuse,
+context_fields, thresholds (review threshold by field name), review_threshold
+(that of the first), allow_column_reuse,
 cross_field_notes, extra_instructions.
 -#}
 {% if group is none %}

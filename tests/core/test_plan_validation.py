@@ -225,6 +225,24 @@ class TestTieCheck:
         config = ValidationConfig(review_ties=False)
         assert validate(DATED_FIELDS, dated_table, plan, config).is_resolved
 
+    @pytest.mark.parametrize("column", ["Date 1", "Date 7", "Date 16", "Date 20"])
+    def test_a_full_shortlist_hides_no_tie(self, tmp_path, column):
+        """Whether a person is asked must not depend on the place in the file."""
+        names = [f"Date {n}" for n in range(1, 21)]
+        table = write_table(
+            tmp_path,
+            "\t".join(["ID", "Qty", *names])
+            + "\nA1\t1"
+            + "\t2026-10-01" * 20
+            + "\nA2\t2"
+            + "\t2026-10-02" * 20
+            + "\n",
+        )
+        plan = plan_of(order_id="ID", order_date=column, quantity="Qty")
+        (issue,) = validate(DATED_FIELDS, table, plan).issues
+        assert (issue.kind, issue.candidates[0]) == ("ambiguous", column)
+        assert set(issue.candidates) == set(names)
+
     def test_used_columns_do_not_tie(self, dated_table):
         # Date 2 feeds another field, so it is not a rival.
         plan = plan_of(

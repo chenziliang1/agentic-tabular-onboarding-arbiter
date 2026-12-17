@@ -300,19 +300,19 @@ def _evaluate_one(
     broken = broken_agents(result)
     if broken:
         raise RuntimeError("; ".join(broken))
-    return score_case(suite.schema, case, result)
+    return score_case(suite.schema, case, result, suite.config.validation)
 
 
 def comparison_table(summaries: dict[str, EvaluationSummary]) -> str:
     """
     The modes side by side, as a Markdown table. A wrong field is one that was
-    filled in wrongly without a question; the checks are those of plan
-    validation, which every mode goes through.
+    filled in wrongly without a question. The checks are those by code: plan
+    validation, which every mode goes through, and the arbiter's gate.
     """
     lines = [
         "| mode | correct before checks | wrong before checks | correct | wrong | asked "
-        "| tokens per file | runs |",
-        "|---|---|---|---|---|---|---|---|",
+        "| tokens per file | runs | broken off |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for mode, s in summaries.items():
         shares = (
@@ -322,10 +322,29 @@ def comparison_table(summaries: dict[str, EvaluationSummary]) -> str:
             s.silent_error_rate,
             s.review_rate,
         )
-        cells = [mode, *(f"{share:.1%}" for share in shares)]
-        cells += [f"{s.mean_tokens:,.0f}", str(s.files)]
+        # Without a single run there is no rate, least of all 0% wrong.
+        cells = [mode, *(f"{share:.1%}" if s.files else "-" for share in shares)]
+        cells.append(f"{s.mean_tokens:,.0f}" if s.files else "-")
+        cells += [str(s.files), str(s.failed_runs)]
         lines.append(f"| {' | '.join(cells)} |")
+    if any(s.failed_runs for s in summaries.values()):
+        lines += ["", "Runs that broke off are in no rate, so the rows cover different"]
+        lines[-1] += " files: do not compare them before every run went through."
     return "\n".join(lines)
+
+
+def check_output(parser: argparse.ArgumentParser, path: Path | None) -> None:
+    """
+    Refuse an output file that cannot be written before any run is paid for.
+    """
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a"):
+            pass
+    except OSError as e:
+        parser.error(f"cannot write --output {path}: {e.strerror}")
 
 
 def run_evaluate(arguments: argparse.Namespace, suites: list[Suite]) -> int:
@@ -380,6 +399,7 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     suites = load_suites(parser, arguments)
     if arguments.command == "evaluate":
+        check_output(parser, arguments.output)
         return run_evaluate(arguments, suites)
     try:
         return run_onboard(arguments, suites[0])

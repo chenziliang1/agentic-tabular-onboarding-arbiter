@@ -1,5 +1,6 @@
 {#-
 Included in every agent's prompt when a field it decides is long text.
+Variables: tools.
 -#}
 
 ## Long text
@@ -7,6 +8,8 @@ Included in every agent's prompt when a field it decides is long text.
 Any column parses as text, so for long text fields a parse rate of 100% says
 nothing. The lengths tell sentences from codes and names. What the texts are
 about tells them from each other: who is speaking, when, and about what. Read
-the samples; for more, use `get_column_values` with a higher `max_chars`. Look
-at rows from different parts of the file: a column must hold the same kind of
-text throughout to be mapped.
+the samples. Look at rows from different parts of the file: a column must hold
+the same kind of text throughout to be mapped.
+{% if tools %}
+For more, use `get_column_values` with a higher `max_chars`.
+{% endif %}

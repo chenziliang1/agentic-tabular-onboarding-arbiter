@@ -8,6 +8,7 @@ Entry point: :func:`read_table`, which returns a :class:`RawTable`.
 
 from __future__ import annotations
 
+import re
 import typing as T
 from pathlib import Path
 
@@ -101,14 +102,26 @@ def _read_grid(path: Path, file_format: FileFormat) -> pl.DataFrame:
     )
 
 
+# The end of a value that clip_value has cut.
+_CLIPPED = re.compile(r"… \[(\d+) characters in all\]\Z")
+
+
 def clip_value(text: T.Any, limit: int = MAX_SHOWN_CHARS) -> T.Any:
     """
     A cell value short enough to show to an agent. Text past the limit is cut
     and its full length stated; anything else is returned as it is. Only for
     showing: parsing and counting always use the whole value.
+
+    A value clipped before may be clipped further; it keeps its full length.
     """
     if isinstance(text, str) and len(text) > limit:
-        return f"{text[:limit]}… [{len(text)} characters in all]"
+        length = str(len(text))
+        before = _CLIPPED.search(text)
+        if before is not None:
+            if before.start() <= limit:
+                return text
+            length = before[1]
+        return f"{text[:limit]}… [{length} characters in all]"
     return text
 
 

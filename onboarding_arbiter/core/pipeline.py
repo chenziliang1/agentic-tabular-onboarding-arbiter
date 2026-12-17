@@ -221,8 +221,8 @@ def onboard(
     :raises ValueError: if the arguments contradict each other, or a rule
         between fields or a group of fields in the settings does not fit the
         schema.
-    :raises SubagentsFailedError: if every subagent failed, which means the
-        model cannot be used at all.
+    :raises SubagentsFailedError: if every subagent failed and one broke off,
+        which means the model cannot be used at all.
     :raises FieldDefEnumError: if the Field Def Enum is invalid.
     """
     if (model is None) == (mapping_step is None):
@@ -278,7 +278,7 @@ def onboard(
         )
         result = needs_review_result(raw_table, plan)
     result.context = context
-    result.proposed_plan = outcome.plan
+    result.proposed_plan = outcome.answered_plan or outcome.plan
     result.agent_run = outcome.agent_run
     result.rulings = outcome.rulings
     result.run_dir = outcome.run_dir

@@ -218,6 +218,7 @@ class MappingOutcome(BaseModel):
 
     # fmt: off
     plan: MappingPlan = Field()  #: The plan, before validation.
+    answered_plan: MappingPlan | None = Field(default=None)  #: What the arbiter itself answered, before the gate; None when there was no gate.
     agent_run: AgentRun | None = Field(default=None)  #: Cost and course of the agent run; None for a step without an agent.
     rulings: list[FieldRuling] = Field(default_factory=list)  #: The gate's ruling per field; empty without an arbiter.
     run_dir: Path | None = Field(default=None)  #: The run folder holding every agent's files; None without an arbiter.

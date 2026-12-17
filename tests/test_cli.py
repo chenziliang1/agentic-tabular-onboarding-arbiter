@@ -142,6 +142,27 @@ def test_every_example_loads():
         assert suite.config.validation
 
 
+def test_the_table_shows_runs_that_broke_off(scripted, capsys):
+    arguments = ["evaluate", "--only", "01-clean.tsv", "--model", "bad"]
+    arguments += ["--mode", "values", "--mode", "one_shot"]
+    assert cli.main(arguments) == 1
+    *_, table, note = capsys.readouterr().out.strip().split("\n\n")
+    values, one_shot = table.splitlines()[-2:]
+    assert values.endswith("| 1 | 0 |")
+    assert "0.0%" not in one_shot
+    assert one_shot.endswith("| - | 0 | 1 |")
+    assert "do not compare" in note
+
+
+def test_output_is_checked_before_any_run(scripted, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "run_evaluate", lambda *a: pytest.fail("ran"))
+    (tmp_path / "file").write_text("x")
+    for path in (tmp_path, tmp_path / "file" / "scores.json"):
+        with pytest.raises(SystemExit):
+            cli.main(["evaluate", "--output", str(path)])
+        assert "cannot write --output" in capsys.readouterr().err
+
+
 def test_code_layers_need_no_model(monkeypatch, tmp_path, capsys):
     """The first two layers over all examples, the same every time."""
     monkeypatch.setattr(cli, "parse_model", lambda text: pytest.fail)

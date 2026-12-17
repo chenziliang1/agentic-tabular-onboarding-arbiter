@@ -306,6 +306,16 @@ class FieldWriter:
             write_text(path, content)
         return {"written": f"notes/{filename}", "characters": len(content)}
 
+    def read_notes(self) -> dict[str, str]:
+        """
+        The notes written so far, by file name.
+        """
+        with self._lock:
+            return {
+                path.name: path.read_text(encoding="utf-8")
+                for path in sorted((self.folder / "notes").glob("*.md"))
+            }
+
     def finish(
         self,
         findings: list[tuple[FieldAnalysis, FieldEvidence]],

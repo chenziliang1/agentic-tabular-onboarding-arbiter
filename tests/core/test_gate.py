@@ -249,6 +249,59 @@ class TestReallocation:
         assert rulings["order_date"] == "settled_by_elimination"
 
 
+class TestGroupedFields:
+    """
+    One subagent studied both fields, so it knew what it gave to the other when
+    it stated its doubt. Its two answers cannot vouch for each other.
+    """
+
+    def rule(self, table, order_date, ship_date, plan):
+        fields = make_fields(order_id_spec(), order_date_spec(), ship_date_spec())
+        reports = {"order_date": order_date, "ship_date": ship_date}
+        analyses = {
+            name: FieldAnalysis(
+                field_name=name, group="dates", status="ok", report=report
+            )
+            for name, report in reports.items()
+        }
+        analyses["order_id"] = FieldAnalysis(
+            field_name="order_id", status="ok", report=said("ID")
+        )
+        mappings = [mapping(n, c) for n, c in {"order_id": "ID", **plan}.items()]
+        _, rulings = apply_gate(
+            fields, table, MappingPlan(mappings=mappings), analyses, set()
+        )
+        return {r.field_name: r.outcome for r in rulings if r.field_name in reports}
+
+    @pytest.mark.parametrize(
+        "report",
+        [
+            said("Placed", "ambiguous", rivals=["Placed", "Sent"]),
+            said("Placed", confidence=0.4, fits={"Sent": "possible"}),
+            said("Sent", fits={"Placed": "possible"}),
+        ],
+        ids=["ambiguous", "low confidence", "sure of one column for both"],
+    )
+    def test_its_own_doubt_is_not_settled(self, table, report):
+        plan = {"order_date": "Placed", "ship_date": "Sent"}
+        assert self.rule(table, report, said("Sent"), plan) == {
+            "order_date": "escalated",
+            "ship_date": "agreed",
+        }
+
+    def test_code_may_still_settle_it(self, tmp_path):
+        table = write_table(
+            tmp_path, "ID\tOrder Date\tSent\nA1\t2026-10-01\t2026-10-02\n"
+        )
+        rulings = self.rule(
+            table,
+            said("Order Date"),
+            said("Sent", "ambiguous", rivals=["Sent", "Order Date"]),
+            {"order_date": "Order Date", "ship_date": "Sent"},
+        )
+        assert rulings["ship_date"] == "settled_by_elimination"
+
+
 class TestDoubt:
     def test_ambiguity_is_not_the_arbiters_to_wave_away(self, table):
         unsure = said(None, "ambiguous", rivals=["Placed", "Sent"])

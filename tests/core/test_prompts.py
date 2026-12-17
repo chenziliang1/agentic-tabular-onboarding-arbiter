@@ -9,6 +9,8 @@ import pytest
 
 from onboarding_arbiter.api import onboard
 from onboarding_arbiter.core.baselines import baseline_step
+from onboarding_arbiter.core.field_spec import iter_field_specs
+from onboarding_arbiter.core.templating import TEMPLATES_DIR, render_template
 from onboarding_arbiter.use_cases import distributor_sales, repair_requests
 from tests.agents import decide, fields_of
 from tests.scripted_model import ScriptedModel
@@ -69,10 +71,41 @@ def test_layout(prompts):
 
 def test_long_text_is_explained_where_it_is_decided(prompts):
     fields, texts = prompts
-    del texts["one_shot"]  # it has no tools to look further with
+    assert "get_column_values" not in texts["one_shot"]  # it has no tools
     for names, text in texts.items():
         decided = (
             names if isinstance(names, tuple) and names else [f.name for f in fields]
         )
         wanted = any(fields[name].value.is_long_text for name in decided)
         assert ("## Long text" in text) == wanted, names
+
+
+@pytest.mark.parametrize(
+    "name", ["system_prompt", "field_system_prompt", "arbiter_system_prompt"]
+)
+def test_a_copied_template_still_finds_its_parts(name, tmp_path):
+    copy = tmp_path / "mine.md.jinja"
+    copy.write_text((TEMPLATES_DIR / f"{name}.md.jinja").read_text())
+    specs = list(iter_field_specs(repair_requests.RepairFields))
+    text = render_template(
+        copy,
+        group=None,
+        groups={},
+        spec=specs[0],
+        specs=specs,
+        other_specs=[],
+        tools=[],
+        table_name="raw",
+        row_no_column="_row_no",
+        context_fields="",
+        context_doc="",
+        thresholds={spec.field_name: 0.7 for spec in specs},
+        review_threshold=0.7,
+        max_candidates=7,
+        max_tied=8,
+        max_partial=3,
+        allow_column_reuse=False,
+        cross_field_notes=[],
+        extra_instructions=[],
+    )
+    assert "## Long text" in text

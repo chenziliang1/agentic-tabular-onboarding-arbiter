@@ -12,6 +12,7 @@ from onboarding_arbiter.core.evaluation import (
 )
 from onboarding_arbiter.core.executor import OnboardingResult
 from onboarding_arbiter.core.mapping_plan import AgentRun, MappingIssue, MappingPlan
+from onboarding_arbiter.core.plan_validation import ValidationConfig
 from tests.fixtures import make_fields, mapping, plan_of
 
 #: order_id and quantity are required, note is optional.
@@ -163,3 +164,48 @@ def test_errors_caught_by_the_checks_show_in_the_proposed_plan():
     summary = summarize_scores([score])
     assert summary.proposed_silent_error_rate == pytest.approx(1 / 3)
     assert summary.silent_error_rate == 0.0
+
+
+REPEATED = GoldenCase(
+    path=Path("data/04-repeated.tsv"),
+    sources={"order_id": "ID", "quantity": "Qty", "note": None},
+    expected_status="needs_review",
+    expected_issue_kinds=["duplicate_identifier"],
+)
+
+
+@pytest.mark.parametrize(
+    "kind, candidates, case, correct",
+    [
+        ("duplicate_identifier", ["ID"], REPEATED, 3),
+        ("duplicate_identifier", ["Other"], REPEATED, 2),
+        ("duplicate_identifier", ["ID", "Other"], REPEATED, 2),
+        ("ambiguous", ["ID"], REPEATED, 2),
+        ("duplicate_identifier", ["ID"], CLEAN, 2),  # there are none in this file
+    ],
+)
+def test_a_fact_about_the_right_column_is_the_right_column(
+    kind, candidates, case, correct
+):
+    """Prompts ask to report repeated identifiers as an issue, without a mapping."""
+    plan = plan_of(quantity="Qty", note=None)
+    issue = MappingIssue(
+        field_name="order_id", kind=kind, candidates=candidates, message="m"
+    )
+    plan = plan.model_copy(update={"issues": [issue]})
+    score = score_case(FIELDS, case, result_of(plan, "needs_review"))
+    assert (score.correct_fields, score.silent_errors) == (correct, [])
+
+
+def test_low_confidence_is_a_question_before_the_checks_too():
+    """The arbiter's gate and plan validation apply the same threshold."""
+    plan = plan_of(quantity="Qty", note=None)
+    unsure = mapping("order_id", "Other", confidence=0.3)
+    plan = plan.model_copy(update={"mappings": [*plan.mappings, unsure]})
+    issue = MappingIssue(field_name="order_id", kind="other", message="m")
+    result = result_of(plan.model_copy(update={"issues": [issue]}), "needs_review")
+    result.proposed_plan = plan
+    assert score_case(FIELDS, CLEAN, result).proposed_silent_errors == []
+    strict = ValidationConfig(review_threshold=0.2)
+    score = score_case(FIELDS, CLEAN, result, strict)
+    assert score.proposed_silent_errors == ["order_id"]
