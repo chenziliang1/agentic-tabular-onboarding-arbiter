@@ -379,6 +379,10 @@ def show_result(
     )
     written.append(save_plan(result, plan_path))
     print(f"status: {result.status}")
+    if result.quarantine_df is not None and result.quarantine_df.height:
+        loaded = 0 if result.typed_df is None else result.typed_df.height
+        aside = result.quarantine_df.height
+        print(f"rows: {loaded} loaded, {aside} set aside")
     for mapping in result.plan.mappings:
         print(f"  {mapping.field_name} <- {mapping.source_column or '(none)'}")
     for issue, decision in result.plan.settled_lines():

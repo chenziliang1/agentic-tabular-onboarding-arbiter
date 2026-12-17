@@ -67,9 +67,9 @@ class Finding(BaseModel):
 
 class OnboardingResult(BaseModel):
     """
-    The final output of one onboarding run. The three result tables and the
-    quarantine table exist only when the status is success or partial. Reports
-    call quarantined rows "set aside".
+    The final output of one onboarding run. The three result tables exist only
+    when the status is success or partial, the quarantine table also when it is
+    failed because no row was left. Reports call quarantined rows "set aside".
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -276,6 +276,18 @@ class _Run:
                 findings=self.findings,
             )
         kept = [i for i in range(len(self.row_nos)) if self.live(i)]
+        if not kept:
+            self.findings.append(
+                Finding(
+                    severity="error",
+                    kind="other",
+                    affected_count=len(self.row_nos),
+                    action_taken="run failed",
+                    message="not one row could be loaded"
+                    if self.row_nos
+                    else "the file has no rows below its header",
+                )
+            )
         kept_row_nos = [self.row_nos[i] for i in kept]
         mapped = {ROW_NO_COLUMN: pl.Series(ROW_NO_COLUMN, kept_row_nos, dtype=pl.Int64)}
         normalized = dict(mapped)
@@ -298,6 +310,14 @@ class _Run:
         quarantine_df = self.raw_table.df.filter(
             pl.col(ROW_NO_COLUMN).is_in(quarantined_row_nos)
         ).with_columns(pl.Series(REASON_COLUMN, reasons, dtype=pl.String))
+        if not kept:
+            return OnboardingResult(
+                status="failed",
+                source_path=self.raw_table.source_path,
+                plan=self.plan,
+                quarantine_df=quarantine_df,
+                findings=self.findings,
+            )
         has_warning = any(finding.severity == "warning" for finding in self.findings)
         status: Status = "success"
         if quarantined or has_warning:

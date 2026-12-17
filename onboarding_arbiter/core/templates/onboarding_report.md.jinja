@@ -139,7 +139,14 @@ The run failed; nothing was loaded.
 {% endif %}
 
 {% endfor %}
-{% elif result.status == "partial" and set_aside %}
+{% else %}
+{% if result.status == "failed" %}
+## Why it failed
+
+{{ findings_table(result.findings | selectattr("severity", "equalto", "error") | list, last="explanation") }}
+
+{% endif %}
+{% if set_aside %}
 ## What was set aside
 
 {{ findings_table(set_aside) }}
@@ -150,11 +157,7 @@ The run failed; nothing was loaded.
 {{ sample(quarantine) }}
 
 {% endif %}
-{% elif result.status == "failed" %}
-## Why it failed
-
-{{ findings_table(result.findings | selectattr("severity", "equalto", "error") | list, last="explanation") }}
-
+{% endif %}
 {% endif %}
 {% if result.plan.settled %}
 ## Settled by a person

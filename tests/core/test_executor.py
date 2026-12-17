@@ -16,6 +16,7 @@ from onboarding_arbiter.core.field_spec import Policy
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
 from onboarding_arbiter.core.parsers import DatetimeParser
 from onboarding_arbiter.core.read_table import RawTable
+from onboarding_arbiter.core.report import render_report
 from tests.fixtures import (
     make_fields as _make_fields,
 )
@@ -219,3 +220,25 @@ def test_needs_review_result(tmp_path):
     assert result.source_path == table.source_path
     assert result.typed_df is None
     assert len(result.findings) == 1
+
+
+class TestNothingLoaded:
+    """A result without a row is no success, not even in part."""
+
+    def test_every_row_set_aside(self, tmp_path):
+        table = write_table(tmp_path, "ID\tQty\tMemo\nA1\tbad\tx\nA2\t\ty\n")
+        result = execute(make_fields(), table, make_plan())
+        assert result.status == "failed"
+        assert result.typed_df is None
+        assert result.quarantine_df.height == 2
+        assert [f.message for f in result.findings if f.severity == "error"] == [
+            "not one row could be loaded"
+        ]
+        report = render_report(result)
+        assert "## Why it failed" in report and "## What was set aside" in report
+
+    def test_only_a_header(self, tmp_path):
+        table = write_table(tmp_path, "ID\tQty\tMemo\n")
+        result = execute(make_fields(), table, make_plan())
+        assert result.status == "failed"
+        assert "no rows below its header" in result.findings[0].message

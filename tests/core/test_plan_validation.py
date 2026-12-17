@@ -360,9 +360,12 @@ class TestRejectedColumnCheck:
         assert validate(zero, half_bad, plan).is_resolved
 
     def test_empty_column_is_not_rejected(self, tmp_path):
+        """It has no bad values; see TestEmptyRequiredColumn."""
         raw_table = write_table(tmp_path, "ID\tQty\tQuantity\nA1\t1\t\nA2\t2\t\n")
         plan = plan_of(order_id="ID", quantity="Quantity", note=None)
-        assert validate(FIELDS, raw_table, plan).is_resolved
+        assert kinds(validate(FIELDS, raw_table, plan)) == [
+            ("quantity", "no_candidate")
+        ]
 
 
 class TestAttachIssueEvidence:
@@ -833,3 +836,40 @@ class TestFieldSizes:
         config = ValidationConfig(field_sizes=[FieldSizes(smallest_first=names)])
         with pytest.raises(ValueError, match=re.escape(error)):
             check_field_relations(self.FIELDS, config)
+
+
+class TestEmptyRequiredColumn:
+    """A column that holds nothing is as bad as none."""
+
+    def check(self, tmp_path, filled, n_rows=10, confirmed=False, **config):
+        rows = [f"A{i}\t{i if i < filled else ''}" for i in range(n_rows)]
+        table = write_table(tmp_path, "ID\tQty\n" + "\n".join(rows) + "\n")
+        plan = plan_of(order_id="ID", quantity="Qty", note=None)
+        for m in plan.mappings:
+            m.confirmed = confirmed
+        return validate(FIELDS, table, plan, ValidationConfig(**config))
+
+    @pytest.mark.parametrize("confirmed", [False, True])
+    def test_nothing_in_it(self, tmp_path, confirmed):
+        plan = self.check(tmp_path, 0, confirmed=confirmed)
+        assert kinds(plan) == [("quantity", "no_candidate")]
+        assert "`Qty` is empty in every row" in plan.issues[0].message
+
+    def test_hardly_anything_in_it(self, tmp_path):
+        plan = self.check(tmp_path, 4)
+        assert kinds(plan) == [("quantity", "bad_values")]
+        assert "only 4 of 10 rows" in plan.issues[0].message
+
+    def test_a_person_may_accept_gaps(self, tmp_path):
+        plan = self.check(tmp_path, 4, confirmed=True)
+        assert plan.is_resolved
+        assert [issue.kind for issue in plan.settled] == ["bad_values"]
+
+    def test_gaps_up_to_a_limit(self, tmp_path):
+        assert self.check(tmp_path, 5).is_resolved
+        assert self.check(tmp_path, 1, min_filled_rate=0.1).is_resolved
+
+    def test_an_optional_field_may_be_empty(self, tmp_path):
+        table = write_table(tmp_path, "ID\tQty\tMemo\nA1\t1\t\nA2\t2\t\n")
+        plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
+        assert validate(FIELDS, table, plan).is_resolved

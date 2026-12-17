@@ -98,6 +98,7 @@ class ValidationConfig(BaseModel):
     field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
     field_sums: list[FieldSum] = Field(default_factory=list)  #: Fields that add up to another field. One row that does not add up needs review.
     field_sizes: list[FieldSizes] = Field(default_factory=list)  #: Number fields whose sizes never decrease along a row, ignoring the sign. One row that breaks this needs review.
+    min_filled_rate: float = Field(default=0.5, ge=0.0, le=1.0)  #: A required field whose column has a value in a smaller share of the rows needs review. A column without any value is none at all, whatever this says.
     review_rejected_columns: bool = Field(default=True)  #: Turn a mapping into an issue when it uses a column below the field's minimum parse rate, or ignores such a column that has the field's exact name.
     # fmt: on
 
@@ -695,6 +696,43 @@ def _check_rejected_columns(
     return None
 
 
+def _check_empty_column(
+    mapping: ColumnMapping,
+    spec: FieldSpec,
+    raw_table: RawTable,
+    validation_config: ValidationConfig,
+) -> MappingIssue | None:
+    """
+    An issue when the column of a required field holds nothing (no_candidate)
+    or hardly anything (bad_values): the information is missing all the same.
+    """
+    column = mapping.source_column
+    if not spec.required or column not in raw_table.columns or not raw_table.n_rows:
+        return None
+    values = raw_table.df[column].to_list()
+    filled = sum(not spec.parser.parse(raw).is_null for raw in values)
+    if filled == 0:
+        return MappingIssue(
+            field_name=spec.field_name,
+            kind="no_candidate",
+            candidates=[column],
+            message=f"required field {spec.field_name} has no values: `{column}` is empty in every row",
+            suggestion=f"fill in {column!r}, or add the column that holds {spec.display_name}",
+        )
+    if filled / len(values) < validation_config.min_filled_rate:
+        return MappingIssue(
+            field_name=spec.field_name,
+            kind="bad_values",
+            candidates=[column],
+            message=(
+                f"required field {spec.field_name} is mostly missing: `{column}` has a value "
+                f"in only {filled} of {len(values)} rows"
+            ),
+            suggestion=f"fill in {column!r} where {spec.display_name} is known, or say which column holds it",
+        )
+    return None
+
+
 def validate_plan(
     field_def_enum: type[enum.Enum],
     raw_table: RawTable,
@@ -712,14 +750,14 @@ def validate_plan(
     - structure: every field mapped exactly once or in an issue, every named
       column and field exists;
     - column reuse, unless ``allow_column_reuse``;
-    - per mapping: a required field without a column; confidence below the
-      field's review threshold; then a rejected column (``review_rejected_columns``),
+    - per mapping: a required field without a column, or with an empty one;
+      confidence below the field's review threshold; then a rejected column (``review_rejected_columns``),
       or else a tie with another column (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
     - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
     What code only doubts goes to ``settled`` instead when a person confirmed
-    the mapping: a rejected column or a tie. So do broken rules between fields
+    the mapping: a column that is mostly empty, a rejected column, or a tie. So do broken rules between fields
     that were all confirmed, if the person has seen them: then the plan comes
     with them in ``settled``. The other problems stay issues.
 
@@ -753,6 +791,10 @@ def validate_plan(
                 )
             )
         doubts = settled if mapping.confirmed else new_issues
+        empty = _check_empty_column(mapping, spec, raw_table, validation_config)
+        if empty is not None:
+            (new_issues if empty.kind == "no_candidate" else doubts).append(empty)
+            continue
         threshold = validation_config.review_threshold_for(spec)
         if mapping.source_column is not None and mapping.confidence < threshold:
             new_issues.append(
