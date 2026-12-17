@@ -6,7 +6,7 @@ asks what only they can answer.
 
 It is a draft for a person to read before it goes out. It holds values of the
 file, but nothing of how the agents worked; an agent's words appear only where
-it reported values that mean something else.
+it said what to do about values that mean something else.
 
 Entry point: :func:`render_sender_note`.
 """
@@ -35,6 +35,13 @@ REASON_WORDS = {
     "parse_failure": "the value cannot be read",
     "null_value": "the value is missing",
     "duplicate_value": "the value is repeated, but must be unique",
+}
+#: What is wrong with a column when only an agent said so, whose own words may
+#: need knowledge of this project.
+DOUBT_WORDS = {
+    "bad_values": "many of its values do not seem to fit",
+    "unclear_values": "its values may be in another unit or currency than we need, or mean something else",
+    "duplicate_identifier": REASON_WORDS["duplicate_value"],
 }
 
 
@@ -75,13 +82,16 @@ class SenderNote(BaseModel):
 
     # fmt: off
     missing: list[NoteItem] = Field(default_factory=list)  #: Required fields without a column, or with an empty one.
-    questions: list[NoteItem] = Field(default_factory=list)  #: Fields that more than one column could hold.
+    questions: list[NoteItem] = Field(default_factory=list)  #: Fields that more than one column could hold, and the other way round.
     values: list[NoteItem] = Field(default_factory=list)  #: Columns whose values cannot be used as they are.
     rows: list[NoteItem] = Field(default_factory=list)  #: Single rows that were not loaded, or values left out.
+    kept: list[NoteItem] = Field(default_factory=list)  #: Values that were loaded although something is wrong with them.
     # fmt: on
 
 
-def _field_of(specs: dict[str, FieldSpec], name: str | None) -> NoteField | None:
+def _field_of(
+    specs: dict[str, FieldSpec], name: str | None, how_to_write: dict[str, str]
+) -> NoteField | None:
     if name is None:
         return None
     if name not in specs:
@@ -91,17 +101,18 @@ def _field_of(specs: dict[str, FieldSpec], name: str | None) -> NoteField | None
         label=spec.display_name,
         description=spec.description,
         required=spec.required,
-        how=spec.parser.in_words(),
+        how=how_to_write.get(name) or spec.parser.in_words(),
         examples=list(spec.examples[:MAX_SENDER_EXAMPLES]),
     )
 
 
-def _add_issue(
-    note: SenderNote, issue: MappingIssue, specs: dict[str, FieldSpec]
-) -> None:
-    item = NoteItem(field=_field_of(specs, issue.field_name), columns=issue.candidates)
+def _add_issue(note: SenderNote, issue: MappingIssue, field: NoteField | None) -> None:
+    problem = issue.sender_text.rstrip(".")
+    item = NoteItem(field=field, columns=issue.candidates, problem=problem)
     evidence = issue.evidence
     if issue.kind == "no_candidate":
+        if not problem:
+            item.columns = []  # at most one that an agent looked at in vain
         note.missing.append(item)
     elif issue.kind == "ambiguous" or (
         # One column has the name and another the values.
@@ -116,6 +127,9 @@ def _add_issue(
         item.examples = list(repeated)[:MAX_SENDER_EXAMPLES]
         note.values.append(item)
     elif issue.kind == "bad_values" and evidence is not None and evidence.failed_rows:
+        if problem:
+            note.values.append(item)
+            item = item.model_copy()
         item.problem = REASON_WORDS["parse_failure"]
         item.n_rows = len(evidence.failed_rows)
         item.row_nos = evidence.failed_rows[:MAX_SENDER_ROW_NOS]
@@ -126,20 +140,23 @@ def _add_issue(
             for value in column.failed_examples
         ]
         note.values.append(item)
-    elif issue.kind not in ("other", "invalid_plan"):
-        item.problem = issue.message.strip().rstrip(".")
+    elif problem:
+        note.values.append(item)
+    elif issue.kind in DOUBT_WORDS:
+        item.problem = DOUBT_WORDS[issue.kind]
         item.advice = issue.suggestion
         note.values.append(item)
 
 
-def _add_finding(
-    note: SenderNote, finding: Finding, specs: dict[str, FieldSpec]
-) -> None:
+def _add_finding(note: SenderNote, finding: Finding, field: NoteField | None) -> None:
     if finding.kind not in REASON_WORDS or finding.field_name is None:
         return
-    note.rows.append(
+    # Nothing is left of a value that cannot be read, even when its row was loaded.
+    kept = finding.severity == "warning" and not finding.rows_quarantined
+    kept = kept and finding.kind != "parse_failure"
+    (note.kept if kept else note.rows).append(
         NoteItem(
-            field=_field_of(specs, finding.field_name),
+            field=field,
             columns=[finding.source_column] if finding.source_column else [],
             problem=REASON_WORDS[finding.kind],
             n_rows=finding.affected_count,
@@ -156,10 +173,19 @@ def make_sender_note(result: OnboardingResult) -> SenderNote:
     """
     specs = {spec.field_name: spec for spec in result.fields}
     note = SenderNote()
+    explained = {
+        (issue.field_name, issue.kind)
+        for issue in result.plan.issues
+        if issue.sender_text
+    }
     for issue in result.plan.issues:
-        _add_issue(note, issue, specs)
+        # What an agent doubts and code explains is one point, not two.
+        if issue.sender_text or (issue.field_name, issue.kind) not in explained:
+            field = _field_of(specs, issue.field_name, result.how_to_write)
+            _add_issue(note, issue, field)
     for finding in result.findings:
-        _add_finding(note, finding, specs)
+        field = _field_of(specs, finding.field_name, result.how_to_write)
+        _add_finding(note, finding, field)
     return note
 
 
@@ -178,7 +204,7 @@ def render_sender_note(
     :param template_path: defaults to :data:`SENDER_NOTE_TEMPLATE_PATH`.
     """
     note = make_sender_note(result)
-    points = [*note.missing, *note.questions, *note.values, *note.rows]
+    points = [*note.missing, *note.questions, *note.values, *note.rows, *note.kept]
     if result.status == "success" or not (points or result.status == "failed"):
         return None
     loaded = 0 if result.typed_df is None else result.typed_df.height
@@ -189,7 +215,13 @@ def render_sender_note(
         source_name=Path(result.source_path).name,
         status=result.status,
         note=note,
-        errors=[f.message for f in result.findings if f.severity == "error"],
+        columns_in_words=result.columns_in_words,
+        # One about a field is a point of its own below.
+        errors=[
+            f.message
+            for f in result.findings
+            if f.severity == "error" and f.field_name is None
+        ],
         n_loaded=loaded,
         n_rejected=rejected,
         rejected_name=rejected_name,

@@ -80,7 +80,7 @@ python3 -m venv .venv
 除了给自己看的报告, 还会写两个可以发给数据方的文件 (有内容才写):
 
 - `.for-sender.md`: 缺什么字段, 它是什么意思, 怎么写, 举例; 哪些值不能用, 在哪些行; 哪些问题只有数据方能回答. 不提 Agent 的过程. 它是草稿, 里面有源文件的值, 发之前请看一遍, 你自己能回答的问题可以删掉.
-- `.rejected.tsv`: 没有载入的每一行, 原样, 最后一列写明原因.
+- `.rejected.csv`: 没有载入的每一行, 原样, 最后一列写明原因. 改好后可以直接当新文件载入.
 
 ## 样例
 
@@ -204,7 +204,7 @@ runs/<时间>-<文件名>-<随机后缀>/
 ├── arbitration/        briefing.md  decision.json  decision.md  tool_calls.jsonl  run.json  final_plan.json
 ├── context/            schema.md  mapping_context.json
 ├── <文件名>-onboarded-<时间>    .report.md (报告)  .plan.json (给 confirm 用)  .tsv (结果, 载入后才有)
-│                                .for-sender.md, .rejected.tsv (给数据方, 有内容才有)
+│                                .for-sender.md, .rejected.csv (给数据方, 有内容才有)
 └── manifest.json
 ```
 

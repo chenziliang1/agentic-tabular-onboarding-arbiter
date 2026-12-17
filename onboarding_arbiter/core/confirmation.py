@@ -84,8 +84,9 @@ def apply_answers(
 ) -> MappingPlan:
     """
     The saved plan with a person's answers in it. Issues of the answered fields
-    are settled. Those that name no field are left out where validation finds
-    them again, and stay open otherwise until every field is answered.
+    are settled. Of those that name no field, the ones that validation finds
+    again count as seen once an answer is about one of their columns; the others
+    stay open until every field is answered.
 
     :param columns: field to its column, None for a field without one.
     :param accepted: fields whose column in the plan is right.
@@ -120,10 +121,12 @@ def apply_answers(
     }
     kept = {m.field_name: m for m in saved.plan.mappings} | decided
     mappings = [kept[name] for name in saved.field_names if name in kept]
+    before = {m.field_name: m.source_column for m in saved.plan.mappings}
+    touched = {before.get(name) for name in answers} | {*answers.values()}
     issues, settled = [], []
     for issue in saved.plan.issues:
         if issue.field_name is None:
-            if rechecked(issue):
+            if rechecked(issue) and touched & {*issue.candidates}:
                 settled.append(issue)  # seen, which counts if it is still there
         elif issue.field_name not in answers:
             # One for a field that does not exist could never be answered.

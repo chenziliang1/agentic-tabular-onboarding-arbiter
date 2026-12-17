@@ -80,6 +80,7 @@ class RawTable(BaseModel):
     df: pl.DataFrame = Field()  #: The row number column plus every source column, all strings.
     columns: list[str] = Field()  #: Source column names, without the row number column.
     renamed_columns: dict[str, str] = Field(default_factory=dict)  #: New name to original name, for renamed duplicates.
+    unnamed_columns: list[str] = Field(default_factory=list)  #: Columns with an empty header, which are named after their position.
     number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file that hold number cells only: no text, so nothing about how numbers are written.
     # fmt: on
 
@@ -89,6 +90,18 @@ class RawTable(BaseModel):
         Number of data rows, excluding the header.
         """
         return self.df.height
+
+    def in_words(self, column: str) -> str:
+        """
+        How to point out a column to the people who made the file, who do not
+        know the names given here to repeated and empty headers.
+        """
+        position = self.columns.index(column) + 1
+        if column in self.unnamed_columns:
+            return f"column {position}, which has no name"
+        if column in self.renamed_columns:
+            return f"`{self.renamed_columns[column]}` (column {position})"
+        return f"`{column}`"
 
 
 def detect_file_format(path: Path) -> FileFormat:
@@ -292,21 +305,25 @@ def clip_value(text: T.Any, limit: int = MAX_SHOWN_CHARS) -> T.Any:
     return text
 
 
-def _clean_header(raw_names: list[str | None]) -> tuple[list[str], dict[str, str]]:
+def _clean_header(
+    raw_names: list[str | None],
+) -> tuple[list[str], dict[str, str], list[str]]:
     """
     Strip each header name, name blank headers by position, and suffix repeated
     names with ``__2``, ``__3``. The row number column name counts as taken.
 
     Names that differ only in letter case count as repeated, because the SQL
     workspace cannot hold both.
+
+    :returns: the names, the original of each renamed one, and those of blank headers.
     """
     names: list[str] = []
+    unnamed: list[str] = []
     renamed: dict[str, str] = {}
     taken = {ROW_NO_COLUMN.lower()}
     for index, raw_name in enumerate(raw_names, start=1):
-        base = (raw_name or "").replace("\x00", "").strip()
-        if base == "":
-            base = f"column_{index}"
+        header = (raw_name or "").replace("\x00", "").strip()
+        base = header or f"column_{index}"
         name = base
         counter = 1
         while name.lower() in taken:
@@ -316,7 +333,9 @@ def _clean_header(raw_names: list[str | None]) -> tuple[list[str], dict[str, str
             renamed[name] = base
         taken.add(name.lower())
         names.append(name)
-    return names, renamed
+        if not header:
+            unnamed.append(name)
+    return names, renamed, unnamed
 
 
 def read_table(
@@ -359,7 +378,7 @@ def read_table(
             f"{path.name!r} has {grid.width} columns; at most {MAX_COLUMNS} are supported"
         )
     header = grid.row(0)
-    columns, renamed = _clean_header(list(header))
+    columns, renamed, unnamed = _clean_header(list(header))
     body = grid.slice(1)
     body.columns = columns
     numbers = []
@@ -373,5 +392,6 @@ def read_table(
         df=df,
         columns=columns,
         renamed_columns=renamed,
+        unnamed_columns=unnamed,
         number_columns=numbers,
     )

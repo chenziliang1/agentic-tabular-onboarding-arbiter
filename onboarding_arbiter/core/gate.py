@@ -379,6 +379,9 @@ class _Gate:
                 same and stance.kind in CHECKABLE_KINDS
             ):
                 kind = stance.kind
+                if kind == "unclear_values":
+                    # A new name would only hide what the header says.
+                    suggestion = self._suggest_units(name, candidates)
                 suggestion = report.suggestion or suggestion
             elif not candidates:
                 kind = "other"
@@ -388,6 +391,14 @@ class _Gate:
             candidates=candidates,
             message=" ".join(parts),
             suggestion=suggestion,
+        )
+
+    def _suggest_units(self, name: str, candidates: list[str]) -> str:
+        spec = self.specs[name]
+        columns = " and ".join(f"`{column}`" for column in candidates)
+        return (
+            f"Say what the values of {columns or 'the column'} are in. If that is not what "
+            f"{spec.display_name} is kept in ({spec.parser.in_words()}), convert them."
         )
 
     def _suggest(self, name: str, candidates: list[str], decided: str | None) -> str:

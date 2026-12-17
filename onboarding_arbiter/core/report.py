@@ -12,6 +12,7 @@ only), with paths from :func:`make_report_paths`.
 
 from __future__ import annotations
 
+import csv
 import datetime
 import re
 import typing as T
@@ -21,7 +22,7 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from .executor import REASON_COLUMN, OnboardingResult
-from .read_table import clip_value
+from .read_table import ROW_NO_COLUMN, clip_value
 from .sender_note import render_sender_note, words_for_reasons
 from .templating import TEMPLATES_DIR, render_template
 
@@ -37,7 +38,7 @@ DEFAULT_REPORT_NAME = "{stem}-{slug}.report.md"
 DEFAULT_NORMALIZED_NAME = "{stem}-{slug}.tsv"
 #: Default file names for the sender: the note, and the rejected rows.
 DEFAULT_SENDER_NOTE_NAME = "{stem}-{slug}.for-sender.md"
-DEFAULT_REJECTED_NAME = "{stem}-{slug}.rejected.tsv"
+DEFAULT_REJECTED_NAME = "{stem}-{slug}.rejected.csv"
 #: Prefix of :func:`default_slug`; generated files can be git-ignored by it.
 SLUG_PREFIX = "onboarded"
 
@@ -287,6 +288,29 @@ def render_report(
     )
 
 
+def _write_rejected(result: OnboardingResult, path: Path) -> None:
+    """
+    The rejected rows under the headers they came with, which may repeat. As a
+    CSV file that says its encoding: cells may hold quotes and line breaks, and
+    the people who correct it are likely to open it in Excel.
+    """
+    rows = result.quarantine_df
+    labels = {spec.field_name: spec.display_name for spec in result.fields}
+    reason_at = rows.columns.index(REASON_COLUMN)
+    header = [
+        {ROW_NO_COLUMN: "Row", REASON_COLUMN: "Reason"}.get(column)
+        or result.original_headers.get(column, column)
+        for column in rows.columns
+    ]
+    with path.open("w", encoding="utf-8-sig", newline="") as file:
+        writer = csv.writer(file)
+        writer.writerow(header)
+        for row in rows.iter_rows():
+            cells = ["" if cell is None else cell for cell in row]
+            cells[reason_at] = words_for_reasons(cells[reason_at], labels)
+            writer.writerow(cells)
+
+
 def write_report(
     result: OnboardingResult,
     paths: ReportPaths,
@@ -318,13 +342,7 @@ def write_report(
     rejected = None
     if paths.rejected is not None and result.quarantine_df is not None:
         if result.quarantine_df.height:
-            labels = {spec.field_name: spec.display_name for spec in result.fields}
-            reasons = [
-                words_for_reasons(reason, labels)
-                for reason in result.quarantine_df[REASON_COLUMN]
-            ]
-            rows = result.quarantine_df.with_columns(pl.Series(REASON_COLUMN, reasons))
-            rows.write_csv(paths.rejected, separator="\t", null_value="")
+            _write_rejected(result, paths.rejected)
             rejected = paths.rejected
             written.append(rejected)
     if paths.sender_note is not None:

@@ -78,6 +78,9 @@ class MappingIssue(BaseModel):
     suggestion: str = Field(default="")  #: What the data provider should change.
     confidence: float | None = Field(default=None)  #: How sure an agent that raised it was; None when code did.
     evidence: IssueEvidence | None = Field(default=None)  #: Facts from the data, attached by code after validation.
+    sender_text: str = Field(default="")  #: The problem and what to do, for the people who sent the file: code writes it, without names from the schema.
+    topic: str = Field(default="")  #: What code asks about, when the same question can come back with other columns. A person who answered it once has answered it.
+    final: bool = Field(default=False)  #: A person has confirmed that the file lacks this required field, so no answer is left to give.
     # fmt: on
 
 
@@ -107,12 +110,7 @@ class MappingPlan(BaseModel):
         Required fields that the file does not have, as a person confirmed. No
         further answer can help; the sender has to add them.
         """
-        confirmed = {m.field_name for m in self.mappings if m.confirmed}
-        return [
-            issue.field_name
-            for issue in self.issues
-            if issue.kind == "no_candidate" and issue.field_name in confirmed
-        ]
+        return [issue.field_name for issue in self.issues if issue.final]
 
     def settled_lines(self) -> list[tuple[MappingIssue, str]]:
         """

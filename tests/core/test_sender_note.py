@@ -70,12 +70,12 @@ def test_every_rejected_row_is_written(run):
     result, note, paths = run("\n".join(rows) + "\n")
     assert result.status == "partial"
     assert note.startswith("# About your file `sales.tsv`\n\nWe loaded 150 of 181 rows")
-    assert "All 31 rows that were not loaded are in `sales-t.rejected.tsv`" in note
+    assert "All 31 rows that were not loaded are in `sales-t.rejected.csv`" in note
     assert "- Values found: `six`" in note
     assert "171 and 10 more" in note
-    rejected = pl.read_csv(paths.rejected, separator="\t", infer_schema_length=0)
-    assert rejected["_row_no"].to_list() == [str(n) for n in range(151, 182)]
-    assert rejected["_reason"].to_list()[:2] == [
+    rejected = pl.read_csv(paths.rejected, infer_schema_length=0)
+    assert rejected["Row"].to_list() == [str(n) for n in range(151, 182)]
+    assert rejected["Reason"].to_list()[:2] == [
         "Quantity: the value cannot be read",
         "Quantity: the value is missing",
     ]

@@ -83,6 +83,9 @@ class OnboardingResult(BaseModel):
     source_sha256: str = Field(default="")  #: What the source file held when it was read, set by onboard.
     settings: dict[str, T.Any] = Field(default_factory=dict)  #: The ranking and validation settings as JSON, set by onboard.
     fields: list[FieldSpec] = Field(default_factory=list)  #: The fields of the target schema, set by onboard.
+    columns_in_words: dict[str, str] = Field(default_factory=dict)  #: How to point out a column to the people who made the file, for each one that was given another name; set by onboard.
+    original_headers: dict[str, str] = Field(default_factory=dict)  #: The header in the file of each column that was given another name, set by onboard.
+    how_to_write: dict[str, str] = Field(default_factory=dict)  #: By field, how to write its values in the column it comes from, which may name a unit in its header; set by onboard.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.
     proposed_plan: MappingPlan | None = Field(default=None)  #: The plan as the last agent answered it, before the gate and plan validation; set by onboard.
     mapped_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, raw strings.

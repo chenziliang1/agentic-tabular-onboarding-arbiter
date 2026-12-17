@@ -267,7 +267,15 @@ def _check_structure(
     return issues
 
 
-def _check_reused_columns(plan: MappingPlan) -> list[MappingIssue]:
+def _labels(names: T.Iterable[str], specs: dict[str, FieldSpec]) -> str:
+    return " and ".join(
+        specs[name].display_name if name in specs else name for name in names
+    )
+
+
+def _check_reused_columns(
+    plan: MappingPlan, specs: dict[str, FieldSpec], raw_table: RawTable
+) -> list[MappingIssue]:
     """
     One issue per source column that feeds more than one field.
     """
@@ -284,6 +292,13 @@ def _check_reused_columns(plan: MappingPlan) -> list[MappingIssue]:
                     kind="ambiguous",
                     candidates=[column],
                     message=f"source column {column!r} is used by {', '.join(field_names)}; a column can feed only one field",
+                    sender_text=(
+                        f"We need both {_labels(field_names, specs)}, but found only this column for them. "
+                        "Which of them does it hold, and where is the other?"
+                        if len(field_names) == 2
+                        else f"We need {_labels(field_names, specs)}, but found only this column for all of them. "
+                        "Which of them does it hold, and where are the others?"
+                    ),
                 )
             )
     return issues
@@ -334,6 +349,7 @@ class _MappedField(T.NamedTuple):
 
     name: str
     column: str
+    in_words: str  # the column, for the sender of the file
     values: list[T.Any]
 
     def __str__(self) -> str:
@@ -356,7 +372,8 @@ def _mapped_fields(
             column = mapping.source_column
             parse = spec_for_column(specs[name], raw_table, column).parser.parse
             values = [parse(raw).value for raw in raw_table.df[column].to_list()]
-            fields.append(_MappedField(name, column, values))
+            in_words = raw_table.in_words(column)
+            fields.append(_MappedField(name, column, in_words, values))
     return fields
 
 
@@ -364,6 +381,7 @@ class _Conflict(T.NamedTuple):
     """Rows whose values break a rule, and what is wrong with them."""
 
     text: str
+    sender_text: str
     row_nos: list[int]
 
 
@@ -371,13 +389,14 @@ def _find_conflict(
     raw_table: RawTable,
     fields: list[_MappedField],
     is_broken: T.Callable[..., bool],
-    what: str,
+    what: T.Callable[[T.Callable[[_MappedField], str]], str],
 ) -> _Conflict | None:
     """
     The rows whose values break a rule, or None. Only rows where every field
     has a value are checked.
 
-    :param what: how the fields relate in those rows, such as "a is later than b".
+    :param what: how the fields relate in those rows, such as "a is later than b",
+        given how to name a field.
     """
     broken = []
     checked = 0
@@ -396,10 +415,11 @@ def _find_conflict(
         named += f", and {len(broken) - MAX_NAMED_ROWS} more"
     word = "row" if len(broken) == 1 else "rows"
     text = (
-        f"{what} in {len(broken)} of the {checked} rows "
+        f"{what(str)} in {len(broken)} of the {checked} rows "
         f"where all of them have a value ({word} {named})"
     )
-    return _Conflict(text, broken)
+    sender_text = f"{what(lambda field: field.in_words)} in {word} {named}"
+    return _Conflict(text, sender_text, broken)
 
 
 def _conflict_issue(
@@ -434,6 +454,10 @@ def _conflict_issue(
             "If the columns are right, correct the rows that break the rule."
         ),
         evidence=IssueEvidence(sample_columns=header, sample_rows=rows),
+        sender_text=(
+            f"{'; '.join(conflict.sender_text for conflict in conflicts)}. That should not happen. Please correct "
+            "what is wrong in these rows, or tell us if we have misunderstood what the columns hold."
+        ),
     )
 
 
@@ -478,7 +502,15 @@ def _find_pair_conflicts(
     conflicts = []
     involved: set[str] = set()
     for a, b in itertools.combinations(fields, 2):
-        conflict = _find_conflict(raw_table, [a, b], is_broken, f"{a} is {more} {b}")
+
+        def what(
+            name: T.Callable[[_MappedField], str],
+            a: _MappedField = a,
+            b: _MappedField = b,
+        ) -> str:
+            return f"{name(a)} is {more} {name(b)}"
+
+        conflict = _find_conflict(raw_table, [a, b], is_broken, what)
         if conflict is not None:
             conflicts.append(conflict)
             involved |= {a.name, b.name}
@@ -556,10 +588,13 @@ def _check_field_sum(
         )
 
     *parts, total = fields
-    what = (
-        f"{' plus '.join(map(str, parts))} differs from {total} "
-        f"by more than {field_sum.tolerance:g}"
-    )
+
+    def what(name: T.Callable[[_MappedField], str]) -> str:
+        return (
+            f"{' plus '.join(map(name, parts))} differs from {name(total)} "
+            f"by more than {field_sum.tolerance:g}"
+        )
+
     conflict = _find_conflict(raw_table, fields, is_broken, what)
     if conflict is None:
         return None
@@ -680,7 +715,7 @@ def _check_rejected_columns(
                 f"`{mapping.source_column}` looks like {spec.field_name}, but only {chosen.parse_rate:.0%} of its "
                 f"values parse, below the {min_parse_rate:.0%} this field requires. Values that fail: {examples}."
             ),
-            suggestion=f"Write every {spec.display_name} value as {spec.parser.in_words()}.",
+            suggestion=f"Write every {spec.display_name} value as {_how_to_write(spec, raw_table, source)}.",
         )
     for column in raw_table.columns:
         header = raw_table.renamed_columns.get(column, column)
@@ -702,18 +737,27 @@ def _check_rejected_columns(
                     f"values parse, below the {min_parse_rate:.0%} this field requires. "
                     f"{who}Values that fail: {examples}."
                 ),
-                suggestion=_suggest_for_exact_name(spec, column, source),
+                suggestion=_suggest_for_exact_name(
+                    spec, column, source, _how_to_write(spec, raw_table, column)
+                ),
             )
     return None
 
 
-def _suggest_for_exact_name(spec: FieldSpec, column: str, source: str | None) -> str:
+def _how_to_write(spec: FieldSpec, raw_table: RawTable, column: str) -> str:
+    """In a column whose header names a unit, plain numbers are in that unit."""
+    return spec_for_column(spec, raw_table, column).parser.in_words()
+
+
+def _suggest_for_exact_name(
+    spec: FieldSpec, column: str, source: str | None, how: str
+) -> str:
     """
     What to do about a column that has a field's exact name but not its values.
     With another column in its place, it is more likely misnamed than broken.
     """
     name = spec.display_name
-    values = f"write every value in it as {spec.parser.in_words()}"
+    values = f"write every value in it as {how}"
     if source is not None:
         return (
             f"If `{source}` holds {name}, confirm it, and from now on name it {name!r} and `{column}` "
@@ -754,15 +798,17 @@ def _check_left_out(
         return None
     names = " and ".join(f"`{column}`" for column in fitting)
     plural = len(fitting) > 1
-    reason = mapping.rationale.strip() or "no reason given"
+    who = ""
+    if not mapping.confirmed:
+        reason = mapping.rationale.strip() or "no reason given"
+        who = f" The agent found no column for it ({mapping.confidence:.2f}): {reason}"
     return MappingIssue(
         field_name=spec.field_name,
         kind="ambiguous",
         candidates=fitting,
         message=(
             f"{spec.field_name} would stay empty, although {names} {'have' if plural else 'has'} a name and values "
-            f"that fit it and {'are' if plural else 'is'} not used. The agent found no column for it "
-            f"({mapping.confidence:.2f}): {reason}"
+            f"that fit it and {'are' if plural else 'is'} not used.{who}"
         ),
         suggestion=(
             f"Say whether {names} {'hold' if plural else 'holds'} {spec.display_name}. If not, the file can stay "
@@ -793,6 +839,7 @@ def _check_empty_column(
             candidates=[column],
             message=f"required field {spec.field_name} has no values: `{column}` is empty in every row",
             suggestion=f"fill in {column!r}, or add the column that holds {spec.display_name}",
+            sender_text="The column is there, but it is empty.",
         )
     if filled / len(values) < validation_config.min_filled_rate:
         return MappingIssue(
@@ -804,6 +851,10 @@ def _check_empty_column(
                 f"in only {filled} of {len(values)} rows"
             ),
             suggestion=f"fill in {column!r} where {spec.display_name} is known, or say which column holds it",
+            sender_text=(
+                f"Most of it is missing: only {filled} of {len(values)} rows have a value. Please fill in "
+                "the others, or tell us which column holds it."
+            ),
         )
     return None
 
@@ -830,6 +881,10 @@ def _check_header(
             f"is read ({spec.parser.in_words()}); they would be loaded as they stand"
         ),
         suggestion=f"Convert the values of {column!r} to what {spec.display_name} is kept in, and name the column accordingly.",
+        sender_text=(
+            f"The header says that the numbers are {conflict}, which is not what we need. "
+            "Please convert them and change the header, or tell us if the header is wrong."
+        ),
     )
 
 
@@ -857,17 +912,27 @@ def _check_currency_columns(
     issues = []
     for foreign, columns in amounts.items():
         names = ", ".join(f"{mapped[column]} (`{column}`)" for column in columns)
+        symbols = specs[mapped[columns[0]]].parser.currency_symbols
+        expected = " or ".join(symbols)
+        codes = ", ".join(foreign.currencies)
+        amounts_in_words = " and ".join(map(raw_table.in_words, columns))
         issues.append(
             MappingIssue(
                 field_name=None,
                 kind="unclear_values",
                 candidates=[foreign.column, *columns],
                 message=(
-                    f"`{foreign.column}` says {', '.join(foreign.currencies)} in {foreign.n_rows} of "
+                    f"`{foreign.column}` says {codes} in {foreign.n_rows} of "
                     f"{raw_table.n_rows} rows, which is not the currency of {names}; the amounts "
                     "would be loaded as they stand"
                 ),
-                suggestion="Give every amount in the expected currency, or send the rows in other currencies separately.",
+                suggestion=f"Give every amount in {expected}, or send the rows in other currencies separately.",
+                sender_text=(
+                    f"{raw_table.in_words(foreign.column)} says {codes} in {foreign.n_rows} of {raw_table.n_rows} rows, "
+                    f"but we need the amounts in {amounts_in_words} in {expected}. Please convert them, or tell us if "
+                    "they are in that currency already."
+                ),
+                topic=f"currency: {foreign.column}: {codes}",
             )
         )
     return issues
@@ -909,6 +974,7 @@ def _check_second_readings(
             suggestion = "Write the numbers without a mark for thousands, and say which mark is the decimal one."
         if first.against is not None:
             why = f"`{first.against}` makes sense only the other way"
+        in_words = " and ".join(map(raw_table.in_words, columns))
         issues.append(
             MappingIssue(
                 field_name=names[columns[0]] if len(columns) == 1 else None,
@@ -919,6 +985,11 @@ def _check_second_readings(
                     f"{first.read_as}, but it could be {first.could_be}; {why}"
                 ),
                 suggestion=suggestion,
+                sender_text=(
+                    f"The {kind} in {in_words} can be read in two ways: `{first.raw}` could mean "
+                    f"{first.read_as} or {first.could_be}. Please tell us which is right. {suggestion}"
+                ),
+                topic=f"{kind}: {first.against or ''}",
             )
         )
     return issues
@@ -944,7 +1015,12 @@ def _with_reasons(
                 candidates = list(
                     dict.fromkeys([*issue.candidates, *same[0].candidates])
                 )
-                update = {"message": same[0].message, "candidates": candidates}
+                update = {
+                    "message": same[0].message,
+                    "candidates": candidates,
+                    "topic": same[0].topic,
+                    "sender_text": same[0].sender_text,
+                }
                 if not issue.suggestion.strip():
                     update["suggestion"] = same[0].suggestion
             issue = issue.model_copy(update=update)
@@ -954,12 +1030,15 @@ def _with_reasons(
 
 def rechecked(issue: MappingIssue) -> bool:
     """
-    Whether validation itself finds an issue again, word for word, if it still
-    holds: broken rules between fields, and unclear values in several columns.
+    Whether validation itself finds an issue again if it still holds: broken
+    rules between fields, and what it asks about several columns at once.
     """
-    return issue.kind in CONFLICT_KINDS or (
-        issue.kind == "unclear_values" and issue.field_name is None
-    )
+    return issue.kind in CONFLICT_KINDS or bool(issue.topic)
+
+
+def _question(issue: MappingIssue) -> tuple[str, str]:
+    """What makes two issues the same question to a person."""
+    return issue.kind, issue.topic or issue.message
 
 
 def validate_plan(
@@ -991,7 +1070,9 @@ def validate_plan(
     What code only doubts goes to ``settled`` instead when a person confirmed
     the mapping: a column that is mostly empty, a rejected column, a tie, or an unused one. So do broken rules between fields
     and unclear values, when all fields concerned were confirmed and the person
-    has seen the problem: then the plan comes with it in ``settled``. The other problems stay issues.
+    has seen the problem: then the plan comes with it in ``settled``. The other
+    problems stay issues. A required field that a person confirmed to be missing
+    is marked as final.
 
     :param context: the Mapping Context the plan was made from; the tie check
         reads its shortlists.
@@ -1007,9 +1088,10 @@ def validate_plan(
     specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
     new_issues = _check_structure(plan, list(specs), raw_table.columns)
     settled: list[MappingIssue] = []
+    seen = {_question(issue) for issue in plan.settled}
     asked = {issue.field_name for issue in plan.issues}
     if not validation_config.allow_column_reuse:
-        new_issues.extend(_check_reused_columns(plan))
+        new_issues.extend(_check_reused_columns(plan, specs, raw_table))
     for mapping in plan.mappings:
         spec = specs.get(mapping.field_name)
         if spec is None:
@@ -1021,12 +1103,18 @@ def validate_plan(
                     kind="no_candidate",
                     message=f"required field {spec.field_name} has no source column",
                     suggestion=f"add a column for {spec.display_name}",
+                    final=mapping.confirmed,
                 )
             )
         doubts = settled if mapping.confirmed else new_issues
         empty = _check_empty_column(mapping, spec, raw_table, validation_config)
+        if empty is not None and empty.kind == "no_candidate":
+            # Whoever picked the column may not have known that it is empty.
+            empty.final = mapping.confirmed and _question(empty) in seen
+            new_issues.append(empty)
+            continue
         if empty is not None:
-            (new_issues if empty.kind == "no_candidate" else doubts).append(empty)
+            doubts.append(empty)
             continue
         threshold = validation_config.review_threshold_for(spec)
         if mapping.source_column is not None and mapping.confidence < threshold:
@@ -1076,28 +1164,32 @@ def validate_plan(
     for sizes in validation_config.field_sizes:
         conflicts.append(_check_field_sizes(plan, sizes, specs, raw_table))
     unconfirmed = {m.source_column for m in plan.mappings if not m.confirmed}
-    seen = {(issue.kind, issue.message) for issue in plan.settled}
     for conflict in conflicts:
         if conflict is not None:
             # Two dates mixed up in the answers are a new question.
             decided = not unconfirmed & set(conflict.candidates)
-            known = (conflict.kind, conflict.message) in seen
+            known = _question(conflict) in seen
             (settled if decided and known else new_issues).append(conflict)
     issues = _with_reasons(plan.issues, new_issues)
     reported = {(issue.field_name, issue.kind) for issue in plan.issues}
+    worded = {_question(issue) for issue in issues}
     for issue in new_issues:
-        if issue.field_name is not None and (issue.field_name, issue.kind) in reported:
-            continue
-        issues.append(issue)
+        known = (issue.field_name, issue.kind) in reported
+        if issue.kind == "unclear_values":
+            # An agent's doubt may be another one, and the person has to have seen both.
+            known = _question(issue) in worded
+        if issue.field_name is None or not known:
+            issues.append(issue)
     # What was settled before and is not found again by code, such as a doubt of
     # an agent. A broken rule not found again is not broken any more.
     found = {(issue.field_name, issue.kind) for issue in (*settled, *issues)}
-    settled += [
-        issue
-        for issue in plan.settled
-        if not rechecked(issue)
-        and (issue.field_name is None or (issue.field_name, issue.kind) not in found)
-    ]
+    words = {_question(issue) for issue in (*settled, *issues)}
+    for issue in plan.settled:
+        again = (issue.field_name, issue.kind) in found
+        if issue.kind == "unclear_values":
+            again = _question(issue) in words
+        if not rechecked(issue) and (issue.field_name is None or not again):
+            settled.append(issue)
     return MappingPlan(mappings=list(plan.mappings), issues=issues, settled=settled)
 
 

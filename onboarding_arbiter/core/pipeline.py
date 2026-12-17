@@ -46,6 +46,7 @@ from .executor import OnboardingResult, execute, needs_review_result
 from .field_agent import FieldAgentConfig, check_field_groups, run_field_agents
 from .field_spec import check_field_def_enum, iter_field_specs
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
+from .notation import spec_for_column
 from .parsers import FloatParser
 from .plan_validation import (
     ValidationConfig,
@@ -320,6 +321,19 @@ def onboard(
         result = needs_review_result(raw_table, plan)
     result.read_options = read_options
     result.fields = list(iter_field_specs(field_def_enum))
+    result.original_headers = {
+        **raw_table.renamed_columns,
+        **dict.fromkeys(raw_table.unnamed_columns, ""),
+    }
+    result.columns_in_words = {
+        column: raw_table.in_words(column) for column in result.original_headers
+    }
+    result.how_to_write = {
+        spec.field_name: spec_for_column(spec, raw_table, column).parser.in_words()
+        for spec in result.fields
+        if (mapping := plan.get_mapping(spec.field_name)) is not None
+        and (column := mapping.source_column) in raw_table.columns
+    }
     result.source_sha256 = source_sha256
     result.settings = settings_of(onboarding_config)
     result.context = context

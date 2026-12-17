@@ -1,8 +1,8 @@
 {#-
 Note for the people who sent a file; see sender_note.py.
 
-Variables: source_name, status, note (SenderNote), errors (messages of a failed
-run), n_loaded, n_rejected, rejected_name (file with the rejected rows, or None).
+Variables: source_name, status, note (SenderNote), columns_in_words (by column),
+errors (messages of a failed run), n_loaded, n_rejected, rejected_name (file with the rejected rows, or None).
 Filters: those of the onboarding report. Everything from the file or an agent
 must go through plain, prose, or code.
 -#}
@@ -31,8 +31,12 @@ must go through plain, prose, or code.
 {% endif %}
 {%- endmacro -%}
 
+{%- macro named(columns) -%}
+{% for column in columns %}{{ (columns_in_words[column] | prose) if column in columns_in_words else (column | code) }}{% if not loop.last %}, {% endif %}{% endfor %}
+{%- endmacro -%}
+
 {%- macro heading(item) -%}
-### {{ (item.field.label | plain) if item.field else (item.columns | map("code") | join(", ")) }}{% if item.field and item.columns | length == 1 %}, column {{ item.columns[0] | code }}{% endif %}
+### {% if item.field %}{{ item.field.label | plain }}{% if item.columns | length == 1 %}, {% if not named(item.columns).startswith("column ") %}column {% endif %}{{ named(item.columns) }}{% endif %}{% else %}{{ named(item.columns) | capitalize_first }}{% endif %}
 {%- endmacro -%}
 
 # About your file {{ source_name | code }}
@@ -56,8 +60,8 @@ Row 1 is the first row below the header.
 {% for item in note.missing %}
 {{ heading(item) }}
 
-{% if item.columns | length == 1 %}
-The column is there, but it is empty.
+{% if item.problem %}
+{{ item.problem | prose | capitalize_first }}.
 
 {% endif %}
 {{ about(item.field) if item.field }}
@@ -70,8 +74,10 @@ The column is there, but it is empty.
 {% for item in note.questions %}
 {{ heading(item) }}
 
-{% if item.columns | length > 1 %}
-Which of these columns holds it: {{ item.columns | map("code") | join(", ") }}? If none of them does, please say so.
+{% if item.problem %}
+{{ item.problem | prose | capitalize_first }}{{ "" if item.problem.endswith("?") else "." }}
+{% elif item.columns | length > 1 %}
+Which of these columns holds it: {{ named(item.columns) }}? If none of them does, please say so.
 {% elif item.columns %}
 Does this column hold it? If not, please tell us which one does, or that the file does not have it.
 {% else %}
@@ -104,6 +110,22 @@ All {{ n_rejected }} rows that were not loaded are in {{ rejected_name | code }}
 
 {% endif %}
 {% for item in note.rows %}
+{{ heading(item) }}
+
+{{ item.problem | prose | capitalize_first }}.
+
+{{ rows(item) }}
+{{ about(item.field) if item.field }}
+
+{% endfor %}
+{% endif %}
+
+{% if note.kept %}
+## What you may want to check
+
+We loaded these values as they are.
+
+{% for item in note.kept %}
 {{ heading(item) }}
 
 {{ item.problem | prose | capitalize_first }}.
