@@ -106,7 +106,7 @@ Which column holds it? If none does, please say so.
 ## Rows and values we could not use
 
 {% if rejected_name and n_rejected %}
-All {{ n_rejected }} rows that were not loaded are in {{ rejected_name | code }}, each with the reason in its last column.
+{% if n_rejected == 1 %}The row that was not loaded is in {{ rejected_name | code }}, with the reason in its last column.{% else %}All {{ n_rejected }} rows that were not loaded are in {{ rejected_name | code }}, each with the reason in its last column.{% endif %}
 
 {% endif %}
 {% for item in note.rows %}

@@ -297,10 +297,20 @@ def _write_rejected(result: OnboardingResult, path: Path) -> None:
     rows = result.quarantine_df
     labels = {spec.field_name: spec.display_name for spec in result.fields}
     reason_at = rows.columns.index(REASON_COLUMN)
+    headers = [result.original_headers.get(column, column) for column in rows.columns]
+    taken = {
+        header.lower()
+        for column, header in zip(rows.columns, headers, strict=True)
+        if column not in (ROW_NO_COLUMN, REASON_COLUMN)
+    }
+    ours = {}
+    for column, name in ((ROW_NO_COLUMN, "Row"), (REASON_COLUMN, "Reason")):
+        while name.lower() in taken:
+            name = f"_{name}"  # a column of the file has the name already
+        ours[column] = name
     header = [
-        {ROW_NO_COLUMN: "Row", REASON_COLUMN: "Reason"}.get(column)
-        or result.original_headers.get(column, column)
-        for column in rows.columns
+        ours.get(column, title)
+        for column, title in zip(rows.columns, headers, strict=True)
     ]
     with path.open("w", encoding="utf-8-sig", newline="") as file:
         writer = csv.writer(file)

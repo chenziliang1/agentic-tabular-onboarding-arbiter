@@ -181,7 +181,9 @@ def make_sender_note(result: OnboardingResult) -> SenderNote:
     for issue in result.plan.issues:
         # What an agent doubts and code explains is one point, not two.
         if issue.sender_text or (issue.field_name, issue.kind) not in explained:
-            field = _field_of(specs, issue.field_name, result.how_to_write)
+            # Where the column is in question, so is the unit its header names.
+            how = result.how_to_write if len(issue.candidates) < 2 else {}
+            field = _field_of(specs, issue.field_name, how)
             _add_issue(note, issue, field)
     for finding in result.findings:
         field = _field_of(specs, finding.field_name, result.how_to_write)

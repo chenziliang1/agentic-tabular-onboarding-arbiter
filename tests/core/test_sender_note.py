@@ -97,7 +97,10 @@ def test_a_missing_field_is_described(run):
 
 def test_an_empty_column(run):
     _, note, _ = run("A1\t2026-10-01\t\n")
-    assert "### Quantity, column `Qty`\n\nThe column is there, but it is empty." in note
+    assert (
+        "### Quantity, column `Qty`\n\nThe column `Qty` is there, but it is empty."
+        in note
+    )
 
 
 def test_bad_values_name_every_kind_of_row(run):

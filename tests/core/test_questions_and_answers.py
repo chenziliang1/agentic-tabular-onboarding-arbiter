@@ -246,7 +246,10 @@ class TestWordsForTheSender:
     def test_one_column_for_two_fields(self, flow):
         text = "ID,Date,Boxes,Net\nA,10/13/2026,1,1.50\n"
         flow.start(text, plan_of(**PLAN | dict(sent="Date", back="Date")))
-        assert "We need both Sent and Back, but found only this column" in flow.note
+        assert (
+            "We took this column for both Sent and Back, but it can hold only one"
+            in flow.note
+        )
         assert "Does this column hold it" not in flow.note
 
     def test_a_unit_in_the_header(self, tmp_path):
@@ -280,8 +283,8 @@ class TestWordsForTheSender:
         columns = dict(sent="Out", back="In", net="N", tax="T", gross="G")
         flow.start(text, plan_of(order_id="ID", **columns))
         for sentence in (
-            "`Out` is later than `In` in row 2.",
-            "`N` plus `T` differs from `G` by more than 0.01 in row 2.",
+            "Sent (`Out`) is later than Back (`In`) in row 2.",
+            "Net (`N`) plus Tax (`T`) differs from Gross (`G`) by more than 0.01 in row 2.",
             "but we need the amounts in `N` and `T` and `G` in $ or USD.",
             "The dates in `Out` and `In` can be read in two ways: `10/02/2026` could mean 2026-10-02 or 2026-02-10.",
         ):
@@ -339,3 +342,123 @@ class TestWordsForTheSender:
         flow.start(text, plan_of(**PLAN))
         table = read_table(flow.paths.rejected)
         assert table.df["Work"].to_list() == ["Tap drips.\nSink, too."]
+
+
+class TestSecondLook:
+    """Cases of the recheck of these fixes."""
+
+    def test_a_doubt_about_columns_is_settled_by_answering_one(self, flow):
+        text = "ID,Sent,Boxes,Net,Gross\nA,10/13/2026,1,1.50,2.50\n"
+        plan = plan_of(**PLAN)
+        plan.issues = [
+            MappingIssue(
+                field_name=None,
+                kind="unclear_values",
+                candidates=["Net", "Gross"],
+                message="Net and Gross may be swapped",
+            )
+        ]
+        assert flow.start(text, plan).status == "needs_review"
+        assert flow.answer("boxes").status == "needs_review"
+        assert flow.answer("net").status == "success"
+
+    def test_a_doubt_without_words_is_not_settled_without_words(self, flow):
+        text = "ID,Sent,Boxes,Net,Cur\nA,10/13/2026,1,1.50,X\n"
+        plan = plan_of(**PLAN)
+        plan.issues = [
+            MappingIssue(
+                field_name=None, kind="unclear_values", candidates=["Cur"], message=""
+            )
+        ]
+        flow.start(text, plan)
+        result = flow.answer("order_id", "sent", "boxes", "net", back=None)
+        assert result.status == "success"
+        assert all(issue.message.strip() for issue in result.plan.settled)
+
+    def test_one_question_about_dates_when_a_column_joins(self, flow):
+        text = "ID,Date 1,Date 2,Boxes,Net\nA,10/02/2026,10/03/2026,1,1.50\n"
+        plan = plan_of(**PLAN | dict(sent="Date 1", back=None))
+        flow.start(text, plan)
+        result = flow.answer(back="Date 2")
+        assert [i.kind for i in result.plan.issues] == ["unclear_values"]
+        assert flow.note.count("can be read in two ways") == 1
+
+    def test_the_first_of_two_headers_has_a_position_too(self, flow):
+        text = "ID,Date,Date,Boxes,Net\nA,10/13/2026,10/14/2026,1,1.50\n"
+        plan = plan_of(**PLAN | dict(sent="Date__2"))
+        plan.issues = [
+            MappingIssue(
+                field_name="sent",
+                kind="ambiguous",
+                candidates=["Date", "Date__2"],
+                message="Which date?",
+            )
+        ]
+        flow.start(text, plan)
+        assert "`Date` (column 2), `Date` (column 3)" in flow.note
+
+    def test_rejected_rows_keep_columns_named_row_and_reason(self, flow):
+        text = "ID,Sent,Boxes,Net,Row,Reason\nA,10/13/2026,many,1.50,7,late\n"
+        text += "".join(f"B{i},10/13/2026,1,1.50,{i},x\n" for i in range(9))
+        flow.start(text, plan_of(**PLAN))
+        table = read_table(flow.paths.rejected)
+        assert table.columns == [
+            "_Row",
+            "ID",
+            "Sent",
+            "Boxes",
+            "Net",
+            "Row",
+            "Reason",
+            "_Reason",
+        ]
+        assert "The row that was not loaded is in" in flow.note
+
+    def test_how_to_write_it_is_not_tied_to_one_of_the_columns_in_question(
+        self, tmp_path
+    ):
+        weight = FloatParser(currency_symbols=(), units={"kg": 1, "lb": 0.45359237})
+        flow = Flow(tmp_path, make_fields(order_id_spec(), spec("weight", weight)))
+        plan = plan_of(order_id="ID", weight="Weight (lbs)")
+        plan.issues = [
+            MappingIssue(
+                field_name="weight",
+                kind="ambiguous",
+                candidates=["Weight (lbs)", "Weight (kg)"],
+                message="Which one?",
+            )
+        ]
+        flow.start("ID,Weight (lbs),Weight (kg)\nA,10,4.5\n", plan)
+        assert "in kg; with the unit behind it when it is in lb" in flow.note
+
+    def test_a_header_that_says_percent(self, tmp_path):
+        share = spec("discount", FloatParser(allow_percent=True))
+        flow = Flow(tmp_path, make_fields(order_id_spec(), share))
+        rows = "".join(f"A{i},0.{i}\n" for i in range(1, 9))
+        flow.start(
+            "ID,Discount %\n" + rows, plan_of(order_id="ID", discount="Discount %")
+        )
+        assert "whether 0.5 means 0.5% or 50%" in flow.note
+        assert "not what we need" not in flow.note
+
+    def test_the_gate_names_the_unit_the_column_is_read_in(self, tmp_path):
+        text = "ID,Sent,Boxes,Weight (lb)\nA,10/13/2026,1,80.5\n"
+        weight = FloatParser(currency_symbols=(), units={"kg": 1, "lb": 0.45359237})
+        fields = make_fields(order_id_spec(), spec("weight", weight))
+        table = read_table(write_file(tmp_path, text, "a.csv"))
+        plan = plan_of(order_id="ID", weight="Weight (lb)")
+        analyses = {
+            name: FieldAnalysis(
+                field_name=name,
+                status="ok",
+                report=FieldReport(
+                    recommended_column=plan.get_mapping(name).source_column,
+                    confidence=0.9,
+                    summary="",
+                    issue_kind="unclear_values" if name == "weight" else "none",
+                ),
+            )
+            for name in ("order_id", "weight")
+        }
+        (issue,) = apply_gate(fields, table, plan, analyses, set())[0].issues
+        assert "read as (a number, such as 1234.50, in lb;" in issue.suggestion

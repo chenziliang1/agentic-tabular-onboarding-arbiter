@@ -38,6 +38,7 @@ from .mapping_plan import (
     MappingPlan,
 )
 from .notation import (
+    SHARES,
     ForeignCurrency,
     find_foreign_currency,
     find_second_readings,
@@ -293,11 +294,11 @@ def _check_reused_columns(
                     candidates=[column],
                     message=f"source column {column!r} is used by {', '.join(field_names)}; a column can feed only one field",
                     sender_text=(
-                        f"We need both {_labels(field_names, specs)}, but found only this column for them. "
-                        "Which of them does it hold, and where is the other?"
+                        f"We took this column for both {_labels(field_names, specs)}, but it can hold only one. "
+                        "Which of them does it hold, and which column holds the other?"
                         if len(field_names) == 2
-                        else f"We need {_labels(field_names, specs)}, but found only this column for all of them. "
-                        "Which of them does it hold, and where are the others?"
+                        else f"We took this column for {_labels(field_names, specs)}, but it can hold only one. "
+                        "Which of them does it hold, and which columns hold the others?"
                     ),
                 )
             )
@@ -372,7 +373,8 @@ def _mapped_fields(
             column = mapping.source_column
             parse = spec_for_column(specs[name], raw_table, column).parser.parse
             values = [parse(raw).value for raw in raw_table.df[column].to_list()]
-            in_words = raw_table.in_words(column)
+            label = specs[name].display_name
+            in_words = f"{label} ({raw_table.in_words(column)})"
             fields.append(_MappedField(name, column, in_words, values))
     return fields
 
@@ -839,7 +841,7 @@ def _check_empty_column(
             candidates=[column],
             message=f"required field {spec.field_name} has no values: `{column}` is empty in every row",
             suggestion=f"fill in {column!r}, or add the column that holds {spec.display_name}",
-            sender_text="The column is there, but it is empty.",
+            sender_text=f"The column {raw_table.in_words(column)} is there, but it is empty.",
         )
     if filled / len(values) < validation_config.min_filled_rate:
         return MappingIssue(
@@ -881,10 +883,30 @@ def _check_header(
             f"is read ({spec.parser.in_words()}); they would be loaded as they stand"
         ),
         suggestion=f"Convert the values of {column!r} to what {spec.display_name} is kept in, and name the column accordingly.",
-        sender_text=(
-            f"The header says that the numbers are {conflict}, which is not what we need. "
-            "Please convert them and change the header, or tell us if the header is wrong."
-        ),
+        sender_text=_header_words(conflict, spec, raw_table, column),
+    )
+
+
+def _header_words(
+    conflict: str, spec: FieldSpec, raw_table: RawTable, column: str
+) -> str:
+    """What the header of a column leaves unclear, for the sender of the file."""
+    if conflict == SHARES:
+        return (
+            "The header says '%', but no value is above 1. Please tell us whether 0.5 means 0.5% or 50%, "
+            "or write the percentages with their sign, such as 12.5%."
+        )
+    parser = spec.parser
+    if (
+        isinstance(parser, FloatParser)
+        and conflict.count(" or ")
+        and all(unit in parser.units for unit in conflict[3:].split(" or "))
+    ):
+        return f"The header names more than one unit ({conflict[3:]}). Please tell us which one the numbers are in."
+    how = spec_for_column(spec, raw_table, column).parser.in_words()
+    return (
+        f"The header says that the numbers are {conflict}, but we need {how}. "
+        "Please convert them and change the header, or tell us if the header is wrong."
     )
 
 
@@ -1180,6 +1202,13 @@ def validate_plan(
         if issue.kind == "unclear_values":
             # An agent's doubt may be another one, and the person has to have seen both.
             known = _question(issue) in worded
+        if issue.field_name is None and issue.topic:
+            # Asked about one column before, and now about more: one question.
+            issues = [
+                old
+                for old in issues
+                if old.field_name is None or _question(old) != _question(issue)
+            ]
         if issue.field_name is None or not known:
             issues.append(issue)
     # What was settled before and is not found again by code, such as a doubt of

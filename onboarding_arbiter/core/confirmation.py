@@ -137,7 +137,13 @@ def apply_answers(
     everything = len(mappings) == len(saved.field_names) and all(
         mapping.confirmed for mapping in mappings
     )
-    (settled if everything else issues).extend(saved.about_the_plan)
+    for issue in saved.about_the_plan:
+        # A doubt about columns is seen by whoever answers about one of them.
+        seen = everything or bool(touched & {*issue.candidates})
+        if not issue.message.strip():
+            text = f"an agent reported {issue.kind} without a reason"
+            issue = issue.model_copy(update={"message": text})
+        (settled if seen else issues).append(issue)
     for issue in saved.plan.settled:
         if issue not in settled:
             settled.append(issue)

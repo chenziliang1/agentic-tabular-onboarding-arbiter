@@ -326,7 +326,9 @@ def onboard(
         **dict.fromkeys(raw_table.unnamed_columns, ""),
     }
     result.columns_in_words = {
-        column: raw_table.in_words(column) for column in result.original_headers
+        column: raw_table.in_words(column)
+        for column in raw_table.columns
+        if raw_table.in_words(column) != f"`{column}`"
     }
     result.how_to_write = {
         spec.field_name: spec_for_column(spec, raw_table, column).parser.in_words()

@@ -26,6 +26,7 @@ from .mapping_plan import (
     MappingPlan,
     Outcome,
 )
+from .notation import spec_for_column
 from .parsers import StrParser
 from .plan_validation import ValidationConfig
 from .read_table import RawTable
@@ -395,10 +396,14 @@ class _Gate:
 
     def _suggest_units(self, name: str, candidates: list[str]) -> str:
         spec = self.specs[name]
-        columns = " and ".join(f"`{column}`" for column in candidates)
+        columns = " and ".join(map(self.raw_table.in_words, candidates))
+        # The way the column is read, which may follow a unit in its header.
+        how = spec.parser.in_words()
+        if len(candidates) == 1:
+            how = spec_for_column(spec, self.raw_table, candidates[0]).parser.in_words()
         return (
             f"Say what the values of {columns or 'the column'} are in. If that is not what "
-            f"{spec.display_name} is kept in ({spec.parser.in_words()}), convert them."
+            f"{spec.display_name} is read as ({how}), convert them."
         )
 
     def _suggest(self, name: str, candidates: list[str], decided: str | None) -> str:
@@ -407,7 +412,7 @@ class _Gate:
         """
         spec = self.specs[name]
         label = spec.display_name
-        listed = " or ".join(f"`{column}`" for column in candidates)
+        listed = " or ".join(map(self.raw_table.in_words, candidates))
         if decided is not None:
             question = f"Confirm that {listed} holds {label}"
             if len(candidates) > 1:

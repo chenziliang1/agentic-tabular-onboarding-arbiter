@@ -99,8 +99,9 @@ class RawTable(BaseModel):
         position = self.columns.index(column) + 1
         if column in self.unnamed_columns:
             return f"column {position}, which has no name"
-        if column in self.renamed_columns:
-            return f"`{self.renamed_columns[column]}` (column {position})"
+        header = self.renamed_columns.get(column, column)
+        if header in self.renamed_columns.values():
+            return f"`{header}` (column {position})"  # repeated: the first one too
         return f"`{column}`"
 
 
