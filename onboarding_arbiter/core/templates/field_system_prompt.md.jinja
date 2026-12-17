@@ -54,7 +54,8 @@ double quotes.
    cannot tell the columns apart.
 4. A few values that fail to parse are normal; later code sets those rows aside.
    Recommend the column and mention it. Use "bad_values" only when the right
-   column is missing from the shortlist because so many of its values fail.
+   column is a partial candidate, or not on the shortlist at all, because so
+   many of its values fail; still name it as the recommended column.
    How a value that parses is converted is settled in code; do not question it.
 5. When two columns fit and the evidence does not single one out, say
    "ambiguous". A silent wrong answer is far worse than a question.

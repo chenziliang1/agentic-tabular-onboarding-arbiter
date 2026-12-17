@@ -136,7 +136,10 @@ class TestBuildSystemPrompt:
         ]:
             assert heading in prompt
         assert "- `compare_columns`: Parse two source columns" in prompt
-        assert "Shortlists hold at most 7 candidates." in prompt
+        assert (
+            "Shortlists hold at most 7 compatible candidates, then at most\n3 partial ones."
+            in prompt
+        )
         assert "2. One source column feeds at most one field." in prompt
         assert "- 0.7 to 0.9: a good fit" in prompt
         assert "- Below 0.7: you are not sure." in prompt
@@ -156,10 +159,13 @@ class TestBuildSystemPrompt:
             validation_config=ValidationConfig(
                 review_threshold=0.95, allow_column_reuse=True
             ),
-            ranking_config=RankingConfig(max_candidates=3),
+            ranking_config=RankingConfig(max_candidates=3, max_partial=1),
         )
         assert "- `lookup_sku`: Look up a product by SKU." in prompt
-        assert "Shortlists hold at most 3 candidates." in prompt
+        assert (
+            "Shortlists hold at most 3 compatible candidates, then at most\n1 partial ones."
+            in prompt
+        )
         assert "2. One source column may feed more than one field" in prompt
         assert "to 0.9: a good fit" not in prompt  # threshold above 0.9
         assert "- Below 0.95: you are not sure." in prompt
@@ -272,6 +278,10 @@ class TestTools:
         assert evidence["column"] == "Ship Date"
         assert evidence["name_tier"] == 2
         assert evidence["parse_rate"] == 1.0
+        assert evidence["compatibility"] == "compatible"
+        assert (
+            session.probe_field("Status", "quantity")["compatibility"] == "incompatible"
+        )
         assert "unknown column" in session.probe_field("Nope", "order_date")["error"]
 
     def test_probe_field_threshold_override(self, session):
@@ -605,7 +615,7 @@ def test_long_cells_are_cut_for_the_agent_only(tmp_path):
     fields = make_fields(order_id_spec(), quantity_spec(), note_spec())
     raw_table = write_table(tmp_path, f"ID\tQty\tMemo\nA1\t{huge}\t{huge}\n")
     context = build_mapping_context(fields, raw_table)
-    assert len(context.model_dump_json()) < 5_000
+    assert len(context.model_dump_json()) < 8_000
     with Workspace(raw_table) as workspace:
         tools = OnboardingSession(fields, raw_table, workspace)
         results = [

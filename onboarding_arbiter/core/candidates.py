@@ -30,6 +30,8 @@ from .read_table import MAX_SHOWN_CHARS, ROW_NO_COLUMN, RawTable, clip_value
 MAX_FAILED_EXAMPLES = 5
 #: Number of most frequent values kept in a column profile.
 MAX_TOP_VALUES = 5
+#: Number of parsed values kept as examples in the evidence.
+MAX_PARSED_EXAMPLES = 5
 #: Most null values mixed into a column's samples when it has enough non-null ones.
 MAX_NULL_SAMPLES = 2
 #: Example rows kept per outcome by :func:`compare_columns`.
@@ -45,9 +47,11 @@ class RankingConfig(BaseModel):
     """
 
     # fmt: off
-    min_parse_rate: float = Field(default=0.8, ge=0.0, le=1.0)  #: A column parsing less of its non-null values is not a candidate.
+    min_parse_rate: float = Field(default=0.8, ge=0.0, le=1.0)  #: A column parsing less of its non-null values is at most a partial candidate.
+    partial_parse_rate: float = Field(default=0.2, ge=0.0, le=1.0)  #: A column parsing less than this is no candidate at all; from here up to min_parse_rate it is a partial one.
     fuzzy_threshold: float = Field(default=0.75, ge=0.0, le=1.0)  #: Lowest name similarity for tier 3.
-    max_candidates: int = Field(default=7, ge=1)  #: Candidates kept per field.
+    max_candidates: int = Field(default=7, ge=1)  #: Compatible candidates kept per field.
+    max_partial: int = Field(default=3, ge=0)  #: Partial candidates kept per field, in addition; 0 leaves them out.
     sample_size: int = Field(default=20, ge=1)  #: Sample values kept per column.
     long_text_chars: int = Field(default=200, ge=1)  #: A column whose median value has at least this many characters counts as long text.
     long_sample_size: int = Field(default=6, ge=1)  #: Sample values kept of a long text column: fewer, but shown further.
@@ -72,6 +76,23 @@ class RankingConfig(BaseModel):
         return self.fuzzy_threshold
 
 
+#: How a source column's values fare with a field's parser. compatible: at least
+#: the field's minimum parse rate; partial: a good share, but not enough;
+#: incompatible: too few, or the column is empty.
+Compatibility = T.Literal["compatible", "partial", "incompatible"]
+
+
+class ParsedExample(BaseModel):
+    """
+    One value before and after parsing.
+    """
+
+    # fmt: off
+    raw: str = Field(description="The value in the file.")
+    parsed: str = Field(description="What the field's parser read it as.")
+    # fmt: on
+
+
 class CandidateEvidence(BaseModel):
     """
     Evidence, computed by code, that one source column holds one target field.
@@ -85,7 +106,20 @@ class CandidateEvidence(BaseModel):
     null_rate: float = Field(description="Share of all rows that are empty for this field.")
     distinct_rate: float | None = Field(default=None, description="Share of distinct values among the non-empty ones. Only set for fields whose values must be unique; null otherwise.")
     median_length: int | None = Field(default=None, description="Median length in characters of the non-empty values. Only set for long text fields, where length says more than the parse rate; null otherwise.")
+    smallest: str | None = Field(default=None, description="Smallest value after parsing. Only set for numbers and dates; null otherwise.")
+    largest: str | None = Field(default=None, description="Largest value after parsing. Only set for numbers and dates; null otherwise.")
+    parsed_examples: list[ParsedExample] = Field(default_factory=list, description="Up to five distinct values spread over the file that the field's parser accepted, and what it read. Empty for text, which is kept as it is.")
     failed_examples: list[str] = Field(default_factory=list, description="Up to five distinct raw values the field's parser rejected.")
+    # fmt: on
+
+
+class Candidate(CandidateEvidence):
+    """
+    A source column judged by its type for one target field.
+    """
+
+    # fmt: off
+    compatibility: Compatibility = Field(description="compatible: nearly all values parse, so the type fits, which does not mean the column is the right one. partial: doubtful, because many values do not parse; it may be the right column with bad values, or a different one. incompatible: empty, or hardly any value parses; never on a shortlist.")
     # fmt: on
 
 
@@ -96,8 +130,8 @@ class FieldContext(BaseModel):
 
     # fmt: off
     field_name: str = Field(description="The target field, described under Target fields in the system prompt.")
-    candidates: list[CandidateEvidence] = Field(default_factory=list, description="Shortlist of source columns that could hold the field, best first. A column is left out when it is entirely empty or too few of its values parse as the field's type. An empty list means no column fits.")
-    left_out: int = Field(default=0, description="How many more columns fit as well but are not listed, because the shortlist is full. When it is not 0, look beyond the shortlist.")
+    candidates: list[Candidate] = Field(default_factory=list, description="Shortlist of source columns that could hold the field: compatible ones, best first, then partial ones. A column is left out when it is entirely empty or hardly any of its values parse as the field's type. An empty list means no column fits.")
+    left_out: int = Field(default=0, description="How many more compatible columns fit as well but are not listed, because the shortlist is full. When it is not 0, look beyond the shortlist.")
     # fmt: on
 
 
@@ -297,6 +331,7 @@ def compute_evidence(
     non_null_count = 0
     ok_count = 0
     null_count = 0
+    accepted: list[tuple[str, T.Any]] = []
     failed: list[str] = []
     lengths: Counter[int] = Counter()
     distinct_values: set[str] = set()
@@ -312,6 +347,7 @@ def compute_evidence(
         lengths[len(text)] += count
         if result.ok:
             ok_count += count
+            accepted.append((raw, result.value))
         elif len(failed) < MAX_FAILED_EXAMPLES:
             failed.append(raw)
     parse_rate = 0.0
@@ -326,6 +362,19 @@ def compute_evidence(
     median_length = None
     if spec.is_long_text and non_null_count:
         median_length = statistics.median_low(lengths.elements())
+    smallest = largest = None
+    if spec.parser.kind in ORDERED_KINDS and accepted:
+        typed = [value for _, value in accepted]
+        smallest = spec.parser.to_canonical(min(typed, key=comparable))
+        largest = spec.parser.to_canonical(max(typed, key=comparable))
+    parsed_examples = []
+    if spec.parser.kind != "str":
+        step = max(1, len(accepted) / MAX_PARSED_EXAMPLES)
+        places = [int(i * step) for i in range(MAX_PARSED_EXAMPLES)]
+        parsed_examples = [
+            ParsedExample(raw=clip_value(raw), parsed=spec.parser.to_canonical(value))
+            for raw, value in (accepted[i] for i in places if i < len(accepted))
+        ]
     # A repeated header was given a suffix here; judge the name in the file, or
     # two columns with the same exact name would look like one good match.
     header = raw_table.renamed_columns.get(column, column)
@@ -338,8 +387,28 @@ def compute_evidence(
         null_rate=null_rate,
         distinct_rate=distinct_rate,
         median_length=median_length,
+        smallest=smallest,
+        largest=largest,
+        parsed_examples=parsed_examples,
         failed_examples=[clip_value(raw) for raw in failed],
     )
+
+
+def assess_column(
+    spec: FieldSpec, raw_table: RawTable, column: str, ranking_config: RankingConfig
+) -> Candidate:
+    """
+    Measure one source column against a field and say how well its type fits.
+    """
+    threshold = ranking_config.fuzzy_threshold_for(spec)
+    evidence = compute_evidence(spec, raw_table, column, threshold)
+    compatibility: Compatibility = "incompatible"
+    if evidence.null_rate < 1.0:
+        if evidence.parse_rate >= ranking_config.min_parse_rate_for(spec):
+            compatibility = "compatible"
+        elif evidence.parse_rate >= ranking_config.partial_parse_rate:
+            compatibility = "partial"
+    return Candidate(**dict(evidence), compatibility=compatibility)
 
 
 def _sort_key(
@@ -375,26 +444,29 @@ def rank_candidates(
     """
     The shortlist of one field, best first.
 
-    A column is dropped when it is all null or its parse rate is below the
-    field's ``min_parse_rate``. The rest are sorted by name tier, name score,
+    Compatible columns come first, up to ``max_candidates``. Partial ones, below
+    the field's ``min_parse_rate`` but not below ``partial_parse_rate``, follow
+    with a limit of their own, so they never push a compatible one out. Others
+    are dropped. Both parts are sorted by name tier, name score,
     parse rate, and, for distinct fields, distinct rate; ties keep source order.
     For long text, an exact name comes first, then columns that are long or have
     a matching name, the longest first.
     """
-    min_parse_rate = ranking_config.min_parse_rate_for(spec)
-    fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
-    candidates: list[CandidateEvidence] = []
+    found: dict[Compatibility, list[Candidate]] = {
+        "compatible": [],
+        "partial": [],
+        "incompatible": [],
+    }
     for column in raw_table.columns:
-        evidence = compute_evidence(spec, raw_table, column, fuzzy_threshold)
-        if evidence.null_rate == 1.0 or evidence.parse_rate < min_parse_rate:
-            continue
-        candidates.append(evidence)
-    candidates.sort(key=lambda evidence: _sort_key(evidence, ranking_config))
-    kept = candidates[: ranking_config.max_candidates]
+        candidate = assess_column(spec, raw_table, column, ranking_config)
+        found[candidate.compatibility].append(candidate)
+    for candidates in found.values():
+        candidates.sort(key=lambda c: _sort_key(c, ranking_config))
+    kept = found["compatible"][: ranking_config.max_candidates]
     return FieldContext(
         field_name=spec.field_name,
-        candidates=kept,
-        left_out=len(candidates) - len(kept),
+        candidates=kept + found["partial"][: ranking_config.max_partial],
+        left_out=len(found["compatible"]) - len(kept),
     )
 
 

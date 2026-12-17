@@ -166,8 +166,10 @@ class TestRankCandidates:
         columns = [
             e.column for e in rank_candidates(QUANTITY, table, config).candidates
         ]
-        # Qty parses 2/3 < 0.8 and is dropped; Total Units parses 3/4 < 0.8 too.
-        assert columns == []
+        # Qty parses 2/3 < 0.8 and Total Units 3/4 < 0.8: both doubtful.
+        assert columns == ["Qty", "Total Units"]
+        config = RankingConfig(max_partial=0)
+        assert rank_candidates(QUANTITY, table, config).candidates == []
         config = RankingConfig(min_parse_rate=0.6)
         columns = [
             e.column for e in rank_candidates(QUANTITY, table, config).candidates
@@ -197,6 +199,95 @@ class TestRankCandidates:
     def test_max_candidates(self, table):
         config = RankingConfig(max_candidates=2)
         assert len(rank_candidates(ORDER_ID, table, config).candidates) == 2
+
+
+class TestPartialCandidates:
+    """Columns whose values only partly parse are kept, and marked as doubtful."""
+
+    def table(self, tmp_path, n_partial=1, n_full=1):
+        # Of ten values, a partial column has six whole numbers.
+        header = [f"Mixed {i}" for i in range(n_partial)]
+        header += [f"Full {i}" for i in range(n_full)] + ["Rare", "Word"]
+        rows = [
+            [
+                *(str(i) if i < 6 else "n.b." for _ in range(n_partial)),
+                *(str(i) for _ in range(n_full)),
+                "1" if i == 0 else "x",
+                "word",
+            ]
+            for i in range(10)
+        ]
+        lines = ["\t".join(cells) for cells in [header, *rows]]
+        return write_table(tmp_path, "\n".join(lines) + "\n")
+
+    def test_marked_and_after_the_compatible_ones(self, tmp_path):
+        field = rank_candidates(QUANTITY, self.table(tmp_path), RankingConfig())
+        assert [(c.column, c.compatibility) for c in field.candidates] == [
+            ("Full 0", "compatible"),
+            ("Mixed 0", "partial"),
+        ]
+        assert field.candidates[1].parse_rate == pytest.approx(0.6)
+
+    def test_an_exact_name_does_not_lift_a_partial_one(self, tmp_path):
+        spec = QUANTITY.model_copy(update={"candidate_columns": ("mixed 0",)})
+        field = rank_candidates(spec, self.table(tmp_path), RankingConfig())
+        assert [c.column for c in field.candidates] == ["Full 0", "Mixed 0"]
+
+    def test_they_have_a_limit_of_their_own(self, tmp_path):
+        table = self.table(tmp_path, n_partial=5, n_full=9)
+        field = rank_candidates(QUANTITY, table, RankingConfig())
+        kinds = [c.compatibility for c in field.candidates]
+        assert kinds == ["compatible"] * 7 + ["partial"] * 3
+        assert field.left_out == 2
+
+    @pytest.mark.parametrize("lowest, listed", [(0.1, True), (0.11, False)])
+    def test_lowest_rate(self, tmp_path, lowest, listed):
+        config = RankingConfig(partial_parse_rate=lowest)
+        field = rank_candidates(QUANTITY, self.table(tmp_path), config)
+        assert ("Rare" in [c.column for c in field.candidates]) == listed
+
+    def test_empty_columns_are_never_listed(self, table):
+        config = RankingConfig(min_parse_rate=0.0, partial_parse_rate=0.0)
+        field = rank_candidates(QUANTITY, table, config)
+        assert "Empty" not in [c.column for c in field.candidates]
+
+
+class TestParsedValues:
+    def test_dates(self, tmp_path):
+        spec = ORDER_DATE.model_copy(
+            update={"parser": DateParser(formats=("%m/%d/%Y", "%Y-%m-%d"))}
+        )
+        table = write_table(tmp_path, "D\n10/02/2026\n2025-12-31\nsoon\n10/02/2026\n")
+        evidence = compute_evidence(spec, table, "D", fuzzy_threshold=0.75)
+        assert [(e.raw, e.parsed) for e in evidence.parsed_examples] == [
+            ("10/02/2026", "2026-10-02"),
+            ("2025-12-31", "2025-12-31"),
+        ]
+        # By value: as text, 10/02/2026 would come first.
+        assert (evidence.smallest, evidence.largest) == ("2025-12-31", "2026-10-02")
+
+    def test_examples_are_spread_over_the_file(self, tmp_path):
+        rows = "".join(f"{i:,}\n" for i in range(1000, 1100))
+        table = write_table(tmp_path, "Qty\n" + rows)
+        evidence = compute_evidence(QUANTITY, table, "Qty", fuzzy_threshold=0.75)
+        assert [e.parsed for e in evidence.parsed_examples] == [
+            "1000",
+            "1020",
+            "1040",
+            "1060",
+            "1080",
+        ]
+        assert evidence.parsed_examples[0].raw == "1,000"
+        assert (evidence.smallest, evidence.largest) == ("1000", "1099")
+
+    def test_text_is_not_repeated(self, table):
+        evidence = compute_evidence(ORDER_ID, table, "Notes", fuzzy_threshold=0.75)
+        assert evidence.parsed_examples == []
+        assert evidence.smallest is None
+
+    def test_nothing_parses(self, table):
+        evidence = compute_evidence(QUANTITY, table, "Notes", fuzzy_threshold=0.75)
+        assert (evidence.smallest, evidence.parsed_examples) == (None, [])
 
 
 LONG = "The lift stopped between two floors and the doors would not open. " * 5

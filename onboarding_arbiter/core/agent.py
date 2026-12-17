@@ -35,7 +35,7 @@ from strands.types.exceptions import (
     StructuredOutputException,
 )
 
-from .candidates import MappingContext, RankingConfig, compute_evidence
+from .candidates import MappingContext, RankingConfig, assess_column
 from .candidates import compare_columns as _compare_columns
 from .field_spec import FieldSpec, iter_field_specs
 from .mapping_plan import (
@@ -276,6 +276,7 @@ def build_system_prompt(
         table_name=TABLE_NAME,
         row_no_column=ROW_NO_COLUMN,
         max_candidates=ranking_config.max_candidates,
+        max_partial=ranking_config.max_partial,
         context_doc=docstring_paragraph(MappingContext),
         context_fields=describe_model(MappingContext),
         review_threshold=validation_config.review_threshold,
@@ -412,10 +413,10 @@ class OnboardingSession:
         unknown = self._unknown(column, field_name)
         if unknown is not None:
             return unknown
-        spec = self.specs[field_name]
-        fuzzy_threshold = self.ranking_config.fuzzy_threshold_for(spec)
-        evidence = compute_evidence(spec, self.raw_table, column, fuzzy_threshold)
-        return evidence.model_dump()
+        candidate = assess_column(
+            self.specs[field_name], self.raw_table, column, self.ranking_config
+        )
+        return candidate.model_dump()
 
     @tool
     def compare_columns(

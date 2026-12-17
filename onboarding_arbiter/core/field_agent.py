@@ -27,7 +27,7 @@ from .agent import (
     sum_attempts,
     tool_summary,
 )
-from .candidates import CandidateEvidence, ColumnProfile, MappingContext
+from .candidates import Candidate, ColumnProfile, MappingContext
 from .dossier import (
     Dossier,
     FieldAnalysis,
@@ -70,7 +70,8 @@ class FieldBrief(BaseModel):
 
     # fmt: off
     n_rows: int = Field(description="Number of data rows in the file, header excluded.")
-    candidates: list[CandidateEvidence] = Field(description="Shortlist of source columns that could hold your field, best first. A column is left out when it is entirely empty or too few of its values parse as the field's type. An empty list means no column fits.")
+    candidates: list[Candidate] = Field(description="Shortlist of source columns that could hold your field: compatible ones, best first, then partial ones. A column is left out when it is entirely empty or hardly any of its values parse as the field's type. An empty list means no column fits.")
+    left_out: int = Field(description="How many more compatible columns fit as well but are not listed, because the shortlist is full. When it is not 0, look beyond the shortlist.")
     columns: list[ColumnProfile] = Field(description="A profile of every source column, in file order, whether or not it is on the shortlist.")
     # fmt: on
 
@@ -115,11 +116,12 @@ def build_field_user_prompt(
     """
     Render the user message of the subagent for one field.
     """
-    candidates = next(
-        f.candidates for f in context.fields if f.field_name == spec.field_name
-    )
+    field = next(f for f in context.fields if f.field_name == spec.field_name)
     brief = FieldBrief(
-        n_rows=context.n_rows, candidates=candidates, columns=context.columns
+        n_rows=context.n_rows,
+        candidates=field.candidates,
+        left_out=field.left_out,
+        columns=context.columns,
     )
     return render_template(
         field_agent_config.user_prompt_template or FIELD_USER_PROMPT_TEMPLATE,

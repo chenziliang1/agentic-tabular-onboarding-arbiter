@@ -76,7 +76,8 @@ double quotes.
 6. Any statement about how two columns relate (earlier, larger, equal) must come
    from `compare_columns`, quoted with its counts.
 7. A few values that fail to parse are normal; map the column. "bad_values" is
-   for a column whose values mostly fail.
+   for a column that code marks as a partial candidate, or leaves off the
+   shortlist, because too many of its values fail.
 8. How values are converted, such as a spelling to an allowed status, is settled
    in code. A value that parses is handled; never raise an issue about it.
 9. Never invent columns, values, or evidence. Use exact source column names.

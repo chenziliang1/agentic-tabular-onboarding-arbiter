@@ -5,7 +5,7 @@ Variables:
 - specs: the FieldSpec of every target field, in schema order.
 - tools: list of {name, description} for every tool the agent has.
 - table_name, row_no_column: the workspace table and its row number column.
-- max_candidates: most candidates listed per field.
+- max_candidates, max_partial: most candidates of each kind listed per field.
 - context_doc, context_fields: the MappingContext model's docstring and its
   field descriptions as a nested list, generated from the model.
 - review_threshold: global confidence below which a decision must be an issue.
@@ -28,7 +28,8 @@ The user message holds the Mapping Context as JSON. {{ context_doc }}
 
 {{ context_fields }}
 
-Shortlists hold at most {{ max_candidates }} candidates.
+Shortlists hold at most {{ max_candidates }} compatible candidates, then at most
+{{ max_partial }} partial ones.
 
 ## Tools
 
@@ -68,7 +69,8 @@ names with double quotes in SQL.
    rows aside or empties those cells, as each field's policy says, and reports
    them. Map the column and say so in the rationale; do not report an issue for
    it. Use "bad_values" only when the right column exists but so many of its
-   values fail that it is missing from the shortlist despite its name.
+   values fail that it is a partial candidate, or not on the shortlist at all.
+   Never map a partial candidate: name it in an issue.
 {% if cross_field_notes %}
 
 ## Facts about how fields relate

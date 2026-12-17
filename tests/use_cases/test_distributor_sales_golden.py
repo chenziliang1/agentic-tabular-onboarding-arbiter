@@ -94,8 +94,9 @@ def test_ranking(case: GoldenCase):
     for field_name, columns in case.issue_fields.items():
         ranked = candidates[field_name]
         if case.issue_kind(field_name) == "bad_values":
-            # The right column's values fail too often, so it is not even shortlisted.
-            assert not set(columns) & {c.column for c in ranked}
+            # The right column's values fail too often, so it is never compatible.
+            sure = {c.column for c in ranked if c.compatibility == "compatible"}
+            assert not set(columns) & sure
             continue
         # The columns tied at the best name tier are the ones the agent cannot tell apart.
         tied: list[str] = []
@@ -200,7 +201,10 @@ class TestScenarios:
         case = get_golden_case("08-large-threshold-edge.tsv")
         context = build_mapping_context(OrderFields, read_table(case.path))
         order_date = [f for f in context.fields if f.field_name == "order_date"][0]
-        assert [c.column for c in order_date.candidates] == ["Ship Date"]
+        assert [(c.column, c.compatibility) for c in order_date.candidates] == [
+            ("Ship Date", "compatible"),
+            ("Order Date", "partial"),
+        ]
         result = run(case, golden_plan_with(case, "order_date", source))
         issue = result.plan.issues[0]
         assert (issue.field_name, issue.kind) == ("order_date", "bad_values")
