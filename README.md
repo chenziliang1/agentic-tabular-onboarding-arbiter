@@ -2,11 +2,11 @@
 
 把用户上传的、列名混乱的表格 (CSV / TSV / Excel) 对应到一份固定的目标 schema, 产出干净的强类型表.
 
-**每个目标列一个 subagent, 各自把分析写成文件, 再由仲裁 Agent 读完所有文件, 通盘决定整张表的列对应.**
+**每个目标列 (或一组相关的目标列) 一个 subagent, 各自把分析写成文件, 再由仲裁 Agent 读完所有文件, 通盘决定整张表的列对应.**
 
 ```text
 源文件 ─ 代码算出候选列 ─┬─ subagent: order_id   ─┐
-                         ├─ subagent: order_date ─┤ 写文件   runs/<run>/fields/<字段>/
+                         ├─ subagent: 三个日期   ─┤ 写文件   runs/<run>/
                          └─ subagent: ...        ─┘
                                                   │ 读文件
                                             仲裁 Agent ─ 关卡 ─ 校验 ─┬─ 执行, 产出结果表
@@ -15,7 +15,7 @@
 
 LLM 只判断 "哪个字段来自哪一列", 不碰单元格. 拿不准就停下来问人.
 
-实测中还证明不了仲裁模式比单 Agent 更准, 费用却是 5 到 6 倍; 它确定多给的是每个字段一份可以复查的书面分析. 数据和取舍见 [实测](docs/04-evaluation.md).
+之前版本的实测证明不了仲裁模式比单 Agent 更准, 费用却是 5 到 6 倍; 它确定多给的是每个字段一份可以复查的书面分析. 数据和取舍见 [实测](docs/04-evaluation.md).
 
 ## 安装
 
@@ -48,20 +48,50 @@ python3 -m venv .venv
 | --- | --- |
 | `--mode arbitrated` / `single` | 多 subagent 加仲裁 (默认) / 单个 Agent 决定全部字段 |
 | `--model`, `--arbiter-model` | `claude-api:<模型 ID>` (默认 `claude-api:claude-sonnet-5-5`), 或 `claude-cli:<模型>`: 用本机已登录的 Claude Code, 消耗该账号的用量. 仲裁可以用另一个模型 |
-| `--schema`, `--config` | 自己的 schema 和设置, 写成 `包.模块:名字`. 只给 `--schema` 时用框架默认设置, 不带样例的业务说明 |
+| `--use-case` | 用哪个样例的 schema 和设置, 默认 `distributor_sales`, 见下表 |
+| `--schema`, `--config` | 用自己的 schema 和设置代替样例, 写成 `包.模块:名字`. 只给 `--schema` 时用框架默认设置 |
 | `--runs-dir` | 运行文件夹放在哪里, 默认 `runs/` |
 
 退出码: 0 已载入, 3 需要人决定, 1 数据未通过, 4 运行出错没有结果 (加 `--debug` 看堆栈).
 
-用样例文件给两种模式打分:
+## 样例
+
+都是虚构的业务和数据, 每个文件都有标准答案:
+
+| 样例 | 难在哪里 |
+| --- | --- |
+| `distributor_sales` | 普通: 列名改写, 脏数据, 分不清的两个日期 |
+| `shipment_ledger` | 多个字段抢同一列: 三个日期和三个金额, 只能靠列与列的关系分辨 |
+| `repair_requests` | 8 个必填字段里有 2 个是手写长文本. 文件里还混着几列不该选的手写内容 (怎么进门, 租客评价, 调度备注), 只有读了才分得清. 另有一张 49 列的宽表 |
+
+用标准答案打分, 比较不同的做法:
 
 ```bash
-.venv/bin/python -m onboarding_arbiter evaluate --output runs/scores.json
+.venv/bin/python -m onboarding_arbiter evaluate --use-case all --mode names --mode values
+```
+
+| `--mode` | 做法 | 调用模型 |
+| --- | --- | --- |
+| `names` | 代码只看列名 | 不调用 |
+| `values` | 代码看列名, 再看值是否符合 | 不调用 |
+| `one_shot` | 把列名, 前 20 行和整份 schema 一次性丢给模型 | 一次 |
+| `single`, `arbitrated` | 完整的 Agent | 多次 |
+
+## 相关的字段分一组
+
+几个日期, 几个金额, 几段长文本, 放在一起看才分得清. 在设置里声明, 一组就由一个 subagent 一起研究, 没有分组的字段仍然各有一个:
+
+```python
+OnboardingConfig(
+    field_agent=FieldAgentConfig(
+        groups={"dates": ("order_date", "ship_date", "delivery_date")}
+    )
+)
 ```
 
 字段之间有固定关系时 (例如下单不晚于发货, 净额加税额等于总额), 在设置里声明, 代码会逐行检查: 见 [字段之间的关系](docs/03-arbitration.md#字段之间的关系).
 
-在代码里使用:
+## 在代码里使用
 
 ```python
 import enum
@@ -103,6 +133,7 @@ print(result.status, result.typed_df, result.run_dir)
 ```text
 runs/<时间>-<文件名>-<随机后缀>/
 ├── fields/<字段>/      notes/*.md  analysis.json  analysis.md  evidence.json  tool_calls.jsonl  run.json
+├── groups/<组>/        notes/*.md  tool_calls.jsonl  run.json    (一起研究的字段, 过程记在这里)
 ├── arbitration/        briefing.md  decision.json  decision.md  tool_calls.jsonl  run.json  final_plan.json
 ├── context/            schema.md  mapping_context.json
 └── manifest.json
@@ -115,4 +146,4 @@ runs/<时间>-<文件名>-<随机后缀>/
 1. [架构](docs/01-architecture.md)
 2. [Dossier: 文件协议](docs/02-dossier-protocol.md)
 3. [仲裁与关卡](docs/03-arbitration.md)
-4. [实测: 仲裁值不值](docs/04-evaluation.md)
+4. [实测: 每一层加了什么, 仲裁值不值](docs/04-evaluation.md)

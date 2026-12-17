@@ -9,13 +9,18 @@ runs/<时间>-<源文件名>-<随机后缀>/
 │   ├── schema.md                  代码写: 全部目标字段的声明
 │   └── mapping_context.json       代码写: 候选列与列画像
 ├── fields/
-│   └── <field_name>/              一个 subagent 一个文件夹
+│   └── <field_name>/              一个目标字段一个文件夹
 │       ├── notes/*.md             Agent 写: 用 write_note 工具边查边记的笔记
 │       ├── analysis.json          Agent 的结论 (结构化, 必有)
 │       ├── analysis.md            同一结论, 给人读
 │       ├── evidence.json          代码写: 相关列的实测证据和两两比较
 │       ├── tool_calls.jsonl       代码写: 每次工具调用的参数和结果
 │       └── run.json               代码写: 轮数, token, 耗时, 错误
+├── groups/                        只在设置了分组时才有
+│   └── <group>/                   一起研究的几个字段, 过程记在这里
+│       ├── notes/*.md             Agent 写
+│       ├── tool_calls.jsonl       代码写
+│       └── run.json               代码写
 └── arbitration/
     ├── briefing.md                代码写: 冲突清单, 仲裁的起点
     ├── decision.json              仲裁的回答, 已读文件, 以及关卡对每个字段的裁定
@@ -25,10 +30,14 @@ runs/<时间>-<源文件名>-<随机后缀>/
     └── final_plan.json            代码写: Plan 校验之后的最终版本
 ```
 
+## 分组的字段
+
+一个 subagent 研究一组字段时, 笔记, 工具调用和运行记录是共用的, 所以放在 `groups/<group>/`. 每个字段的 `analysis.json`, `analysis.md` 和 `evidence.json` 仍然在自己的 `fields/<field_name>/` 里, 那里就不再有 `notes/`, `tool_calls.jsonl` 和 `run.json`. 这样仲裁的阅读要求和关卡的规则都不用区分字段有没有分组. `analysis.json` 里的 `group` 写明它属于哪一组.
+
 ## 写
 
-- **写入边界.** `write_note` 只能在自己字段的 `notes/` 下写 `.md`. 文件名必须是小写字母, 数字, `-`, `_` (在不区分大小写的文件系统上也不会互相覆盖), 大小和数量有上限.
-- **一次尝试一个写入器.** Subagent 失败会重试. 重试前清空该字段的文件夹, 旧写入器同时关闭, 所以不会留下上一次尝试的残余.
+- **写入边界.** `write_note` 只能在自己的 `notes/` 下写 `.md`. 文件名必须是小写字母, 数字, `-`, `_` (在不区分大小写的文件系统上也不会互相覆盖), 大小和数量有上限.
+- **一次尝试一个写入器.** Subagent 失败会重试. 重试前清空它负责的全部文件夹, 旧写入器同时关闭, 所以不会留下上一次尝试的残余.
 - **并发安全.** 同一轮的工具调用会并行执行. 每个写入器有一把锁, 每个文件先写临时文件再改名, 不会出现半个文件.
 - **失败也落盘.** Subagent 崩溃或没给出答案时, `analysis.json` 仍然存在, `status` 是 `failed` 并写明原因.
 - **不复用文件夹.** 运行文件夹必须是新建的, 已存在就报错.
