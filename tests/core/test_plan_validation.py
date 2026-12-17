@@ -6,15 +6,18 @@ import pytest
 from onboarding_arbiter.core.candidates import (
     RankingConfig,
     build_mapping_context,
+    compare_columns,
 )
 from onboarding_arbiter.core.field_spec import Policy
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
-from onboarding_arbiter.core.parsers import DatetimeParser
+from onboarding_arbiter.core.parsers import DatetimeParser, FloatParser, IntParser
 from onboarding_arbiter.core.plan_validation import (
+    FieldSum,
     ValidationConfig,
     attach_issue_evidence,
-    check_field_orders,
+    check_field_relations,
     describe_field_order,
+    describe_field_sum,
     validate_plan,
 )
 from onboarding_arbiter.core.read_table import ROW_NO_COLUMN, RawTable
@@ -446,7 +449,8 @@ class TestFieldOrders:
         assert issue.candidates == ["B", "A"]  # arrived is in order with both
         assert "ordered is never later than shipped" in issue.message
         assert (
-            "ordered (`B`) is later than shipped (`A`) in 2 of 2 rows" in issue.message
+            "ordered (`B`) is later than shipped (`A`) in 2 of the 2 rows"
+            in issue.message
         )
         assert issue.evidence.sample_columns == [ROW_NO_COLUMN, "B", "A"]
         assert len(issue.evidence.sample_rows) == 2
@@ -455,10 +459,54 @@ class TestFieldOrders:
         good = "".join(f"{i}\t2026-01-01\t2026-01-02\t2026-01-03\n" for i in range(20))
         rows = good + "20\t2026-05-05\t2026-01-02\t2026-06-03\n"
         [issue] = self.check(tmp_path, rows)
-        assert "in 1 of 21 rows" in issue.message
+        assert "in 1 of the 21 rows" in issue.message
+        assert "(row 21)" in issue.message
         assert [r[1:] for r in issue.evidence.sample_rows] == [
             ["2026-05-05", "2026-01-02"]
         ]
+
+    def test_every_conflict_has_a_row_among_the_examples(self, tmp_path):
+        early = "".join(
+            f"{i}\t2026-01-02\t2026-01-01\t2026-01-09\n" for i in range(1, 31)
+        )
+        rows = early + "31\t2026-01-01\t2026-01-05\t2026-01-03\n"
+        [issue] = self.check(tmp_path, rows)
+        assert "19, 20, and 10 more)" in issue.message
+        assert "(row 31)" in issue.message
+        row_nos = [r[0] for r in issue.evidence.sample_rows]
+        assert row_nos == [1, 2, 3, 4, 5, 6, 7, 31]
+
+    def test_percent_and_decimal_of_the_same_value_are_equal(self, tmp_path):
+        parser = FloatParser(allow_percent=True)
+        fields = make_fields(
+            order_id_spec(),
+            money_spec("low", parser=parser),
+            money_spec("high", parser=parser),
+        )
+        config = ValidationConfig(field_orders=[("low", "high")])
+        plan = plan_of(order_id="ID", low="Low", high="High")
+        for low, broken in (("35%", False), ("35.0001%", True)):
+            table = write_table(tmp_path, f"ID\tLow\tHigh\n1\t{low}\t0.35\n")
+            assert bool(validate(fields, table, plan, config).issues) is broken
+
+    def test_times_are_compared_as_instants(self, tmp_path):
+        """At the end of summer time one hour happens twice on the clock."""
+        parser = DatetimeParser(
+            formats=("%Y-%m-%dT%H:%M%z",), timezone="America/New_York"
+        )
+        fields = make_fields(
+            order_id_spec(),
+            date_spec("a", parser=parser),
+            date_spec("b", parser=parser),
+        )
+        config = ValidationConfig(field_orders=[("a", "b")])
+        plan = plan_of(order_id="ID", a="A", b="B")
+        earlier, later = "2026-11-01T05:30+0000", "2026-11-01T06:10+0000"
+        for a, b, broken in ((earlier, later, False), (later, earlier, True)):
+            table = write_table(tmp_path, f"ID\tA\tB\n1\t{a}\t{b}\n")
+            assert bool(validate(fields, table, plan, config).issues) is broken
+            counts = compare_columns(fields.a.value, table, "A", "B").counts
+            assert counts["a_greater_than_b"] == int(broken)
 
     @pytest.mark.parametrize("middle", ["", "someday"])
     def test_a_gap_in_the_middle_hides_nothing(self, tmp_path, middle):
@@ -513,4 +561,139 @@ class TestFieldOrders:
             date_spec("at_utc", parser=DatetimeParser(formats=formats, timezone="UTC")),
         )
         with pytest.raises(ValueError, match=re.escape(error)):
-            check_field_orders(fields, ValidationConfig(field_orders=[order]))
+            check_field_relations(fields, ValidationConfig(field_orders=[order]))
+
+
+def money_spec(field_name: str, **overrides):
+    defaults = dict(parser=FloatParser(allow_thousands_sep=True), required=False)
+    return quantity_spec(
+        field_name=field_name,
+        display_name=field_name,
+        candidate_columns=(),
+        **{**defaults, **overrides},
+    )
+
+
+class TestFieldSums:
+    FIELDS = make_fields(
+        order_id_spec(), money_spec("net"), money_spec("tax"), money_spec("gross")
+    )
+    SUM = FieldSum(parts=("net", "tax"), total="gross")
+
+    def check(self, tmp_path, rows, field_sum=SUM, **sources):
+        table = write_table(tmp_path, "ID\tA\tB\tC\n" + rows)
+        sources = {"net": "A", "tax": "B", "gross": "C", **sources}
+        config = ValidationConfig(field_sums=[field_sum])
+        plan = plan_of(order_id="ID", **sources)
+        plan = validate(self.FIELDS, table, plan, config)
+        return attach_issue_evidence(self.FIELDS, table, plan).issues
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            "100\t19\t119",
+            "0.1\t0.2\t0.3",
+            "100\t19\t119.01",  # off by one cent, as rounding can be
+            "100\t19\t118.99",
+            "1,234.50\t0\t1,234.50",
+            "-100\t-19\t-119",
+            "9007199254.11\t0.11\t9007199254.23",
+        ],
+    )
+    def test_rows_that_add_up(self, tmp_path, row):
+        assert self.check(tmp_path, f"1\t{row}\n") == []
+
+    def test_swapped_columns(self, tmp_path):
+        rows = "1\t100\t19\t119\n2\t200\t0\t200\n3\t50\t5\t55\n"
+        [issue] = self.check(tmp_path, rows, net="C", gross="A")
+        assert (issue.field_name, issue.kind) == (None, "sum_conflict")
+        assert issue.candidates == ["C", "B", "A"]
+        assert issue.message == (
+            "In correct data, net plus tax equals gross in every row. With the chosen columns, "
+            "net (`C`) plus tax (`B`) differs from gross (`A`) by more than 0.01 "
+            "in 2 of the 3 rows where all of them have a value (rows 1, 3)."
+        )
+        assert issue.evidence.sample_columns == [ROW_NO_COLUMN, "C", "B", "A"]
+        assert [r[1:] for r in issue.evidence.sample_rows] == [
+            ["119", "19", "100"],
+            ["55", "5", "50"],
+        ]
+
+    def test_tolerance(self, tmp_path):
+        row = "1\t100\t19\t119.02\n"
+        assert [i.kind for i in self.check(tmp_path, row)] == ["sum_conflict"]
+        loose = self.SUM.model_copy(update={"tolerance": 0.02})
+        assert self.check(tmp_path, row, loose) == []
+        exact = self.SUM.model_copy(update={"tolerance": 0.0})
+        assert self.check(tmp_path, "1\t0.1\t0.2\t0.3\n", exact) == []
+
+    def test_missing_values_and_columns_are_not_zero(self, tmp_path):
+        rows = "1\t100\t\t119\n2\t100\tsome\t119\n"
+        assert "sum_conflict" not in [i.kind for i in self.check(tmp_path, rows)]
+        rows = "1\t100\t19\t130\n"
+        assert self.check(tmp_path, rows, tax=None) == []
+        kinds = [i.kind for i in self.check(tmp_path, rows, tax="Nope")]
+        assert kinds == ["invalid_plan"]
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            "1e999\t-1e999\t5",
+            "1e308\t1e308\t5",
+            "1e999\t1\t5",
+            "1\t2\t1e999",
+            "1000000000000\t0\t1000000000001",
+            "5000000000000\t550000000000\t5550000000000.05",
+        ],
+    )
+    def test_extreme_numbers(self, tmp_path, row):
+        assert [i.kind for i in self.check(tmp_path, f"1\t{row}\n")] == ["sum_conflict"]
+
+    def test_whole_numbers_are_added_exactly(self, tmp_path):
+        names = ("a", "b", "c")
+        fields = make_fields(
+            order_id_spec(), *(money_spec(n, parser=IntParser()) for n in names)
+        )
+        field_sum = FieldSum(parts=("a", "b"), total="c", tolerance=0)
+        config = ValidationConfig(field_sums=[field_sum])
+        plan = plan_of(order_id="ID", a="A", b="B", c="C")
+        for total, kinds_ in (
+            (9007199254740993, []),
+            (9007199254740992, ["sum_conflict"]),
+        ):
+            text = f"ID\tA\tB\tC\n1\t9007199254740992\t1\t{total}\n"
+            issues = validate(fields, write_table(tmp_path, text), plan, config).issues
+            assert [i.kind for i in issues] == kinds_
+
+    def test_only_complete_rows_are_counted(self, tmp_path):
+        rows = "1\t100\t\t119\n2\t100\t19\t119\n3\t100\t19\t130\n"
+        [issue] = self.check(tmp_path, rows)
+        assert (
+            "in 1 of the 2 rows where all of them have a value (row 3)" in issue.message
+        )
+
+    def test_description(self):
+        assert describe_field_sum(self.SUM) == "net plus tax equals gross in every row."
+        loose = self.SUM.model_copy(update={"tolerance": 5.0})
+        assert describe_field_sum(loose) == (
+            "net plus tax equals gross in every row, give or take 5."
+        )
+
+    @pytest.mark.parametrize(
+        "parts, total, error",
+        [
+            (("net", "net"), "gross", "different fields"),
+            (("net", "tax"), "net", "different fields"),
+            (("net", "vat"), "gross", "unknown fields: ['vat']"),
+            (("net", "tax"), "order_id", "int or float"),
+        ],
+    )
+    def test_sums_that_cannot_be_checked(self, parts, total, error):
+        config = ValidationConfig(field_sums=[FieldSum(parts=parts, total=total)])
+        with pytest.raises(ValueError, match=re.escape(error)):
+            check_field_relations(self.FIELDS, config)
+
+    def test_a_misspelled_rule_is_not_skipped(self, tmp_path):
+        field_sum = FieldSum(parts=("net", "vat"), total="gross")
+        with pytest.raises(ValueError, match="unknown fields"):
+            self.check(tmp_path, "1\t100\t19\t119\n", field_sum)

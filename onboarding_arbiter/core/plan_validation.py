@@ -12,21 +12,30 @@ from __future__ import annotations
 
 import enum
 import itertools
+import math
 import typing as T
 from collections import Counter
+from fractions import Fraction
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from .candidates import (
     ORDERED_KINDS,
     MappingContext,
     RankingConfig,
+    comparable,
     compare_columns,
     compute_evidence,
     match_name,
 )
 from .field_spec import FieldSpec, Policy, iter_field_specs
-from .mapping_plan import ColumnMapping, IssueEvidence, MappingIssue, MappingPlan
+from .mapping_plan import (
+    ColumnMapping,
+    IssueEvidence,
+    IssueKind,
+    MappingIssue,
+    MappingPlan,
+)
 from .read_table import ROW_NO_COLUMN, RawTable
 
 #: Duplicate identifier values named in the message of an issue.
@@ -35,8 +44,27 @@ MAX_DUPLICATE_EXAMPLES = 5
 MAX_EVIDENCE_ROWS = 8
 #: Rows shown in the evidence of a repeated identifier.
 MAX_DUPLICATE_ROWS = 16
+#: Row numbers named in the message of an issue about rows that break a rule.
+MAX_NAMED_ROWS = 20
+#: Difference every field sum allows by default: amounts rounded one by one.
+DEFAULT_SUM_TOLERANCE = 0.01
 #: Most columns compared pairwise in the evidence of an issue.
 MAX_COMPARED_COLUMNS = 4
+
+
+class FieldSum(BaseModel):
+    """
+    Fields that add up to another field in every row, such as
+    ``FieldSum(parts=("net_amount", "tax_amount"), total="gross_amount")``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # fmt: off
+    parts: tuple[str, ...] = Field(min_length=2)  #: The fields that are added.
+    total: str = Field()  #: The field that holds their sum.
+    tolerance: float = Field(default=DEFAULT_SUM_TOLERANCE, ge=0.0, allow_inf_nan=False)  #: Largest difference that still counts as equal, for amounts rounded one by one. Agents are told it when it is above the default.
+    # fmt: on
 
 
 class ValidationConfig(BaseModel):
@@ -50,6 +78,7 @@ class ValidationConfig(BaseModel):
     allow_column_reuse: bool = Field(default=False)  #: Whether one source column may feed several fields.
     review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another shortlisted column has the same name tier (1 to 3) and parse rate.
     field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
+    field_sums: list[FieldSum] = Field(default_factory=list)  #: Fields that add up to another field. One row that does not add up needs review.
     review_rejected_columns: bool = Field(default=True)  #: Turn a mapping into an issue when it uses a column below the field's minimum parse rate, or ignores such a column that has the field's exact name.
     # fmt: on
 
@@ -76,30 +105,54 @@ def describe_field_order(order: tuple[str, ...], specs: dict[str, FieldSpec]) ->
     return ", and ".join(f"{a} is never {more} than {b}" for a, b in steps) + "."
 
 
-def check_field_orders(
+def describe_field_sum(field_sum: FieldSum) -> str:
+    """
+    One of ``field_sums`` as a sentence for agents and people, such as
+    "net_amount plus tax_amount equals gross_amount in every row."
+    """
+    text = f"{' plus '.join(field_sum.parts)} equals {field_sum.total} in every row"
+    if field_sum.tolerance > DEFAULT_SUM_TOLERANCE:
+        text += f", give or take {field_sum.tolerance:g}"
+    return f"{text}."
+
+
+def _check_relation_fields(
+    what: str, names: tuple[str, ...], specs: dict[str, FieldSpec]
+) -> None:
+    if len(names) < 2 or len(set(names)) < len(names):
+        raise ValueError(f"{what} needs two or more different fields")
+    unknown = [name for name in names if name not in specs]
+    if unknown:
+        raise ValueError(f"{what} names unknown fields: {unknown}")
+
+
+def check_field_relations(
     field_def_enum: type[enum.Enum], validation_config: ValidationConfig
 ) -> None:
     """
-    Check that every field order can be checked with this schema.
+    Check that every field order and field sum can be checked with this schema.
 
-    :raises ValueError: if an order names fewer than two fields, a field twice,
-        an unknown field, or fields whose values cannot be compared.
+    :raises ValueError: if one names too few fields, a field twice, an unknown
+        field, or fields whose values cannot be compared or added.
     """
     specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
     for order in validation_config.field_orders:
-        if len(order) < 2 or len(set(order)) < len(order):
-            raise ValueError(f"field order {order} needs two or more different fields")
-        unknown = [name for name in order if name not in specs]
-        if unknown:
-            raise ValueError(f"field order {order} names unknown fields: {unknown}")
+        what = f"field order {order}"
+        _check_relation_fields(what, order, specs)
         parsers = [specs[name].parser for name in order]
         # A datetime with a timezone cannot be compared with one without.
         types = {(p.kind, getattr(p, "timezone", None) is None) for p in parsers}
         if len(types) > 1 or parsers[0].kind not in ORDERED_KINDS:
             raise ValueError(
-                f"field order {order} needs fields of one type that has an order "
+                f"{what} needs fields of one type that has an order "
                 f"({', '.join(ORDERED_KINDS)}), all with a timezone or all without"
             )
+    for field_sum in validation_config.field_sums:
+        names = (*field_sum.parts, field_sum.total)
+        what = f"field sum {' + '.join(field_sum.parts)} = {field_sum.total}"
+        _check_relation_fields(what, names, specs)
+        if any(specs[name].parser.kind not in ("int", "float") for name in names):
+            raise ValueError(f"{what} needs int or float fields")
 
 
 def _check_structure(
@@ -220,6 +273,125 @@ def _check_identifier(
     return []
 
 
+class _MappedField(T.NamedTuple):
+    """A mapped field, with the typed values of its column, None for a cell without one."""
+
+    name: str
+    column: str
+    values: list[T.Any]
+
+    def __str__(self) -> str:
+        return f"{self.name} (`{self.column}`)"
+
+
+def _mapped_fields(
+    plan: MappingPlan,
+    names: T.Iterable[str],
+    specs: dict[str, FieldSpec],
+    raw_table: RawTable,
+) -> list[_MappedField]:
+    """
+    Those of the named fields that have an existing column, in the given order.
+    """
+    fields = []
+    for name in names:
+        mapping = plan.get_mapping(name)
+        if mapping is not None and mapping.source_column in raw_table.columns:
+            column = mapping.source_column
+            parse = specs[name].parser.parse
+            values = [parse(raw).value for raw in raw_table.df[column].to_list()]
+            fields.append(_MappedField(name, column, values))
+    return fields
+
+
+class _Conflict(T.NamedTuple):
+    """Rows whose values break a rule, and what is wrong with them."""
+
+    text: str
+    row_nos: list[int]
+
+
+def _find_conflict(
+    raw_table: RawTable,
+    fields: list[_MappedField],
+    is_broken: T.Callable[..., bool],
+    what: str,
+) -> _Conflict | None:
+    """
+    The rows whose values break a rule, or None. Only rows where every field
+    has a value are checked.
+
+    :param what: how the fields relate in those rows, such as "a is later than b".
+    """
+    broken = []
+    checked = 0
+    row_nos = raw_table.df[ROW_NO_COLUMN].to_list()
+    columns = [field.values for field in fields]
+    for row_no, *values in zip(row_nos, *columns, strict=True):
+        if any(value is None for value in values):
+            continue
+        checked += 1
+        if is_broken(*values):
+            broken.append(row_no)
+    if not broken:
+        return None
+    named = ", ".join(str(row_no) for row_no in broken[:MAX_NAMED_ROWS])
+    if len(broken) > MAX_NAMED_ROWS:
+        named += f", and {len(broken) - MAX_NAMED_ROWS} more"
+    word = "row" if len(broken) == 1 else "rows"
+    text = (
+        f"{what} in {len(broken)} of the {checked} rows "
+        f"where all of them have a value ({word} {named})"
+    )
+    return _Conflict(text, broken)
+
+
+def _conflict_issue(
+    kind: IssueKind,
+    rule: str,
+    conflicts: list[_Conflict],
+    fields: list[_MappedField],
+    raw_table: RawTable,
+) -> MappingIssue:
+    """
+    An issue about rows that break a rule between fields, with some rows of
+    every conflict as evidence. Which field has the wrong column cannot be
+    known, so the issue names no field.
+    """
+    # The first row of every conflict, then the second of every one, and so on.
+    in_turn = itertools.zip_longest(*(conflict.row_nos for conflict in conflicts))
+    row_nos = dict.fromkeys(
+        row_no for turn in in_turn for row_no in turn if row_no is not None
+    )
+    candidates = list(dict.fromkeys(field.column for field in fields))
+    header, rows = _sample_rows(
+        raw_table, candidates, list(row_nos)[:MAX_EVIDENCE_ROWS]
+    )
+    found = "; ".join(conflict.text for conflict in conflicts)
+    return MappingIssue(
+        field_name=None,
+        kind=kind,
+        candidates=candidates,
+        message=f"In correct data, {rule} With the chosen columns, {found}.",
+        suggestion=(
+            "Check which column holds which field, and name the columns after what they mean. "
+            "If the columns are right, correct the rows that break the rule."
+        ),
+        evidence=IssueEvidence(sample_columns=header, sample_rows=rows),
+    )
+
+
+def _is_greater(a: T.Any, b: T.Any) -> bool:
+    """
+    Whether one typed value is later or larger than another of the same type.
+    Numbers that differ only by float rounding, such as 35% and 0.35, are equal.
+    """
+    a, b = comparable(a), comparable(b)
+    if isinstance(a, float) and math.isclose(a, b, rel_tol=1e-15):
+        return False
+    return a > b
+
+
 def _check_field_order(
     plan: MappingPlan,
     order: tuple[str, ...],
@@ -229,59 +401,67 @@ def _check_field_order(
     """
     An order_conflict issue when the mapped columns break one of
     ``field_orders`` in any row. Every pair of mapped fields is compared, so an
-    unmapped field or an empty value in the middle hides nothing. Which field
-    has the wrong column cannot be known, so the issue names no field. Empty
-    values and values that fail to parse are left to the executor.
+    unmapped field or an empty value in the middle hides nothing. Empty values
+    and values that fail to parse are left to the executor.
     """
-    row_nos = raw_table.df[ROW_NO_COLUMN].to_list()
-    columns: dict[str, str] = {}
-    values: dict[str, list[T.Any]] = {}
-    for field_name in order:
-        mapping = plan.get_mapping(field_name)
-        if mapping is not None and mapping.source_column in raw_table.columns:
-            parse = specs[field_name].parser.parse
-            raws = raw_table.df[mapping.source_column].to_list()
-            columns[field_name] = mapping.source_column
-            values[field_name] = [parse(raw).value for raw in raws]
+    fields = _mapped_fields(plan, order, specs, raw_table)
     more = "later" if _is_time(specs[order[0]]) else "larger"
     conflicts = []
     involved: set[str] = set()
-    bad_row_nos: set[int] = set()
-    for a, b in itertools.combinations(columns, 2):
-        compared = [
-            (row_no, value_a > value_b)
-            for row_no, value_a, value_b in zip(
-                row_nos, values[a], values[b], strict=True
-            )
-            if value_a is not None and value_b is not None
-        ]
-        broken = [row_no for row_no, is_broken in compared if is_broken]
-        if broken:
-            involved |= {a, b}
-            bad_row_nos.update(broken)
-            conflicts.append(
-                f"{a} (`{columns[a]}`) is {more} than {b} (`{columns[b]}`) "
-                f"in {len(broken)} of {len(compared)} rows"
-            )
+    for a, b in itertools.combinations(fields, 2):
+        conflict = _find_conflict(
+            raw_table, [a, b], _is_greater, f"{a} is {more} than {b}"
+        )
+        if conflict is not None:
+            conflicts.append(conflict)
+            involved |= {a.name, b.name}
     if not conflicts:
         return None
-    candidates = list(dict.fromkeys(columns[f] for f in order if f in involved))
-    header, rows = _sample_rows(
-        raw_table, candidates, sorted(bad_row_nos)[:MAX_EVIDENCE_ROWS]
+    return _conflict_issue(
+        "order_conflict",
+        describe_field_order(order, specs),
+        conflicts,
+        [field for field in fields if field.name in involved],
+        raw_table,
     )
-    return MappingIssue(
-        field_name=None,
-        kind="order_conflict",
-        candidates=candidates,
-        message=(
-            f"In correct data, {describe_field_order(order, specs)} "
-            f"With the chosen columns, {'; '.join(conflicts)}."
-        ),
-        suggestion=(
-            "Check which column holds which field, and name the columns after what they mean. "
-            "If the columns are right, correct the rows that break the order."
-        ),
-        evidence=IssueEvidence(sample_columns=header, sample_rows=rows),
+
+
+def _check_field_sum(
+    plan: MappingPlan,
+    field_sum: FieldSum,
+    specs: dict[str, FieldSpec],
+    raw_table: RawTable,
+) -> MappingIssue | None:
+    """
+    A sum_conflict issue when the mapped columns break one of ``field_sums`` in
+    any row. Nothing is checked unless every field of the sum has a column, and
+    a row only when every one has a value: what is missing need not be zero.
+    """
+    names = (*field_sum.parts, field_sum.total)
+    fields = _mapped_fields(plan, names, specs, raw_table)
+    if len(fields) < len(names):
+        return None
+
+    def is_broken(*values: float) -> bool:
+        if not all(math.isfinite(value) for value in values):
+            return True  # such as 1e999, which no sum can confirm
+        *parts, total = (Fraction(value) for value in values)
+        # What reading the numbers as floats can add: 119.01 is not exactly
+        # 119.01, so it is a little more than 0.01 away from 100 + 19.
+        ulps = [math.ulp(value) for value in values if isinstance(value, float)]
+        rounding = len(values) * max(ulps, default=0.0)
+        return abs(sum(parts) - total) > field_sum.tolerance + rounding
+
+    *parts, total = fields
+    what = (
+        f"{' plus '.join(map(str, parts))} differs from {total} "
+        f"by more than {field_sum.tolerance:g}"
+    )
+    conflict = _find_conflict(raw_table, fields, is_broken, what)
+    if conflict is None:
+        return None
+    return _conflict_issue(
+        "sum_conflict", describe_field_sum(field_sum), [conflict], fields, raw_table
     )
 
 
@@ -415,16 +595,17 @@ def validate_plan(
       field's review threshold; then a rejected column (``review_rejected_columns``),
       or else a tie with another shortlisted column (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
-    - rows that break one of ``field_orders``, which must have passed
-      :func:`check_field_orders`.
+    - rows that break one of ``field_orders`` or ``field_sums``.
 
     :param context: the Mapping Context the plan was made from; the tie check
         reads its shortlists.
     :param ranking_config: the config that built ``context``; the rejected
         column check reads its minimum parse rates.
+    :raises ValueError: if a field order or field sum does not fit the schema.
     """
     if validation_config is None:
         validation_config = ValidationConfig()
+    check_field_relations(field_def_enum, validation_config)
     if ranking_config is None:
         ranking_config = RankingConfig()
     specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
@@ -476,6 +657,10 @@ def validate_plan(
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))
     for order in validation_config.field_orders:
         conflict = _check_field_order(plan, order, specs, raw_table)
+        if conflict is not None:
+            new_issues.append(conflict)
+    for field_sum in validation_config.field_sums:
+        conflict = _check_field_sum(plan, field_sum, specs, raw_table)
         if conflict is not None:
             new_issues.append(conflict)
     issues = list(plan.issues)
@@ -602,7 +787,8 @@ def attach_issue_evidence(
     - duplicate_identifier: the repeated values and their rows.
 
     Issues without a known field, or of other kinds, are left as they are. So is
-    the evidence of an order_conflict, which the check itself attaches.
+    the evidence of an order_conflict and a sum_conflict, which the checks
+    themselves attach.
     """
     if ranking_config is None:
         ranking_config = RankingConfig()

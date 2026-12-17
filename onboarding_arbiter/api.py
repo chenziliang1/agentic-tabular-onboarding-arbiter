@@ -104,6 +104,7 @@ from .core.pipeline import (
     single_mapping_step,
 )
 from .core.plan_validation import (
+    FieldSum,
     ValidationConfig,
     attach_issue_evidence,
     validate_plan,
@@ -167,6 +168,7 @@ __all__ = [
     "FieldReport",
     "FieldRuling",
     "FieldSpec",
+    "FieldSum",
     "FileFormat",
     "Finding",
     "FindingKind",

@@ -105,6 +105,25 @@ def test_every_mix_up_of_the_dates_is_caught(case):
         assert "**Rows from the file**" in report
 
 
+@pytest.mark.parametrize("case", GOLDEN_CASES, ids=lambda case: case.filename)
+def test_a_wrong_total_is_caught(case):
+    """
+    Net and tax swapped still add up, so only mix-ups that move the total to
+    another column can be caught.
+    """
+    amounts = {f: c for f, c in case.sources.items() if f.endswith("_amount")}
+    for columns in itertools.permutations(amounts.values()):
+        mixed = dict(zip(amounts, columns, strict=True))
+        result = onboard_with(case, **mixed)
+        kinds = [i.kind for i in result.plan.issues]
+        if mixed["gross_amount"] == amounts["gross_amount"]:
+            assert "sum_conflict" not in kinds
+        else:
+            assert "sum_conflict" in kinds
+            report = render_report(result)
+            assert "rows contradict the sum of its fields" in report
+
+
 @pytest.mark.parametrize("dates", [("Date 1", "Date 2"), ("Date 2", "Date 1")])
 def test_a_guess_about_undecidable_dates_is_caught(dates):
     case = GOLDEN_CASES[3]

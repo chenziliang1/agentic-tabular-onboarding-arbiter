@@ -20,13 +20,14 @@ from pydantic import BaseModel, Field
 from .candidates import CandidateEvidence, ColumnComparison
 
 #: Why a field could not be resolved. The agent raises every kind except
-#: order_conflict and invalid_plan, which only plan validation raises.
+#: order_conflict, sum_conflict, and invalid_plan, which only plan validation raises.
 IssueKind = T.Literal[
     "no_candidate",
     "ambiguous",
     "bad_values",
     "duplicate_identifier",
     "order_conflict",
+    "sum_conflict",
     "invalid_plan",
     "other",
 ]

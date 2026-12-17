@@ -12,9 +12,11 @@ one column against one field; the other functions build on it.
 
 from __future__ import annotations
 
+import datetime
 import difflib
 import enum
 import random
+import typing as T
 from collections import Counter
 
 from pydantic import BaseModel, Field
@@ -180,6 +182,17 @@ class ColumnComparison(BaseModel):
         return text + "."
 
 
+def comparable(value: T.Any) -> T.Any:
+    """
+    A typed value as it must be compared: a datetime with a timezone in UTC,
+    because Python compares two of the same zone by the clock on the wall, which
+    is wrong in the hour that is repeated when summer time ends.
+    """
+    if isinstance(value, datetime.datetime) and value.tzinfo is not None:
+        return value.astimezone(datetime.timezone.utc)
+    return value
+
+
 def compare_columns(
     spec: FieldSpec, raw_table: RawTable, column_a: str, column_b: str
 ) -> ColumnComparison:
@@ -202,11 +215,12 @@ def compare_columns(
         if not (result_a.ok and result_b.ok) or result_a.is_null or result_b.is_null:
             not_comparable += 1
             continue
-        if result_a.value == result_b.value:
+        value_a, value_b = comparable(result_a.value), comparable(result_b.value)
+        if value_a == value_b:
             outcome = "a_equal_b"
         elif not ordered:
             outcome = "a_differs_from_b"
-        elif result_a.value < result_b.value:
+        elif value_a < value_b:
             outcome = "a_less_than_b"
         else:
             outcome = "a_greater_than_b"

@@ -96,10 +96,10 @@ def test_default_templates_exist():
 
 def test_decision_issue_kinds_follow_issue_kinds():
     """
-    The agent can raise every issue kind except the two of plan validation, plus "none".
+    The agent can raise every issue kind except those of plan validation, plus "none".
     """
     agent_kinds = set(T.get_args(DecisionIssueKind))
-    validation_only = {"order_conflict", "invalid_plan"}
+    validation_only = {"order_conflict", "sum_conflict", "invalid_plan"}
     assert agent_kinds == set(T.get_args(IssueKind)) - validation_only | {"none"}
 
 

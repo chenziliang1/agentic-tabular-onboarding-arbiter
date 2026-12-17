@@ -20,10 +20,18 @@ from onboarding_arbiter.core.pipeline import (
     single_mapping_step,
 )
 from onboarding_arbiter.core.plan_validation import (
+    FieldSum,
     ValidationConfig,
 )
 from tests.agents import decide, field_of, read_all, report
-from tests.fixtures import make_fields, mapping, plan_of, write_file
+from tests.fixtures import (
+    make_fields,
+    mapping,
+    order_id_spec,
+    plan_of,
+    quantity_spec,
+    write_file,
+)
 from tests.scripted_model import ScriptedModel
 
 FIELDS = make_fields()
@@ -114,6 +122,63 @@ def agents(turn):
     if "You are the arbiter" in turn.system_prompt and turn.number == 1:
         return read_all(turn)
     return decide(**ANSWERS)
+
+
+class TestRelations:
+    """Field orders and field sums: told to every agent, checked before any runs."""
+
+    FIELDS = make_fields(
+        order_id_spec(),
+        *(
+            quantity_spec(field_name=name, display_name=name, candidate_columns=())
+            for name in ("a", "b", "c")
+        ),
+    )
+    ANSWERS = {"order_id": "ID", "a": "A", "b": "B", "c": "C"}
+
+    def run(self, tmp_path, mode, validation):
+        def script(turn):
+            field = field_of(turn)
+            if field is not None:
+                return report(self.ANSWERS[field])
+            if mode == "arbitrated" and turn.number == 1:
+                return read_all(turn)
+            return decide(**self.ANSWERS)
+
+        self.model = ScriptedModel(script)
+        return onboard(
+            self.FIELDS,
+            write_file(tmp_path, "ID\tA\tB\tC\n1\t2\t3\t5\n"),
+            model=self.model,
+            mode=mode,
+            runs_dir=tmp_path / "runs",
+            onboarding_config=OnboardingConfig(validation=validation),
+        )
+
+    @pytest.mark.parametrize("mode", ["single", "arbitrated"])
+    def test_every_agent_is_told(self, tmp_path, mode):
+        validation = ValidationConfig(
+            field_orders=[("a", "b")],
+            field_sums=[FieldSum(parts=("a", "b"), total="c")],
+        )
+        assert self.run(tmp_path, mode, validation).status == "success"
+        assert self.model.turns
+        for turn in self.model.turns:
+            assert "- a is never larger than b.\n" in turn.system_prompt
+            assert "- a plus b equals c in every row.\n" in turn.system_prompt
+
+    @pytest.mark.parametrize("mode", ["single", "arbitrated"])
+    @pytest.mark.parametrize(
+        "rules",
+        [
+            dict(field_orders=[("a", "typo")]),
+            dict(field_sums=[FieldSum(parts=("a", "typo"), total="c")]),
+        ],
+    )
+    def test_a_misspelled_rule_costs_nothing(self, tmp_path, mode, rules):
+        with pytest.raises(ValueError, match="unknown fields"):
+            self.run(tmp_path, mode, ValidationConfig(**rules))
+        assert self.model.turns == []
 
 
 @pytest.mark.parametrize("extra_tools", [None, [one_more_tool]])

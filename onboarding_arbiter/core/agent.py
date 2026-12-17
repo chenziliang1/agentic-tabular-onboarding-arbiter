@@ -46,7 +46,11 @@ from .mapping_plan import (
     MappingPlan,
     ToolUsage,
 )
-from .plan_validation import ValidationConfig, describe_field_order
+from .plan_validation import (
+    ValidationConfig,
+    describe_field_order,
+    describe_field_sum,
+)
 from .read_table import ROW_NO_COLUMN, RawTable, clip_value
 from .templating import (
     TEMPLATES_DIR,
@@ -97,7 +101,7 @@ class AgentConfig(BaseModel):
 
     # fmt: off
     max_turns: int = Field(default=DEFAULT_MAX_TURNS, ge=1)  #: Most model turns before the agent must answer.
-    cross_field_notes: list[str] = Field(default_factory=list)  #: Facts relating fields, such as "net_amount plus tax_amount equals gross_amount". Put orders in ValidationConfig.field_orders instead: agents are told those too, and code checks them.
+    cross_field_notes: list[str] = Field(default_factory=list)  #: Facts relating fields, in plain language. Put orders and sums in ValidationConfig (field_orders, field_sums) instead: agents are told those too, and code checks them.
     extra_instructions: list[str] = Field(default_factory=list)  #: Anything else the agent must follow, in plain language.
     system_prompt_template: Path | None = Field(default=None)  #: Replaces the default system prompt template.
     user_prompt_template: Path | None = Field(default=None)  #: Replaces the default user message template.
@@ -105,8 +109,9 @@ class AgentConfig(BaseModel):
 
 
 #: An issue the agent can raise, or "none" when the field is decided: every
-#: :data:`~.mapping_plan.IssueKind` except order_conflict and invalid_plan,
-#: which only plan validation raises. A test keeps the two lists in step.
+#: :data:`~.mapping_plan.IssueKind` except order_conflict, sum_conflict,
+#: and invalid_plan, which only plan validation raises. A test keeps the two
+#: lists in step.
 DecisionIssueKind = T.Literal[
     "none", "no_candidate", "ambiguous", "bad_values", "duplicate_identifier", "other"
 ]
@@ -222,14 +227,15 @@ def cross_field_facts(
     validation_config: ValidationConfig,
 ) -> list[str]:
     """
-    What every agent is told about how fields relate: the field orders that
-    plan validation checks, then the notes.
+    What every agent is told about how fields relate: the field orders and
+    field sums that plan validation checks, then the notes.
     """
     by_name = {spec.field_name: spec for spec in specs}
     orders = [
         describe_field_order(order, by_name) for order in validation_config.field_orders
     ]
-    return [*orders, *agent_config.cross_field_notes]
+    sums = [describe_field_sum(s) for s in validation_config.field_sums]
+    return [*orders, *sums, *agent_config.cross_field_notes]
 
 
 def build_system_prompt(
