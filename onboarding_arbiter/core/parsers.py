@@ -83,6 +83,16 @@ _ISO_DATETIME_PATTERN = re.compile(
 _EXCEL_DAY_ZERO = ("1899-12-30", "1899-12-31")
 
 
+def _is_excel_day_zero(text: str) -> bool:
+    """
+    Whether a text is what :func:`~.read_table.read_table` makes of a date cell
+    without a date. Always with a time, so a date written as 1899-12-31 stays one.
+    """
+    return text.startswith(_EXCEL_DAY_ZERO) and bool(
+        _ISO_DATETIME_PATTERN.fullmatch(text)
+    )
+
+
 def _reads_iso(formats: tuple[str, ...]) -> bool:
     """
     Whether ISO dates may be read besides the formats: not when one of them
@@ -468,6 +478,8 @@ class DateParser(BaseParser):
     # fmt: on
 
     def _parse_text(self, text: str) -> ParseResult:
+        if _is_excel_day_zero(text):
+            return ParseResult.failure(f"{text!r} is how Excel stores no date")
         for fmt in self.formats:
             try:
                 parsed = datetime.datetime.strptime(text, fmt)
@@ -476,8 +488,6 @@ class DateParser(BaseParser):
             return ParseResult.success(parsed.date())
         iso = _ISO_DATE_PATTERN.fullmatch(text)
         if iso is not None and _reads_iso(self.formats):
-            if iso[1] in _EXCEL_DAY_ZERO:
-                return ParseResult.failure(f"{text!r} is how Excel stores no date")
             try:
                 return ParseResult.success(datetime.date.fromisoformat(iso[1]))
             except ValueError:
@@ -535,6 +545,8 @@ class DatetimeParser(BaseParser):
         return self
 
     def _parse_text(self, text: str) -> ParseResult:
+        if _is_excel_day_zero(text):
+            return ParseResult.failure(f"{text!r} is how Excel stores no date")
         for fmt in self.formats:
             try:
                 parsed = datetime.datetime.strptime(text, fmt)
@@ -542,8 +554,6 @@ class DatetimeParser(BaseParser):
                 continue
             return self._apply_timezone(text, parsed)
         if _ISO_DATETIME_PATTERN.fullmatch(text) and _reads_iso(self.formats):
-            if text.startswith(_EXCEL_DAY_ZERO):
-                return ParseResult.failure(f"{text!r} is how Excel stores no date")
             try:
                 parsed = datetime.datetime.fromisoformat(text)
                 return self._apply_timezone(text, parsed)

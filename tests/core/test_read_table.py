@@ -230,19 +230,35 @@ class TestWhatTheFileDoesNotSay:
         "text, named",
         [
             # Both split every line into two.
-            ("Name;Price, EUR\nA;1,50\nB;2,75\n", "',', ';' split every line"),
+            ("Name;Price, EUR\nA;1,50\nB;2,75\n", "',', ';' might"),
             # Two decimal commas a line: the comma gives even more cells.
-            ("A, b;C, d\n1,5;2,5\n", "',', ';' split every line"),
-            # A line that is too short, and a title above the header.
-            ("id;qty;note\n1;5;x\n2;6\n3;7;y\n", "';' split some lines"),
-            ("id;price\n1;5,5\n2\n3;7,5\n", "';' split some lines"),
-            ("Report\nid;qty\n1;2\n3;4\n", "';' split some lines"),
+            ("A, b;C, d\n1,5;2,5\n", "',', ';' might"),
+            # The same with a short line.
+            ("Name;Price, EUR;Note\nA;1,50;x\nB;2,75\nC;3,25;y\n", "',', ';' might"),
+            # A title above the header, and a header unlike the lines.
+            ("Report\nid;qty\n1;2\n3;4\n", "';' might"),
+            ("id;qty;note\n1;2\n3;4\n", "';' might"),
         ],
     )
     def test_doubtful_separator(self, tmp_path, text, named):
         path = write(tmp_path / "a.csv", text)
         with pytest.raises(ValueError, match=named):
             read_table(path)
+
+    @pytest.mark.parametrize(
+        "text, header",
+        [
+            ("id;qty;note\n1;5;x\n2;6\n3;7;y\n", ["id", "qty", "note"]),
+            ("id;price\n1;5,5\n2\n3;7,5\n", ["id", "price"]),
+            ("id,tags,note\n1,a;b,x\n2,c;d\n3,e;f,z\n", ["id", "tags", "note"]),
+            ("id,a (new|old)\n1,2\n2,3\nTotal\n", ["id", "a (new|old)"]),
+            ('id,note\n1,"a;\nb;"\n2,"c; d, e"\n', ["id", "note"]),
+            ("id;qty;\n1;2;\n\n3;4;\n", ["id", "qty", "column_3"]),
+            ("a;b\n", ["a", "b"]),
+        ],
+    )
+    def test_short_lines_and_other_marks_in_the_text(self, tmp_path, text, header):
+        assert read_table(write(tmp_path / "a.csv", text)).columns == header
 
     def test_lines_with_too_many_cells(self, tmp_path):
         path = write(tmp_path / "a.csv", "a;b\n1;2;3\n")

@@ -161,8 +161,8 @@ The run failed; nothing was loaded.
 
 There were doubts about these points. A person decided, and that decision was followed.
 
-{% for issue in result.plan.settled %}
-- {{ (issue.field_name | code) if issue.field_name else "The plan" }}: {{ issue.message | prose }}
+{% for issue, decision in result.plan.settled_lines() %}
+- {{ (issue.field_name | code) if issue.field_name else "The plan" }}: {{ issue.message | prose }} Decision: {{ decision | prose }}.
 {% endfor %}
 
 {% endif %}

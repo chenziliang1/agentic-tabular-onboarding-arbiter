@@ -72,7 +72,7 @@ def test_a_tie_is_decided(saved):
     assert (doubt.field_name, doubt.kind) == ("order_date", "ambiguous")
     report = render_report(result)
     assert "## Settled by a person" in report
-    assert "A person chose `Date 1`." in report
+    assert "Decision: `Date 1`." in report
     assert "| decided |" in report
 
 
@@ -198,6 +198,22 @@ def test_answers_that_break_a_rule_are_a_new_question(saved):
     result = again(path, accepted=["order_date", "ship_date"])
     assert result.status == "success"
     assert "order_conflict" in {i.kind for i in result.plan.settled}
+
+
+def test_the_last_decision_counts(saved):
+    """Also for a doubt that does not concern the column chosen in the end."""
+    text = ROWS.replace("\tQty", "\tQty\tPlaced").replace(
+        "5\t1\n", "5\t1\t2026-10-01\n"
+    )
+    text = text.replace("6\t2\n", "6\t2\t2026-10-02\n")
+    other = MappingIssue(field_name="quantity", kind="other", message="In boxes?")
+    _, path = saved(text, issues=[other], **PLAN)
+    save_plan(again(path, {"order_date": "Date 1"}), path)
+    result = again(path, {"order_date": "Placed"}, ["quantity"])
+    assert result.status == "success"
+    decisions = {i.field_name: decision for i, decision in result.plan.settled_lines()}
+    assert decisions == {"order_date": "`Placed`", "quantity": "`Qty`"}
+    assert "Decision: `Placed`." in render_report(result)
 
 
 def test_doubts_of_an_agent_are_kept(saved):

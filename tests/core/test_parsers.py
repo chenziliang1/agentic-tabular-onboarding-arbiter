@@ -548,6 +548,8 @@ class TestDatesFromExcelAndDatabases:
         # Excel writes these for a date cell that holds no date.
         (DateParser(formats=("%m/%d/%Y",)), "1899-12-31 00:00:00"),
         (DatetimeParser(formats=("%m/%d/%Y %H:%M",)), "1899-12-31 09:30:00"),
+        (DatetimeParser(formats=("%Y-%m-%d %H:%M:%S",)), "1899-12-31 09:30:00"),
+        (DateParser(formats=("%Y-%m-%d %H:%M:%S",)), "1899-12-31 00:00:00"),
         # Nobody writes 123 like this.
         (FloatParser(), "0,123"),
         (FloatParser(decimal_comma=True), "0.123"),
@@ -559,6 +561,13 @@ class TestDatesFromExcelAndDatabases:
 )
 def test_no_number_or_date_is_better_than_a_wrong_one(parser, text):
     assert_failed(parser.parse(text))
+
+
+def test_a_date_written_in_1899():
+    assert_ok(
+        DateParser(formats=("%Y-%m-%d",)).parse("1899-12-31"),
+        datetime.date(1899, 12, 31),
+    )
 
 
 def test_the_longest_currency_symbol_wins():

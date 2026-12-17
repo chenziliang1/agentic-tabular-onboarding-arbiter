@@ -99,6 +99,22 @@ class MappingPlan(BaseModel):
         """
         return not self.issues
 
+    def settled_lines(self) -> list[tuple[MappingIssue, str]]:
+        """
+        Every settled doubt with what the person decided in the end.
+        """
+        lines = []
+        for issue in self.settled:
+            mapping = self.get_mapping(issue.field_name) if issue.field_name else None
+            if mapping is None:
+                decision = "accepted"
+            elif mapping.source_column is None:
+                decision = "no column"
+            else:
+                decision = f"`{mapping.source_column}`"
+            lines.append((issue, decision))
+        return lines
+
     def get_mapping(self, field_name: str) -> ColumnMapping | None:
         """
         The mapping of one field, or None.

@@ -623,11 +623,11 @@ def _check_tie(
         candidates=columns,
         message=(
             f"{names} match {mapping.field_name} equally well: same name tier ({chosen.name_tier}) and parse rate "
-            f"({chosen.parse_rate:.2f}). The data alone cannot tell which one it is. "
+            f"({chosen.parse_rate:.2f}). The data alone cannot tell which one it is."
             + (
-                f"A person chose `{chosen.column}`."
+                ""
                 if mapping.confirmed
-                else f"The agent leaned towards `{chosen.column}`: {mapping.rationale}"
+                else f" The agent leaned towards `{chosen.column}`: {mapping.rationale}"
             )
         ),
         suggestion=f"Name the columns after what they mean, so the one holding {mapping.field_name} is clear.",
@@ -678,10 +678,9 @@ def _check_rejected_columns(
         if evidence.null_rate < 1.0 and evidence.parse_rate < min_parse_rate:
             examples = ", ".join(evidence.failed_examples)
             used = "no column" if source is None else f"`{source}`"
-            if mapping.confirmed:
-                who = f"A person chose {used} instead."
-            else:
-                who = f"The agent used {used} instead: {mapping.rationale}"
+            who = ""
+            if not mapping.confirmed:
+                who = f"The agent used {used} instead: {mapping.rationale} "
             return MappingIssue(
                 field_name=spec.field_name,
                 kind="bad_values",
@@ -689,7 +688,7 @@ def _check_rejected_columns(
                 message=(
                     f"`{column}` has the exact name of {spec.field_name}, but only {evidence.parse_rate:.0%} of its "
                     f"values parse, below the {min_parse_rate:.0%} this field requires. "
-                    f"{who} Values that fail: {examples}."
+                    f"{who}Values that fail: {examples}."
                 ),
                 suggestion=f"Write every {spec.display_name} value in one accepted format: {spec.parser.describe()}.",
             )

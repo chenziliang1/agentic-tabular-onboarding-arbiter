@@ -381,8 +381,9 @@ def show_result(
     print(f"status: {result.status}")
     for mapping in result.plan.mappings:
         print(f"  {mapping.field_name} <- {mapping.source_column or '(none)'}")
-    for issue in result.plan.settled:
-        print(f"  ! {issue.field_name or 'plan'}: settled by you: {issue.message}")
+    for issue, decision in result.plan.settled_lines():
+        name = issue.field_name or "plan"
+        print(f"  ! {name}: you decided on {decision} although: {issue.message}")
     for issue in result.plan.issues:
         print(f"  ? {issue.field_name or 'plan'}: {issue.kind}: {issue.message}")
     if result.run_dir is not None:

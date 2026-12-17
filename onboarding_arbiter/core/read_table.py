@@ -198,36 +198,33 @@ def _widths(text: str, separator: str) -> list[int]:
 
 def _find_separator(text: str, filename: str) -> str:
     """
-    The one separator that splits the first lines into equally many cells. A
-    comma when none splits the header, as in a file of one column.
+    The one separator that splits the header and at least half of the first
+    lines into equally many cells; the other lines may be short. A comma when
+    none splits anything, as in a file of one column.
 
-    :raises ValueError: if several split them evenly, or if one splits the
-        header, or most other lines, but not all evenly.
+    :raises ValueError: if several do, or if one splits the lines but not the
+        header, as under a title, or the header but not the lines.
     """
-    even, uneven = [], []
+    fitting, doubtful = [], []
     for separator in SEPARATORS:
-        widths = _widths(text, separator)
-        if not widths or max(widths) < 2:
-            continue
-        if min(widths) == max(widths):
-            even.append(separator)
-            continue
-        # Lines that agree on more than one cell: the table under a title.
-        usual = max(set(widths[1:]), key=widths[1:].count, default=1)
-        if widths[0] > 1 or (usual > 1 and widths[1:].count(usual) > len(widths) / 2):
-            uneven.append(separator)
-    if len(even) == 1:
-        return even[0]
-    if even or uneven not in ([], [","]):
-        what = (
-            "split every line evenly"
-            if even
-            else "split some lines, none of them all evenly"
+        header, *lines = _widths(text, separator) or [1]
+        usual = max(set(lines), key=lines.count, default=header)
+        if header > 1 and lines.count(header) >= len(lines) / 2:
+            fitting.append(separator)
+        elif header > 1 or (usual > 1 and lines.count(usual) > len(lines) / 2):
+            doubtful.append(separator)
+    if len(fitting) == 1:
+        return fitting[0]
+    if fitting or doubtful not in ([], [","]):
+        found = ", ".join(map(repr, fitting or doubtful))
+        why = (
+            "each splits the lines evenly"
+            if fitting
+            else "the lines do not match the first one"
         )
         raise ValueError(
-            f"cannot tell what separates the cells of {filename!r}: "
-            f"{', '.join(map(repr, even or uneven))} {what}. Name the separator, and "
-            "see that the first line is the header"
+            f"cannot tell what separates the cells of {filename!r}: {found} might, "
+            f"but {why}. Name the separator, and see that the first line is the header"
         )
     return ","
 
