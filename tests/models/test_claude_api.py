@@ -3,15 +3,18 @@ The real Strands model and Anthropic client against a stand-in for the API that
 refuses what Claude Sonnet 5.5 refuses.
 """
 
+import gc
+import http.server
 import json
+import threading
 
 import anthropic
-import httpx2
 import pytest
 
 from onboarding_arbiter.core.agent import AgentAnswer, ask, new_agent
 from onboarding_arbiter.core.dossier import FieldReport
 from onboarding_arbiter.core.pipeline import onboard
+from onboarding_arbiter.models import claude_api
 from onboarding_arbiter.models.claude_api import claude_api_model
 from onboarding_arbiter.use_cases.distributor_sales import (
     ONBOARDING_CONFIG,
@@ -67,39 +70,61 @@ def message(*blocks: dict, stop_reason: str) -> str:
 class FakeApi:
     """Answers with ``script(request body)`` and keeps every request."""
 
-    def __init__(self, script):
+    def __init__(self, script, url: str):
         self.script = script
+        self.url = url
         self.requests = []
 
-    def handle(self, request: httpx2.Request) -> httpx2.Response:
-        body = json.loads(request.content)
+    def reply(self, body: dict) -> tuple[int, str, str]:
         self.requests.append(body)
         if body.get("tool_choice", {}).get("type") in ("any", "tool"):
-            return self.error(400, "invalid_request_error", FORCED)
-        reply = self.script(body)
-        if isinstance(reply, httpx2.Response):
-            return reply
-        headers = {"content-type": "text/event-stream"}
-        return httpx2.Response(200, text=reply, headers=headers)
-
-    @staticmethod
-    def error(status: int, kind: str, text: str) -> httpx2.Response:
-        error = {"type": "error", "error": {"type": kind, "message": text}}
-        return httpx2.Response(status, json=error)
+            error = {"type": "invalid_request_error", "message": FORCED}
+            text = json.dumps({"type": "error", "error": error})
+            return 400, "application/json", text
+        return 200, "text/event-stream", self.script(body)
 
     def model(self):
-        transport = httpx2.MockTransport(self.handle)
-        return claude_api_model(
-            client_args={
-                "api_key": "test",
-                "max_retries": 0,
-                "http_client": httpx2.AsyncClient(transport=transport),
-            }
-        )
+        args = {"api_key": "test", "max_retries": 0, "base_url": self.url}
+        return claude_api_model(client_args=args)
 
 
-def test_request():
-    api = FakeApi(lambda body: message({"text": "hi"}, stop_reason="end_turn"))
+@pytest.fixture
+def fake_api():
+    """Serve a script over real connections."""
+    servers = []
+
+    def serve(script) -> FakeApi:
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"  # keeps connections open, as the API does
+
+            def do_POST(self):
+                length = int(self.headers["content-length"])
+                status, kind, text = api.reply(json.loads(self.rfile.read(length)))
+                data = text.encode()
+                self.send_response(status)
+                self.send_header("content-type", kind)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server.daemon_threads = True
+        servers.append(server)
+        api = FakeApi(script, f"http://127.0.0.1:{server.server_port}")
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return api
+
+    yield serve
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def test_request(fake_api):
+    api = fake_api(lambda body: message({"text": "hi"}, stop_reason="end_turn"))
     new_agent(api.model, "Be brief.", [])("go")
     (body,) = api.requests
     assert body["model"] == "claude-sonnet-5-5"
@@ -112,7 +137,7 @@ def test_request():
 
 
 @pytest.mark.parametrize("answer_model", [FieldReport, AgentAnswer])
-def test_an_answer_is_got_without_forcing_the_tool(answer_model):
+def test_an_answer_is_got_without_forcing_the_tool(fake_api, answer_model):
     """
     When an agent stops without its structured answer, Strands asks again and
     demands the tool, which this model refuses.
@@ -139,14 +164,14 @@ def test_an_answer_is_got_without_forcing_the_tool(answer_model):
             return message({"text": text}, stop_reason="end_turn")
         return message({"text": "I am done."}, stop_reason="end_turn")
 
-    api = FakeApi(script)
+    api = fake_api(script)
     answer, run = ask(new_agent(api.model, "", []), "go", answer_model, max_turns=5)
     assert isinstance(answer, answer_model)
     assert run.error is None
 
 
-def test_cached_tokens_are_counted():
-    api = FakeApi(
+def test_cached_tokens_are_counted(fake_api):
+    api = fake_api(
         lambda body: message(
             {"name": "AgentAnswer", "input": {"decisions": []}}, stop_reason="tool_use"
         )
@@ -157,15 +182,27 @@ def test_cached_tokens_are_counted():
     assert run.cache_read_tokens == 100
 
 
-def test_a_refusal_is_no_answer():
-    api = FakeApi(lambda body: message(stop_reason="refusal"))
+def test_a_refusal_is_no_answer(fake_api):
+    api = fake_api(lambda body: message(stop_reason="refusal"))
     answer, run = ask(new_agent(api.model, "", []), "go", AgentAnswer, max_turns=5)
     assert answer is None
     assert run.error
 
 
-def test_onboarding_a_file(tmp_path):
-    """Subagents, dossier, arbiter, gate, and executor over the real client."""
+@pytest.mark.parametrize("shared", [False, True])
+def test_onboarding_a_file(fake_api, tmp_path, monkeypatch, caplog, shared):
+    """
+    Subagents, dossier, arbiter, gate, and executor over the real client. Every
+    connection is closed in the event loop that opened it.
+    """
+    clients = []
+
+    class Recorded(anthropic.AsyncAnthropic):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            clients.append(self)
+
+    monkeypatch.setattr(claude_api.anthropic, "AsyncAnthropic", Recorded)
     case = get_golden_case("01-clean.tsv")
 
     def script(body):
@@ -196,16 +233,21 @@ def test_onboarding_a_file(tmp_path):
         }
         return message({"name": "FieldReport", "input": answer}, stop_reason="tool_use")
 
-    api = FakeApi(script)
+    api = fake_api(script)
     result = onboard(
         OrderFields,
         case.path,
-        model=api.model,
+        model=api.model() if shared else api.model,
         onboarding_config=ONBOARDING_CONFIG,
         runs_dir=tmp_path,
     )
     assert result.status == "success"
     assert result.agent_run.model_id == "claude-sonnet-5-5"
+    used = [c for c in clients if c.is_closed()]
+    assert len(used) == len(api.requests)
+    clients.clear()
+    gc.collect()
+    assert "Event loop is closed" not in caplog.text
 
 
 def test_without_credentials_nothing_is_sent(monkeypatch, tmp_path):

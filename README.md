@@ -92,7 +92,7 @@ class Fields(enum.Enum):
     )
 
 
-result = onboard(Fields, "sales.tsv", model=lambda: claude_api_model())
+result = onboard(Fields, "sales.tsv", model=claude_api_model())
 print(result.status, result.typed_df, result.run_dir)
 ```
 
