@@ -16,6 +16,7 @@ import datetime
 import difflib
 import enum
 import random
+import statistics
 import typing as T
 from collections import Counter
 
@@ -23,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from .field_spec import FieldSpec, compact_name, iter_field_specs, tokenize_name
 from .parsers import DEFAULT_NULL_TOKENS, contains_token_run
-from .read_table import ROW_NO_COLUMN, RawTable, clip_value
+from .read_table import MAX_SHOWN_CHARS, ROW_NO_COLUMN, RawTable, clip_value
 
 #: Number of failed raw values kept as examples in the evidence.
 MAX_FAILED_EXAMPLES = 5
@@ -46,8 +47,11 @@ class RankingConfig(BaseModel):
     # fmt: off
     min_parse_rate: float = Field(default=0.8, ge=0.0, le=1.0)  #: A column parsing less of its non-null values is not a candidate.
     fuzzy_threshold: float = Field(default=0.75, ge=0.0, le=1.0)  #: Lowest name similarity for tier 3.
-    max_candidates: int = Field(default=5, ge=1)  #: Candidates kept per field.
+    max_candidates: int = Field(default=7, ge=1)  #: Candidates kept per field.
     sample_size: int = Field(default=20, ge=1)  #: Sample values kept per column.
+    long_text_chars: int = Field(default=200, ge=1)  #: A column whose median value has at least this many characters counts as long text.
+    long_sample_size: int = Field(default=6, ge=1)  #: Sample values kept of a long text column: fewer, but shown further.
+    long_sample_chars: int = Field(default=1500, ge=1)  #: Characters shown of each of them.
     random_seed: int = Field(default=42)  #: Seed of the sampling, for reproducible samples.
     # fmt: on
 
@@ -80,6 +84,7 @@ class CandidateEvidence(BaseModel):
     parse_rate: float = Field(description="Share of the column's non-empty values that the field's parser accepts; 1.0 means every non-empty value fits the field's type.")
     null_rate: float = Field(description="Share of all rows that are empty for this field.")
     distinct_rate: float | None = Field(default=None, description="Share of distinct values among the non-empty ones. Only set for fields whose values must be unique; null otherwise.")
+    median_length: int | None = Field(default=None, description="Median length in characters of the non-empty values. Only set for long text fields, where length says more than the parse rate; null otherwise.")
     failed_examples: list[str] = Field(default_factory=list, description="Up to five distinct raw values the field's parser rejected.")
     # fmt: on
 
@@ -92,6 +97,19 @@ class FieldContext(BaseModel):
     # fmt: off
     field_name: str = Field(description="The target field, described under Target fields in the system prompt.")
     candidates: list[CandidateEvidence] = Field(default_factory=list, description="Shortlist of source columns that could hold the field, best first. A column is left out when it is entirely empty or too few of its values parse as the field's type. An empty list means no column fits.")
+    left_out: int = Field(default=0, description="How many more columns fit as well but are not listed, because the shortlist is full. When it is not 0, look beyond the shortlist.")
+    # fmt: on
+
+
+class LengthStats(BaseModel):
+    """
+    How long the non-empty values of a column are, in characters.
+    """
+
+    # fmt: off
+    shortest: int = Field(description="Characters of the shortest value.")
+    median: int = Field(description="Characters of the median value. Sentences written by people run to hundreds; codes and names stay in the tens.")
+    longest: int = Field(description="Characters of the longest value.")
     # fmt: on
 
 
@@ -104,8 +122,9 @@ class ColumnProfile(BaseModel):
     column: str = Field(description="Exact source column name.")
     null_count: int = Field(description="Cells that are empty or a common null marker such as N/A or -.")
     distinct_count: int = Field(description="Distinct non-empty values.")
-    top_values: list[tuple[str, int]] = Field(default_factory=list, description="Up to five most frequent non-empty values, each with its count.")
-    samples: list[str | None] = Field(default_factory=list, description="Raw values of sampled rows, in row order: every row of a short file, otherwise mostly non-empty rows plus a few empty ones. Null is a missing cell and an empty string an empty one.")
+    lengths: LengthStats | None = Field(default=None, description="Lengths of the non-empty values; null when there are none.")
+    top_values: list[tuple[str, int]] = Field(default_factory=list, description="Up to five most frequent non-empty values, each with its count. For long text only values that repeat.")
+    samples: list[str | None] = Field(default_factory=list, description="Raw values of sampled rows, in row order: every row of a short file, otherwise mostly non-empty rows plus a few empty ones. Null is a missing cell and an empty string an empty one. Long text has fewer samples, each shown further; read them to learn what the column is about.")
     # fmt: on
 
 
@@ -279,17 +298,21 @@ def compute_evidence(
     ok_count = 0
     null_count = 0
     failed: list[str] = []
+    lengths: Counter[int] = Counter()
     distinct_values: set[str] = set()
-    for raw in values:
+    # Values repeat a lot, so parse each one once.
+    for raw, count in Counter(values).items():
         result = spec.parser.parse(raw)
         if result.is_null:
-            null_count += 1
+            null_count += count
             continue
-        non_null_count += 1
-        distinct_values.add(raw.strip())
+        non_null_count += count
+        text = raw.strip()
+        distinct_values.add(text)
+        lengths[len(text)] += count
         if result.ok:
-            ok_count += 1
-        elif len(failed) < MAX_FAILED_EXAMPLES and raw not in failed:
+            ok_count += count
+        elif len(failed) < MAX_FAILED_EXAMPLES:
             failed.append(raw)
     parse_rate = 0.0
     if non_null_count:
@@ -300,6 +323,9 @@ def compute_evidence(
     distinct_rate = None
     if spec.is_distinct and non_null_count:
         distinct_rate = len(distinct_values) / non_null_count
+    median_length = None
+    if spec.is_long_text and non_null_count:
+        median_length = statistics.median_low(lengths.elements())
     # A repeated header was given a suffix here; judge the name in the file, or
     # two columns with the same exact name would look like one good match.
     header = raw_table.renamed_columns.get(column, column)
@@ -311,11 +337,27 @@ def compute_evidence(
         parse_rate=parse_rate,
         null_rate=null_rate,
         distinct_rate=distinct_rate,
+        median_length=median_length,
         failed_examples=[clip_value(raw) for raw in failed],
     )
 
 
-def _sort_key(evidence: CandidateEvidence) -> tuple[int, float, float, float]:
+def _sort_key(
+    evidence: CandidateEvidence, ranking_config: RankingConfig
+) -> tuple[float, ...]:
+    if evidence.median_length is not None:
+        # Any column parses as text, so without this the shortlist of a long
+        # text field would fill up with codes and names in source order.
+        hinted = (
+            evidence.name_tier <= 3
+            or evidence.median_length >= ranking_config.long_text_chars
+        )
+        return (
+            evidence.name_tier != 1,
+            not hinted,
+            -evidence.median_length,
+            evidence.name_tier,
+        )
     distinct_rate = evidence.distinct_rate or 0.0
     return (
         evidence.name_tier,
@@ -329,13 +371,15 @@ def rank_candidates(
     spec: FieldSpec,
     raw_table: RawTable,
     ranking_config: RankingConfig,
-) -> list[CandidateEvidence]:
+) -> FieldContext:
     """
-    The candidate columns of one field, best first.
+    The shortlist of one field, best first.
 
     A column is dropped when it is all null or its parse rate is below the
     field's ``min_parse_rate``. The rest are sorted by name tier, name score,
     parse rate, and, for distinct fields, distinct rate; ties keep source order.
+    For long text, an exact name comes first, then columns that are long or have
+    a matching name, the longest first.
     """
     min_parse_rate = ranking_config.min_parse_rate_for(spec)
     fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
@@ -345,8 +389,13 @@ def rank_candidates(
         if evidence.null_rate == 1.0 or evidence.parse_rate < min_parse_rate:
             continue
         candidates.append(evidence)
-    candidates.sort(key=_sort_key)
-    return candidates[: ranking_config.max_candidates]
+    candidates.sort(key=lambda evidence: _sort_key(evidence, ranking_config))
+    kept = candidates[: ranking_config.max_candidates]
+    return FieldContext(
+        field_name=spec.field_name,
+        candidates=kept,
+        left_out=len(candidates) - len(kept),
+    )
 
 
 def _is_default_null(raw: str | None) -> bool:
@@ -368,18 +417,33 @@ def profile_column(
     ``random_seed`` and the column name and returned in row order: up to
     :data:`MAX_NULL_SAMPLES` null rows, the rest non-null, and more null rows
     when the column has too few non-null ones.
+
+    A long text column (``long_text_chars``) gets ``long_sample_size`` rows,
+    non-null ones as far as there are any, each shown up to
+    ``long_sample_chars``.
     """
     values = raw_table.df[column].to_list()
     null_indexes = [i for i, raw in enumerate(values) if _is_default_null(raw)]
     non_null_indexes = [i for i, raw in enumerate(values) if not _is_default_null(raw)]
     counter = Counter(values[i].strip() for i in non_null_indexes)
-    if len(values) <= ranking_config.sample_size:
+    lengths = None
+    if non_null_indexes:
+        sizes = [len(values[i].strip()) for i in non_null_indexes]
+        lengths = LengthStats(
+            shortest=min(sizes), median=statistics.median_low(sizes), longest=max(sizes)
+        )
+    is_long = lengths is not None and lengths.median >= ranking_config.long_text_chars
+    sample_size, shown_chars = ranking_config.sample_size, MAX_SHOWN_CHARS
+    if is_long:
+        sample_size = ranking_config.long_sample_size
+        shown_chars = ranking_config.long_sample_chars
+    if len(values) <= sample_size:
         chosen = list(range(len(values)))
     else:
         rng = random.Random(f"{ranking_config.random_seed}:{column}")
-        n_null = min(MAX_NULL_SAMPLES, len(null_indexes))
-        n_non_null = min(ranking_config.sample_size - n_null, len(non_null_indexes))
-        n_null = ranking_config.sample_size - n_non_null
+        n_null = 0 if is_long else min(MAX_NULL_SAMPLES, len(null_indexes))
+        n_non_null = min(sample_size - n_null, len(non_null_indexes))
+        n_null = sample_size - n_non_null
         chosen = rng.sample(non_null_indexes, n_non_null) + rng.sample(
             null_indexes, n_null
         )
@@ -388,11 +452,13 @@ def profile_column(
         column=column,
         null_count=len(null_indexes),
         distinct_count=len(counter),
+        lengths=lengths,
         top_values=[
             (clip_value(value), count)
             for value, count in counter.most_common(MAX_TOP_VALUES)
+            if count > 1 or not is_long
         ],
-        samples=[clip_value(values[i]) for i in chosen],
+        samples=[clip_value(values[i], shown_chars) for i in chosen],
     )
 
 
@@ -408,10 +474,7 @@ def build_mapping_context(
     if ranking_config is None:
         ranking_config = RankingConfig()
     fields = [
-        FieldContext(
-            field_name=spec.field_name,
-            candidates=rank_candidates(spec, raw_table, ranking_config),
-        )
+        rank_candidates(spec, raw_table, ranking_config)
         for spec in iter_field_specs(field_def_enum)
     ]
     columns = [

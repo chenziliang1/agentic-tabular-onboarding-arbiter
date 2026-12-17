@@ -163,31 +163,116 @@ class TestComputeEvidence:
 class TestRankCandidates:
     def test_filter_and_order(self, table):
         config = RankingConfig()
-        columns = [e.column for e in rank_candidates(QUANTITY, table, config)]
+        columns = [
+            e.column for e in rank_candidates(QUANTITY, table, config).candidates
+        ]
         # Qty parses 2/3 < 0.8 and is dropped; Total Units parses 3/4 < 0.8 too.
         assert columns == []
         config = RankingConfig(min_parse_rate=0.6)
-        columns = [e.column for e in rank_candidates(QUANTITY, table, config)]
+        columns = [
+            e.column for e in rank_candidates(QUANTITY, table, config).candidates
+        ]
         assert columns == ["Qty", "Total Units"]
 
     def test_field_overrides(self, table):
         spec = QUANTITY.model_copy(update={"min_parse_rate": 0.6})
-        columns = [e.column for e in rank_candidates(spec, table, RankingConfig())]
+        columns = [
+            e.column for e in rank_candidates(spec, table, RankingConfig()).candidates
+        ]
         assert columns == ["Qty", "Total Units"]
         strict = ORDER_DATE.model_copy(
             update={"min_parse_rate": 0.6, "fuzzy_threshold": 0.99}
         )
-        evidence = rank_candidates(strict, table, RankingConfig())
+        evidence = rank_candidates(strict, table, RankingConfig()).candidates
         assert [(e.column, e.name_tier) for e in evidence] == [("Ordr Dt", 4)]
 
     def test_distinct_rate_breaks_ties(self, tmp_path):
         table = write_table(tmp_path, "Name\tRef\nx\tR1\nx\tR2\ny\tR3\n")
-        columns = [e.column for e in rank_candidates(ORDER_ID, table, RankingConfig())]
+        columns = [
+            e.column
+            for e in rank_candidates(ORDER_ID, table, RankingConfig()).candidates
+        ]
         assert columns == ["Ref", "Name"]
 
     def test_max_candidates(self, table):
         config = RankingConfig(max_candidates=2)
-        assert len(rank_candidates(ORDER_ID, table, config)) == 2
+        assert len(rank_candidates(ORDER_ID, table, config).candidates) == 2
+
+
+LONG = "The lift stopped between two floors and the doors would not open. " * 5
+
+
+class TestLongText:
+    """Every column parses as text, so length ranks them and is reported."""
+
+    SPEC = FieldSpec(
+        field_name="problem",
+        display_name="Problem",
+        description="What went wrong.",
+        parser=StrParser(),
+        required=True,
+        is_long_text=True,
+        keywords=("problem",),
+    )
+
+    def table(self, tmp_path, n_rows=10, n_codes=12):
+        header = [f"Code {i}" for i in range(n_codes)]
+        header += ["Problem type", "Remarks", "Essay"]
+        rows = [
+            [*(f"c{i}" for i in range(n_codes)), "leak", f"{row} {LONG}", LONG * 2]
+            for row in range(n_rows)
+        ]
+        lines = ["\t".join(cells) for cells in [header, *rows]]
+        return write_table(tmp_path, "\n".join(lines) + "\n")
+
+    def test_long_columns_come_before_codes(self, tmp_path):
+        field = rank_candidates(self.SPEC, self.table(tmp_path), RankingConfig())
+        columns = [e.column for e in field.candidates]
+        # The two long ones, then the one whose name matches, then the rest.
+        assert columns[:3] == ["Essay", "Remarks", "Problem type"]
+        assert len(columns) == 7
+        assert field.left_out == 8
+        assert field.candidates[2].median_length == len("leak")
+
+    def test_an_exact_name_still_comes_first(self, tmp_path):
+        spec = self.SPEC.model_copy(update={"candidate_columns": ("code 3",)})
+        field = rank_candidates(spec, self.table(tmp_path), RankingConfig())
+        assert [e.column for e in field.candidates][:2] == ["Code 3", "Essay"]
+
+    def test_length_is_only_measured_for_long_text(self, table):
+        evidence = compute_evidence(ORDER_ID, table, "Notes", fuzzy_threshold=0.75)
+        assert evidence.median_length is None
+
+    def test_all_null(self, table):
+        evidence = compute_evidence(self.SPEC, table, "Empty", fuzzy_threshold=0.75)
+        assert evidence.median_length is None
+        assert profile_column(table, "Empty", RankingConfig()).lengths is None
+
+    def test_profile_shows_fewer_but_longer_samples(self, tmp_path):
+        table = self.table(tmp_path, n_rows=30)
+        profile = profile_column(table, "Remarks", RankingConfig())
+        assert len(profile.samples) == 6
+        assert all(sample.strip().endswith("open.") for sample in profile.samples)
+        assert profile.top_values == []  # no value repeats
+        assert profile.lengths.median == len(f"10 {LONG}".strip())
+        assert profile.lengths.shortest == profile.lengths.median - 1
+        repeated = profile_column(table, "Essay", RankingConfig())
+        assert [count for _, count in repeated.top_values] == [30]
+        codes = profile_column(table, "Code 0", RankingConfig())
+        assert (len(codes.samples), codes.lengths.median) == (20, 2)
+
+    def test_very_long_samples_are_cut(self, tmp_path):
+        table = self.table(tmp_path, n_rows=30)
+        config = RankingConfig(long_sample_chars=250)
+        sample = profile_column(table, "Remarks", config).samples[0]
+        assert sample[250:].startswith("… [")
+
+    def test_empty_cells_are_not_sampled(self, tmp_path):
+        rows = "".join(f'{i} {LONG}\n""\n' for i in range(10))
+        path_table = write_table(tmp_path, "Remarks\n" + rows, name="a.csv")
+        profile = profile_column(path_table, "Remarks", RankingConfig())
+        assert profile.null_count == 10
+        assert all(profile.samples)
 
 
 class TestProfileColumn:

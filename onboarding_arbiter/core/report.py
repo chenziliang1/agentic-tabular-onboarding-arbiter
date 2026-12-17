@@ -21,6 +21,7 @@ import polars as pl
 from pydantic import BaseModel, Field
 
 from .executor import OnboardingResult
+from .read_table import clip_value
 from .templating import TEMPLATES_DIR, render_template
 
 #: The report template shipped with the framework.
@@ -179,13 +180,14 @@ def markdown_code(value: T.Any) -> str:
 
 def markdown_cell(value: T.Any) -> str:
     """
-    A data value in a table: None as *null*, an empty string as *empty*.
+    A data value in a table: None as *null*, an empty string as *empty*, long
+    text cut.
     """
     if value is None:
         return "*null*"
     if str(value) == "":
         return "*empty*"
-    return markdown_plain(value)
+    return markdown_plain(clip_value(value))
 
 
 def markdown_text(value: T.Any) -> str:

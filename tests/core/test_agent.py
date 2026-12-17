@@ -136,7 +136,7 @@ class TestBuildSystemPrompt:
         ]:
             assert heading in prompt
         assert "- `compare_columns`: Parse two source columns" in prompt
-        assert "Shortlists hold at most 5 candidates." in prompt
+        assert "Shortlists hold at most 7 candidates." in prompt
         assert "2. One source column feeds at most one field." in prompt
         assert "- 0.7 to 0.9: a good fit" in prompt
         assert "- Below 0.7: you are not sure." in prompt
@@ -240,6 +240,21 @@ class TestTools:
     def test_get_column_values_limit_clamped(self, session):
         assert len(session.get_column_values("Qty", limit=0)["values"]) == 1
         assert len(session.get_column_values("Qty", limit=1000)["values"]) == 4
+
+    def test_long_values_can_be_read_whole(self, tmp_path):
+        raw_table = write_table(tmp_path, "ID\tText\n" + f"A1\t{'x' * 4000}\n" * 20)
+        with Workspace(raw_table) as workspace:
+            session = OnboardingSession(FIELDS, raw_table, workspace)
+            cut = session.get_column_values("Text")
+            assert len(cut["values"]) == 20
+            assert cut["values"][0]["value"].startswith("x" * 300 + "…")
+            whole = session.get_column_values("Text", limit=100, max_chars=5000)
+            assert whole["values"][0]["value"] == "x" * 4000
+            # Fewer values, so that one call cannot flood the conversation.
+            assert (len(whole["values"]), whole["total"]) == (12, 20)
+            assert whole["truncated"] is True
+            none = session.get_column_values("Text", max_chars=0)
+            assert none["values"][0]["value"].startswith("x…")
 
     @pytest.mark.parametrize(
         "kwargs, text",

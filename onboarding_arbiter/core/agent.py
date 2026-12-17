@@ -52,7 +52,7 @@ from .plan_validation import (
     describe_field_sizes,
     describe_field_sum,
 )
-from .read_table import ROW_NO_COLUMN, RawTable, clip_value
+from .read_table import MAX_SHOWN_CHARS, ROW_NO_COLUMN, RawTable, clip_value
 from .templating import (
     TEMPLATES_DIR,
     describe_model,
@@ -70,6 +70,11 @@ DEFAULT_MAX_TURNS = 30
 DEFAULT_COLUMN_VALUES = 30
 #: Largest number of values :meth:`OnboardingSession.get_column_values` returns.
 MAX_COLUMN_VALUES = 100
+
+#: Longest value :meth:`OnboardingSession.get_column_values` can be asked for.
+MAX_VALUE_CHARS = 5_000
+#: Most characters of values it returns in one call.
+MAX_VALUES_TOTAL = 60_000
 
 #: Failed attempts at filling the answer in before the agent is stopped.
 MAX_ANSWER_ATTEMPTS = 3
@@ -354,23 +359,26 @@ class OnboardingSession:
         field_name: str | None = None,
         only_failed: bool = False,
         limit: int = DEFAULT_COLUMN_VALUES,
+        max_chars: int = MAX_SHOWN_CHARS,
     ) -> dict[str, T.Any]:
         """
         Read raw values of one source column with their row numbers. With a
         field_name and only_failed, return only the values that field's parser
-        rejects.
+        rejects. To read long text, raise max_chars and ask for fewer values.
 
         :param column: exact source column name.
         :param field_name: target field whose parser judges the values.
         :param only_failed: return only values the parser rejects.
-        :param limit: values to return, at most 100.
+        :param limit: values to return, at most 100; fewer when they are long.
+        :param max_chars: characters shown of each value, at most 5000.
         """
         unknown = self._unknown(column, field_name)
         if unknown is not None:
             return unknown
         if only_failed and field_name is None:
             return {"error": "only_failed needs a field_name"}
-        limit = max(1, min(limit, MAX_COLUMN_VALUES))
+        max_chars = max(1, min(max_chars, MAX_VALUE_CHARS))
+        limit = max(1, min(limit, MAX_COLUMN_VALUES, MAX_VALUES_TOTAL // max_chars))
         row_nos = self.raw_table.df[ROW_NO_COLUMN].to_list()
         values = self.raw_table.df[column].to_list()
         selected = []
@@ -380,10 +388,11 @@ class OnboardingSession:
                 if result.ok:
                     continue
                 error = clip_value(result.error)
-                shown = {"row_no": row_no, "value": clip_value(raw), "error": error}
-                selected.append(shown)
+                value = clip_value(raw, max_chars)
+                selected.append({"row_no": row_no, "value": value, "error": error})
             else:
-                selected.append({"row_no": row_no, "value": clip_value(raw)})
+                value = clip_value(raw, max_chars)
+                selected.append({"row_no": row_no, "value": value})
         return {
             "column": column,
             "total": len(selected),

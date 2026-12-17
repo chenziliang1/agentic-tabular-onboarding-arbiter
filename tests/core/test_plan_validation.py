@@ -251,6 +251,17 @@ class TestTieCheck:
         plan = plan_of(order_id="ID", order_date="When", quantity="Qty")
         assert validate(DATED_FIELDS, raw_table, plan).is_resolved
 
+    def test_long_texts_tie_only_on_exact_names(self, tmp_path):
+        # Any text parses, so equal parse rates say nothing: content decides.
+        note = note_spec(is_long_text=True, keywords=("note",))
+        fields = make_fields(order_id_spec(), note)
+        raw_table = write_table(tmp_path, "ID\tNote A\tNote B\nA1\tx\ty\n")
+        plan = plan_of(order_id="ID", note="Note A")
+        assert validate(fields, raw_table, plan).is_resolved
+        twice = write_table(tmp_path, "ID\tNote\tNote\nA1\tx\ty\n", name="b.tsv")
+        validated = validate(fields, twice, plan_of(order_id="ID", note="Note"))
+        assert kinds(validated) == [("note", "ambiguous")]
+
     def test_no_tie_for_unlisted_column(self, dated_table):
         # Qty is not on order_date's shortlist at all.
         plan = plan_of(order_id="ID", order_date="Qty", quantity="Date 1")

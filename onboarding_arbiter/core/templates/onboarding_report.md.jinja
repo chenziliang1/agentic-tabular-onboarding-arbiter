@@ -236,9 +236,9 @@ ranked below the top candidates.
 {% endfor %}
 {% set top = [] %}{% for value, count in p.top_values %}{% set _ = top.append((value | plain) ~ " (" ~ count ~ ")") %}{% endfor %}
 {% set samples = [] %}{% for value in p.samples[:profile_samples] %}{% set _ = samples.append(value | cell) %}{% endfor %}
-{% set _ = rows.append([p.column | code, fields_for | join(", "), p.null_count, p.distinct_count, top | join(", "), samples | join(", ")]) %}
+{% set _ = rows.append([p.column | code, fields_for | join(", "), p.null_count, p.distinct_count, "" if p.lengths is none else p.lengths.median, top | join(", "), samples | join(", ")]) %}
 {% endfor %}
-{{ table(["column", "candidate for", "nulls", "distinct", "top values", "first samples"], rows) }}
+{{ table(["column", "candidate for", "nulls", "distinct", "median length", "top values", "first samples"], rows) }}
 {% endif %}
 
 {% if mapped is not none %}

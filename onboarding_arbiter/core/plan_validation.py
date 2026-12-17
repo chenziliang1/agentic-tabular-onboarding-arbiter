@@ -557,11 +557,16 @@ def _check_tie(
     mapping: ColumnMapping,
     context: MappingContext,
     used_columns: set[str],
+    *,
+    is_long_text: bool = False,
 ) -> MappingIssue | None:
     """
     An ambiguous issue when the chosen column cannot be told apart from another
     shortlisted column: same name tier (1 to 3, so the names carry meaning) and
     same parse rate. Columns already used by other fields do not count.
+
+    For long text only two exact names tie: every column parses, and it is what
+    the texts say that tells the others apart.
     """
     field_context = None
     for candidate_field in context.fields:
@@ -573,7 +578,7 @@ def _check_tie(
     for candidate in field_context.candidates:
         if candidate.column == mapping.source_column:
             chosen = candidate
-    if chosen is None or chosen.name_tier > 3:
+    if chosen is None or chosen.name_tier > (1 if is_long_text else 3):
         return None
     tied = []
     for candidate in field_context.candidates:
@@ -739,7 +744,7 @@ def validate_plan(
                 for m in plan.mappings
                 if m.field_name != mapping.field_name and m.source_column
             }
-            tie = _check_tie(mapping, context, used)
+            tie = _check_tie(mapping, context, used, is_long_text=spec.is_long_text)
             if tie is not None:
                 new_issues.append(tie)
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))

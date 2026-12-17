@@ -104,6 +104,9 @@ class TestFieldSpec:
         assert "on_null" not in text
         assert "keywords" not in make_qty().render_for_agent()
         assert "nullable: yes" in make_qty().render_for_agent()
+        assert "long text" not in make_qty().render_for_agent()
+        essay = make_qty(parser=StrParser(), is_long_text=True)
+        assert "long text: yes" in essay.render_for_agent()
 
 
 class TestCheckFieldDefEnum:
@@ -174,6 +177,20 @@ class TestCheckFieldDefEnum:
             make_enum(
                 order_id=make_id(), quantity=make_qty(on_parse_error=Policy.SET_NULL)
             )
+        )
+
+    def test_long_text(self):
+        self.check_errors(
+            make_enum(order_id=make_id(), quantity=make_qty(is_long_text=True)),
+            "quantity: long text needs a StrParser without a regex",
+        )
+        self.check_errors(
+            make_enum(
+                order_id=make_id(is_long_text=True),
+                quantity=make_qty(parser=StrParser(regex="a+"), is_long_text=True),
+            ),
+            "order_id: long text cannot be distinct",
+            "quantity: long text needs a StrParser without a regex",
         )
 
     def test_thresholds(self):

@@ -135,6 +135,7 @@ class TestMakeReportPaths:
         ("5*3*2 cm", "5\\*3\\*2 cm", "5*3*2 cm"),
         ("a_b _c_", "a_b \\_c\\_", "a_b _c_"),
         (1.5, "1.5", "1.5"),
+        ("x" * 301, "x" * 300 + "… \\[301 characters in all\\]", "x" * 301),
     ],
 )
 def test_markdown_cells(value, cell, text):

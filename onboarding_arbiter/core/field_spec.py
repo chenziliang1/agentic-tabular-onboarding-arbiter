@@ -19,7 +19,7 @@ import typing as T
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .parsers import AnyParser
+from .parsers import AnyParser, StrParser
 
 _SNAKE_CASE_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 _CHUNK_SPLIT_PATTERN = re.compile(r"[\W_]+")
@@ -90,6 +90,7 @@ class FieldSpec(BaseModel):
     is_nullable: bool = Field(default=True)  #: Once mapped, cells may be empty.
     is_distinct: bool = Field(default=False)  #: Non-null values must be unique.
     is_identifier: bool = Field(default=False)  #: The primary key; exactly one per schema.
+    is_long_text: bool = Field(default=False)  #: Free text written by people, sentences rather than words. Its columns are ranked by length, because any column parses as text.
     candidate_columns: tuple[str, ...] = Field(default=())  #: Column names that match exactly after normalization (tier 1).
     keywords: tuple[str, ...] = Field(default=())  #: Words that make a column name a likely match (tier 2).
     on_parse_error: Policy = Field(default=Policy.DROP_ROW)  #: A non-empty cell fails to parse.
@@ -124,6 +125,10 @@ class FieldSpec(BaseModel):
             f"identifier: {_yes_no(self.is_identifier)}",
             f"exact column names: {', '.join(self.tier1_names())}",
         ]
+        if self.is_long_text:
+            lines.append(
+                "long text: yes, sentences written by people; what they say tells its column, not the type"
+            )
         if self.keywords:
             lines.append(f"column name keywords: {', '.join(self.keywords)}")
         return "\n".join(lines)
@@ -154,6 +159,11 @@ def _check_one_field(name: str, spec: FieldSpec) -> list[str]:
             errors.append(
                 f"{name}: an identifier must be required, not nullable, and distinct"
             )
+    if spec.is_long_text:
+        if not isinstance(spec.parser, StrParser) or spec.parser.regex is not None:
+            errors.append(f"{name}: long text needs a StrParser without a regex")
+        if spec.is_distinct:
+            errors.append(f"{name}: long text cannot be distinct")
     if spec.on_null in (Policy.SET_NULL, Policy.KEEP_FIRST):
         errors.append(f"{name}: on_null cannot be {spec.on_null.value}")
     if spec.on_parse_error == Policy.KEEP_FIRST:
