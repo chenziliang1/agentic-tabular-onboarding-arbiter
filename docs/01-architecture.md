@@ -16,6 +16,7 @@ flowchart TD
     gate --> val[Plan 校验<br/>代码检查]
     val -->|无 issue| exec[Executor]
     val -->|有 issue| review[needs_review]
+    review -->|人确认缺必填字段| rejected[rejected]
 ```
 
 总原则: **LLM 判断, 确定性代码执行.** 方框里只有 Subagent 和 Arbiter 调用 LLM.
@@ -51,9 +52,11 @@ flowchart TD
 | partial, 存疑 | 能解析的不够多, 但至少有 20% | 排在后面, 最多 3 个. 只能作为 "值有问题" 交给人, 不能直接映射 |
 | incompatible | 空列, 或几乎都解析不了 | 不列 |
 
+列名说明不了什么的时候, 看值的写法: 金额字段先排带小数点, 币种或单位的列, 再排纯整数的列, 因为合同号也能当数字读; 短文本字段把整句话的列排在最后.
+
 日期和数字的候选列附带解析后的最小值, 最大值, 和几个 "原始值 → 解析结果" 的例子, 让 Agent 看到代码把值读成了什么.
 
-**长文本** (`is_long_text=True`) 任何列都能解析, 解析率说明不了问题, 所以按长度的中位数排, 长的在前, 并给出更长的样本. 是描述问题还是记录处理, 要 Agent 读了才知道. 这一步代码检查不了, 见 [实测](04-evaluation.md#代码检查拦不住什么).
+**长文本** (`is_long_text=True`) 任何列都能解析, 解析率说明不了问题, 所以按长度的中位数排, 长的在前, 并给出更长的样本. 长的列最多再多留 8 个. 是描述问题还是记录处理, 要 Agent 读了才知道. 这一步代码检查不了, 见 [实测](04-evaluation.md#代码检查拦不住什么).
 
 ## 两种 Mapping Step
 
@@ -79,6 +82,7 @@ flowchart TD
 | 模块 (`onboarding_arbiter/core/`) | 职责 |
 | --- | --- |
 | `parsers`, `field_spec`, `read_table` | 目标字段的声明与解析, 读文件 |
+| `notation` | 列名和别的列对数字的说明 (单位, 倍数, 币种), 以及有两种读法的日期和数字 |
 | `confirmation` | 人决定之后从保存的方案接着跑, 不调用模型 |
 | `workspace`, `candidates` | 只读 SQL, 候选列排序与列对比 |
 | `agent` | 单 Agent 模式, 以及所有 Agent 共用的工具和设置 |
@@ -88,7 +92,7 @@ flowchart TD
 | `gate` | 对照分析与数据检查仲裁的决定 |
 | `pipeline` | 入口 `onboard()` |
 | `mapping_plan`, `plan_validation`, `executor` | 方案, 校验, 执行 |
-| `report`, `evaluation` | 报告与打分 |
+| `report`, `sender_note`, `evaluation` | 报告, 给数据方的说明, 打分 |
 | `baselines` | 打分时用来对照的简单做法 |
 
 模型在 `onboarding_arbiter/models/` 里, 框架本身接受任何 Strands 模型:
