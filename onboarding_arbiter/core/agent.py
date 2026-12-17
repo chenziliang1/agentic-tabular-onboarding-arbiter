@@ -119,7 +119,13 @@ class AgentConfig(BaseModel):
 #: and invalid_plan, which only plan validation raises. A test keeps the two
 #: lists in step.
 DecisionIssueKind = T.Literal[
-    "none", "no_candidate", "ambiguous", "bad_values", "duplicate_identifier", "other"
+    "none",
+    "no_candidate",
+    "ambiguous",
+    "bad_values",
+    "unclear_values",
+    "duplicate_identifier",
+    "other",
 ]
 
 

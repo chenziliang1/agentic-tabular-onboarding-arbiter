@@ -59,6 +59,7 @@ All {{ view.total_rows }} rows.
     "ambiguous": "which column holds it?",
     "no_candidate": "no column holds it",
     "bad_values": "the values do not fit",
+    "unclear_values": "the values may mean something else",
     "duplicate_identifier": "values repeat",
     "order_conflict": "rows contradict the order of its fields",
     "sum_conflict": "rows contradict the sum of its fields",
@@ -103,7 +104,7 @@ The run failed; nothing was loaded.
 
 {% set ev = issue.evidence %}
 {% if ev is not none and ev.columns %}
-{% if issue.kind == "ambiguous" %}
+{% if issue.kind in ("ambiguous", "unclear_values") %}
 **The columns in question**
 {% else %}
 **How every column fares for this field**

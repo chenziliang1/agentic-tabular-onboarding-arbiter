@@ -96,7 +96,11 @@ double quotes.
    for a column that code marks as a partial candidate, or leaves off the
    shortlist, because too many of its values fail.
 8. How values are converted, such as a spelling to an allowed status, is settled
-   in code. A value that parses is handled; never raise an issue about it.
+   in code, and so is a unit in the header that the field allows. A value that
+   parses is handled; never raise an issue about it. The one exception is
+   "unclear_values": the header or another column gives the values another unit,
+   size, or currency than the field has, and the parsed examples do not account
+   for it.
 9. Never invent columns, values, or evidence. Use exact source column names.
 
 A deterministic gate checks your answer. A field goes to a person when you

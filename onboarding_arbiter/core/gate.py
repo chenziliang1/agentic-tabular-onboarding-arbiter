@@ -32,6 +32,8 @@ from .read_table import RawTable
 
 #: Issue kinds that are facts about the data, which code can check.
 CHECKABLE_KINDS = ("bad_values", "duplicate_identifier")
+#: Those that only a person can clear up, even when the column is right.
+UNCHECKABLE_KINDS = ("unclear_values", "other")
 
 
 class Stance(T.NamedTuple):
@@ -262,7 +264,7 @@ class _Gate:
             return "escalated", f"there is no independent analysis of it: {error}"
         if field_name in self.unread:
             return "escalated", "the arbiter decided without reading its analysis"
-        if stance.kind == "other":
+        if stance.kind in UNCHECKABLE_KINDS:
             return (
                 "escalated",
                 "its subagent reported a problem that code cannot check",
@@ -373,7 +375,9 @@ class _Gate:
                 f"The arbiter chose {decided} ({mapping.confidence:.2f}): {mapping.rationale}"
             )
             same = mapping.source_column == stance.column
-            if stance.kind == "other" or (same and stance.kind in CHECKABLE_KINDS):
+            if stance.kind in UNCHECKABLE_KINDS or (
+                same and stance.kind in CHECKABLE_KINDS
+            ):
                 kind = stance.kind
                 suggestion = report.suggestion or suggestion
             elif not candidates:

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .candidates import MappingContext
 from .field_spec import FieldSpec, Policy, iter_field_specs
 from .mapping_plan import AgentRun, FieldRuling, MappingPlan
+from .notation import spec_for_column
 from .parsers import ParseResult
 from .read_table import ROW_NO_COLUMN, RawTable
 
@@ -135,10 +136,45 @@ class _Run:
             if mapping is None or mapping.source_column is None:
                 continue
             raw_values = raw_table.df[mapping.source_column].to_list()
-            results = [spec.parser.parse(raw) for raw in raw_values]
+            own = spec_for_column(spec, raw_table, mapping.source_column)
+            results = [own.parser.parse(raw) for raw in raw_values]
+            self.note_header_unit(spec, own, mapping.source_column, raw_values)
             self.raw[spec.field_name] = raw_values
             self.results[spec.field_name] = results
             self.typed[spec.field_name] = [result.value for result in results]
+
+    def note_header_unit(
+        self,
+        spec: FieldSpec,
+        own: FieldSpec,
+        column: str,
+        raw_values: list[str | None],
+    ) -> None:
+        """
+        Say so when the header's unit changes what the numbers below it mean.
+        """
+        if own is spec:
+            return
+        indexes = [
+            index
+            for index, raw in enumerate(raw_values)
+            if own.parser.parse(raw).value != spec.parser.parse(raw).value
+        ]
+        if indexes:
+            unit = own.parser.default_unit
+            self.findings.append(
+                Finding(
+                    severity="info",
+                    kind="other",
+                    field_name=spec.field_name,
+                    source_column=column,
+                    row_nos=[self.row_nos[i] for i in indexes[:MAX_FINDING_ROW_NOS]],
+                    affected_count=len(indexes),
+                    examples=[raw_values[indexes[0]]],
+                    action_taken=f"numbers without a unit read in {unit}, as the header says",
+                    message=f"the header names the unit {unit}",
+                )
+            )
 
     def live(self, index: int) -> bool:
         return index not in self.quarantine

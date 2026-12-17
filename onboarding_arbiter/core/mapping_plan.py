@@ -25,6 +25,7 @@ IssueKind = T.Literal[
     "no_candidate",
     "ambiguous",
     "bad_values",
+    "unclear_values",
     "duplicate_identifier",
     "order_conflict",
     "sum_conflict",

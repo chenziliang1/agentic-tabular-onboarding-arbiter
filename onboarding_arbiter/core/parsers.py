@@ -288,11 +288,12 @@ class FloatParser(BaseParser):
     # fmt: off
     kind: T.Literal["float"] = Field(default="float")  #: Discriminator.
     allow_thousands_sep: bool = Field(default=True)  #: Accept ``1,234.50``.
-    currency_symbols: tuple[str, ...] = Field(default=("$",))  #: Stripped from either end, case-insensitive.
+    currency_symbols: tuple[str, ...] = Field(default=("$",))  #: Stripped from either end, case-insensitive. State it for a field of money, even if it is only the default: then a column that names another currency is asked about.
     allow_percent: bool = Field(default=False)  #: Accept ``12.5%`` as 0.125.
     allow_parentheses: bool = Field(default=False)  #: Accept ``(500)`` as -500, as accountants write it.
     decimal_comma: bool = Field(default=False)  #: The comma is the decimal mark and the point separates thousands: ``1.234,56``. Not for Excel files, whose number cells have a decimal point.
-    units: dict[str, float] = Field(default_factory=dict)  #: Units that may follow the number, each with its worth in the field's own unit, such as ``{"kg": 1, "g": 0.001}`` or ``{"K": 1000, "M": 1000000}``. A number without one is in the field's own unit.
+    units: dict[str, float] = Field(default_factory=dict)  #: Units that may follow the number, each with its worth in the field's own unit, such as ``{"kg": 1, "g": 0.001}`` or ``{"K": 1000, "M": 1000000}``. A number without one is in the field's own unit, unless the header names another.
+    default_unit: str | None = Field(default=None)  #: Which of the units a number without one is in; None means the field's own. Code sets it for a column whose header names the unit.
     # fmt: on
 
     @model_validator(mode="after")
@@ -308,6 +309,8 @@ class FloatParser(BaseParser):
                     f"unit {unit!r} has another worth in other letters; upper and "
                     "lower case are read alike"
                 )
+        if self.default_unit is not None and self.default_unit not in self.units:
+            raise ValueError(f"{self.default_unit!r} is not one of the units")
         return self
 
     def _split_unit(self, body: str) -> tuple[str, float | None]:
@@ -359,6 +362,8 @@ class FloatParser(BaseParser):
             scale = 0.01
         elif self.units:
             body, worth = self._split_unit(body)
+            if worth is None and self.default_unit is not None:
+                worth = self.units[self.default_unit]
         if self.decimal_comma:
             body = body.translate(_SWAP_MARKS)
         if not _FLOAT_PLAIN_PATTERN.match(body):
@@ -395,7 +400,8 @@ class FloatParser(BaseParser):
             units = ", ".join(
                 f"{unit} = {worth:g}" for unit, worth in self.units.items()
             )
-            parts.append(f"units allowed ({units}; without one it counts as 1)")
+            plain = "1" if self.default_unit is None else self.default_unit
+            parts.append(f"units allowed ({units}; without one it counts as {plain})")
         return ", ".join(parts)
 
     def dtype(self) -> pl.DataType:

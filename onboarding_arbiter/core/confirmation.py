@@ -28,7 +28,7 @@ from .executor import OnboardingResult
 from .field_spec import iter_field_specs
 from .mapping_plan import ColumnMapping, MappingIssue, MappingPlan
 from .pipeline import OnboardingConfig, fixed_plan_step, onboard, settings_of
-from .plan_validation import CONFLICT_KINDS
+from .plan_validation import rechecked
 
 
 class SavedPlan(BaseModel):
@@ -123,7 +123,7 @@ def apply_answers(
     issues, settled = [], []
     for issue in saved.plan.issues:
         if issue.field_name is None:
-            if issue.kind in CONFLICT_KINDS:
+            if rechecked(issue):
                 settled.append(issue)  # seen, which counts if it is still there
         elif issue.field_name not in answers:
             # One for a field that does not exist could never be answered.

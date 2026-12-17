@@ -73,6 +73,11 @@ names with double quotes in SQL.
    it. Use "bad_values" only when the right column exists but so many of its
    values fail that it is a partial candidate, or not on the shortlist at all.
    Never map a partial candidate: name it in an issue.
+8. How a value that parses is converted is settled in code, and so is a unit in
+   the header that the field allows; the parsed examples show the result. When
+   the header or another column gives the values another unit, size, or currency
+   than the field has, and the parsed examples do not account for it, report
+   "unclear_values" with the column.
 {% if specs | selectattr("is_long_text") | list %}
 
 {% include "_long_text.md.jinja" %}

@@ -37,6 +37,13 @@ from .mapping_plan import (
     MappingIssue,
     MappingPlan,
 )
+from .notation import (
+    ForeignCurrency,
+    find_foreign_currency,
+    header_conflict,
+    spec_for_column,
+)
+from .parsers import FloatParser
 from .read_table import ROW_NO_COLUMN, RawTable
 
 #: Duplicate identifier values named in the message of an issue.
@@ -345,7 +352,7 @@ def _mapped_fields(
         mapping = plan.get_mapping(name)
         if mapping is not None and mapping.source_column in raw_table.columns:
             column = mapping.source_column
-            parse = specs[name].parser.parse
+            parse = spec_for_column(specs[name], raw_table, column).parser.parse
             values = [parse(raw).value for raw in raw_table.df[column].to_list()]
             fields.append(_MappedField(name, column, values))
     return fields
@@ -733,6 +740,80 @@ def _check_empty_column(
     return None
 
 
+def _check_header(
+    mapping: ColumnMapping, spec: FieldSpec, raw_table: RawTable
+) -> MappingIssue | None:
+    """
+    An unclear_values issue when the header gives the numbers another unit,
+    size, or currency than the field has, and code cannot convert them.
+    """
+    column = mapping.source_column
+    if column not in raw_table.columns:
+        return None
+    conflict = header_conflict(spec, raw_table, column)
+    if conflict is None:
+        return None
+    return MappingIssue(
+        field_name=spec.field_name,
+        kind="unclear_values",
+        candidates=[column],
+        message=(
+            f"the header `{column}` says its numbers are {conflict}, which is not how {spec.field_name} "
+            f"is read ({spec.parser.describe()}); they would be loaded as they stand"
+        ),
+        suggestion=f"Convert the values of {column!r} to what {spec.display_name} is kept in, and name the column accordingly.",
+    )
+
+
+def _check_currency_columns(
+    plan: MappingPlan, specs: dict[str, FieldSpec], raw_table: RawTable
+) -> list[MappingIssue]:
+    """
+    An unclear_values issue for every column that names another currency than
+    the mapped amounts are kept in. Not for one that feeds a field: such a
+    schema keeps the currency. Only fields that state their currency count.
+    """
+    mapped = {m.source_column: m.field_name for m in plan.mappings}
+    free = [column for column in raw_table.columns if column not in mapped]
+    amounts: dict[ForeignCurrency, list[str]] = {}
+    for column, name in mapped.items():
+        parser = specs[name].parser if name in specs else None
+        if (
+            column in raw_table.columns
+            and isinstance(parser, FloatParser)
+            and "currency_symbols" in parser.model_fields_set
+        ):
+            for foreign in find_foreign_currency(parser, raw_table, free):
+                amounts.setdefault(foreign, []).append(column)
+    issues = []
+    for foreign, columns in amounts.items():
+        names = ", ".join(f"{mapped[column]} (`{column}`)" for column in columns)
+        issues.append(
+            MappingIssue(
+                field_name=None,
+                kind="unclear_values",
+                candidates=[foreign.column, *columns],
+                message=(
+                    f"`{foreign.column}` says {', '.join(foreign.currencies)} in {foreign.n_rows} of "
+                    f"{raw_table.n_rows} rows, which is not the currency of {names}; the amounts "
+                    "would be loaded as they stand"
+                ),
+                suggestion="Give every amount in the expected currency, or send the rows in other currencies separately.",
+            )
+        )
+    return issues
+
+
+def rechecked(issue: MappingIssue) -> bool:
+    """
+    Whether validation itself finds an issue again, word for word, if it still
+    holds: broken rules between fields, and amounts in another currency.
+    """
+    return issue.kind in CONFLICT_KINDS or (
+        issue.kind == "unclear_values" and issue.field_name is None
+    )
+
+
 def validate_plan(
     field_def_enum: type[enum.Enum],
     raw_table: RawTable,
@@ -754,12 +835,13 @@ def validate_plan(
       confidence below the field's review threshold; then a rejected column (``review_rejected_columns``),
       or else a tie with another column (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
+    - a header or a column that gives amounts another unit or currency;
     - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
     What code only doubts goes to ``settled`` instead when a person confirmed
     the mapping: a column that is mostly empty, a rejected column, or a tie. So do broken rules between fields
-    that were all confirmed, if the person has seen them: then the plan comes
-    with them in ``settled``. The other problems stay issues.
+    and unclear values, when all fields concerned were confirmed and the person
+    has seen the problem: then the plan comes with it in ``settled``. The other problems stay issues.
 
     :param context: the Mapping Context the plan was made from; the tie check
         reads its shortlists.
@@ -825,7 +907,12 @@ def validate_plan(
             if tie is not None:
                 doubts.append(tie)
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))
-    conflicts = []
+    conflicts: list[MappingIssue | None] = []
+    for mapping in plan.mappings:
+        if mapping.field_name in specs:
+            spec = specs[mapping.field_name]
+            conflicts.append(_check_header(mapping, spec, raw_table))
+    conflicts.extend(_check_currency_columns(plan, specs, raw_table))
     for order in validation_config.field_orders:
         conflicts.append(_check_field_order(plan, order, specs, raw_table))
     for field_sum in validation_config.field_sums:
@@ -852,7 +939,7 @@ def validate_plan(
     settled += [
         issue
         for issue in plan.settled
-        if issue.kind not in CONFLICT_KINDS
+        if not rechecked(issue)
         and (issue.field_name is None or (issue.field_name, issue.kind) not in found)
     ]
     return MappingPlan(mappings=list(plan.mappings), issues=issues, settled=settled)
@@ -968,7 +1055,7 @@ def attach_issue_evidence(
     Return a copy of the plan whose issues carry :class:`~.mapping_plan.IssueEvidence`
     computed from the data, chosen by issue kind:
 
-    - ambiguous: the columns' evidence, pairwise comparisons, revealing rows;
+    - ambiguous and unclear_values: the columns' evidence, pairwise comparisons, revealing rows;
     - no_candidate and bad_values: how every column fares for the field;
     - duplicate_identifier: the repeated values and their rows.
 
@@ -985,7 +1072,7 @@ def attach_issue_evidence(
         columns = [column for column in issue.candidates if column in raw_table.columns]
         evidence = issue.evidence
         if spec is not None:
-            if issue.kind == "ambiguous" and columns:
+            if issue.kind in ("ambiguous", "unclear_values") and columns:
                 evidence = _evidence_for_columns(
                     spec, raw_table, columns, ranking_config
                 )

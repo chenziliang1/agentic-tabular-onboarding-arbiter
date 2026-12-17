@@ -23,6 +23,7 @@ from collections import Counter
 from pydantic import BaseModel, Field
 
 from .field_spec import FieldSpec, compact_name, iter_field_specs, tokenize_name
+from .notation import spec_for_column
 from .parsers import DEFAULT_NULL_TOKENS, contains_token_run
 from .read_table import MAX_SHOWN_CHARS, ROW_NO_COLUMN, RawTable, clip_value
 
@@ -264,6 +265,8 @@ def compare_columns(
     """
     Read two source columns with a field's parser and compare them row by row.
     """
+    parser_a = spec_for_column(spec, raw_table, column_a).parser
+    parser_b = spec_for_column(spec, raw_table, column_b).parser
     ordered = spec.parser.kind in ORDERED_KINDS
     outcomes = ["a_less_than_b", "a_equal_b", "a_greater_than_b"]
     if not ordered:
@@ -275,8 +278,8 @@ def compare_columns(
     values_a = raw_table.df[column_a].to_list()
     values_b = raw_table.df[column_b].to_list()
     for row_no, raw_a, raw_b in zip(row_nos, values_a, values_b, strict=True):
-        result_a = spec.parser.parse(raw_a)
-        result_b = spec.parser.parse(raw_b)
+        result_a = parser_a.parse(raw_a)
+        result_b = parser_b.parse(raw_b)
         if not (result_a.ok and result_b.ok) or result_a.is_null or result_b.is_null:
             not_comparable += 1
             continue
@@ -356,6 +359,7 @@ def compute_evidence(
     """
     Parse every value of a source column with the field's parser and measure the result.
     """
+    spec = spec_for_column(spec, raw_table, column)
     values = raw_table.df[column].to_list()
     non_null_count = 0
     ok_count = 0

@@ -69,6 +69,11 @@ double quotes.
    column is a partial candidate, or not on the shortlist at all, because so
    many of its values fail; still name it as the recommended column.
    How a value that parses is converted is settled in code; do not question it.
+   Code also applies a unit in the header when the field allows that unit; the
+   parsed examples show the result. But when the header or another column says
+   that the values are in another unit, size, or currency than the field, and
+   the parsed examples do not account for it, recommend the column with
+   "unclear_values": the numbers would be loaded as they stand.
 5. When two columns fit and the evidence does not single one out, say
    "ambiguous". A silent wrong answer is far worse than a question.
 6. Never invent columns, values, or evidence. Use exact column names.
