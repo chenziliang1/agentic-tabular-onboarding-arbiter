@@ -234,6 +234,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="the column in the plan is right. May be repeated",
     )
     answer.add_argument(
+        "--read",
+        type=parse_answer,
+        action="append",
+        default=[],
+        metavar="FIELD=HOW",
+        help="how the column of a field is written where it is read another way, such as "
+        "DD/MM/YYYY or 1.234,56; FIELD= for the schema's way. Accepts the column. May be repeated",
+    )
+    answer.add_argument(
         "--source", type=Path, help="where the source file is now, if it was moved"
     )
 
@@ -333,6 +342,9 @@ def run_confirm(arguments: argparse.Namespace, suite: Suite) -> int:
     columns = dict(arguments.set)
     if len(columns) < len(arguments.set):
         raise ValueError("two answers for the same field")
+    readings = {name: how or "" for name, how in arguments.read}
+    if len(readings) < len(arguments.read):
+        raise ValueError("two readings for the same field")
     result = confirm(
         suite.schema,
         arguments.plan,
@@ -340,6 +352,7 @@ def run_confirm(arguments: argparse.Namespace, suite: Suite) -> int:
         arguments.accept,
         source_path=arguments.source,
         onboarding_config=suite.config,
+        readings=readings,
     )
     return show_result(arguments, result, arguments.plan.parent)
 
@@ -409,6 +422,11 @@ def show_result(
         print(
             "FIELD= says there is no column, --accept FIELD that the one above is right."
         )
+        if any(i.topic.startswith(("dates:", "numbers:")) for i in result.plan.issues):
+            print(
+                "--read FIELD=DD/MM/YYYY (or 1.234,56) says how a column is written, "
+                "where it is read another way."
+            )
     return EXIT_CODES[result.status]
 
 
@@ -558,8 +576,10 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.command == "evaluate":
         check_output(parser, arguments.output)
         return run_evaluate(arguments, suites)
-    if arguments.command == "confirm" and not (arguments.set or arguments.accept):
-        parser.error("confirm needs at least one --set or --accept")
+    if arguments.command == "confirm" and not (
+        arguments.set or arguments.accept or arguments.read
+    ):
+        parser.error("confirm needs at least one --set, --accept or --read")
     run = run_confirm if arguments.command == "confirm" else run_onboard
     try:
         return run(arguments, suites[0])

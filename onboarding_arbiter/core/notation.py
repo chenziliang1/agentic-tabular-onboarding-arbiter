@@ -26,6 +26,7 @@ import unicodedata
 from .field_spec import CAMEL_TOKEN_PATTERN, FieldSpec
 from .parsers import PERCENT, DateParser, DatetimeParser, FloatParser, IntParser
 from .read_table import RawTable
+from .reading import format_in_words
 
 #: Units by what they measure: one name for each, and the ways to write it. A
 #: header is held against a field only in what the field itself measures.
@@ -544,6 +545,10 @@ def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldS
     parser = spec.parser
     if not isinstance(parser, FloatParser):
         return spec
+    if parser.decimal_comma and column in raw_table.number_columns:
+        # A number cell of Excel has a decimal point, whatever a person chose.
+        parser = parser.model_copy(update={"decimal_comma": False})
+        spec = spec.model_copy(update={"parser": parser})
     if not (parser.units or parser.allow_percent):
         return spec
     stated = _find_stated(parser, raw_table.renamed_columns.get(column, column))
@@ -661,6 +666,7 @@ class Reading(T.NamedTuple):
     n_for: int  # values that make sense only as they are read
     against: list[str]  # values that make sense only the other way
     either: tuple[str, str, str] | None  # one that does both ways, and both results
+    other: str | None = None  # the other way, as a person writes it: DD/MM/YYYY
 
 
 class SecondReading(T.NamedTuple):
@@ -671,6 +677,7 @@ class SecondReading(T.NamedTuple):
     read_as: str
     could_be: str
     against: str | None  # a value that speaks for the other reading, if any
+    other: str | None = None  # the other reading, as a person writes it
 
 
 def _swap_day_and_month(fmt: str) -> str | None:
@@ -697,7 +704,7 @@ def _strptime(text: str, formats: T.Iterable[str]) -> tuple[str, T.Any] | None:
 
 
 def _read_dates(parser: DateParser | DatetimeParser, values: list[str]) -> Reading:
-    n_for, against, either = 0, [], None
+    n_for, against, either, other_way = 0, [], None, None
     swapped = {fmt: _swap_day_and_month(fmt) for fmt in parser.formats}
     others = [fmt for fmt in swapped.values() if fmt is not None]
     preferred = _preferred_order(parser)
@@ -718,7 +725,15 @@ def _read_dates(parser: DateParser | DatetimeParser, values: list[str]) -> Readi
                 against.append(text)
         elif other[1] != value and either is None:
             either = (text, f"{value:%Y-%m-%d}", f"{other[1]:%Y-%m-%d}")
-    return Reading(n_for, against, either)
+            other_way = format_in_words(swapped[fmt])
+    if either is None and against:
+        # Only the other way makes sense of these: say how it is written.
+        for text in against:
+            match = _strptime(text, others)
+            if match is not None:
+                other_way = format_in_words(match[0])
+                break
+    return Reading(n_for, against, either, other_way)
 
 
 def _preferred_order(parser: DateParser | DatetimeParser) -> str:
@@ -759,7 +774,8 @@ def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading
             if parser.parse(text.replace(number, digits)).ok:
                 read_as = text.replace(number, number.replace(point, "."))
                 either = (text, read_as, text.replace(number, digits))
-    return Reading(n_for, against, either)
+    other_way = "1,234.56" if point == "," else "1.234,56"
+    return Reading(n_for, against, either, other_way if not whole else None)
 
 
 #: Share of its values that a column must hold in the notation in question to
@@ -833,5 +849,5 @@ def find_second_readings(
         if n_for and len(against) <= MAX_CONTRARY_RATE * n_for:
             continue
         contrary = against[0] if against else None
-        found.append(SecondReading(column, *reading.either, contrary))
+        found.append(SecondReading(column, *reading.either, contrary, reading.other))
     return found

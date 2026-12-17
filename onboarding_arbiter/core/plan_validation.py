@@ -48,6 +48,7 @@ from .notation import (
 )
 from .parsers import FloatParser, IntParser
 from .read_table import ROW_NO_COLUMN, RawTable
+from .reading import with_readings
 
 #: Duplicate identifier values named in the message of an issue.
 MAX_DUPLICATE_EXAMPLES = 5
@@ -998,6 +999,15 @@ def _check_second_readings(
             suggestion = "Write the numbers without a mark for thousands, and say which mark is the decimal one."
         if first.against is not None:
             why = f"`{first.against}` makes sense only the other way"
+        others = [
+            f"--read {names[r.column]}={r.other}" for r in found if r.other is not None
+        ]
+        hint = suggestion
+        if others:
+            hint = (
+                f"If they are written the other way, answer {' '.join(others)}; if they are read "
+                f"right, --accept them. {suggestion}"
+            )
         in_words = " and ".join(map(raw_table.in_words, columns))
         issues.append(
             MappingIssue(
@@ -1008,7 +1018,7 @@ def _check_second_readings(
                     f"{kind} in {listed} can be read in two ways: `{first.raw}` is read as "
                     f"{first.read_as}, but it could be {first.could_be}; {why}"
                 ),
-                suggestion=suggestion,
+                suggestion=hint,
                 sender_text=(
                     f"The {kind} in {in_words} can be read in two ways: `{first.raw}` could mean "
                     f"{first.read_as} or {first.could_be}. Please tell us which is right. {suggestion}"
@@ -1109,7 +1119,10 @@ def validate_plan(
     check_field_relations(field_def_enum, validation_config)
     if ranking_config is None:
         ranking_config = RankingConfig()
-    specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
+    specs = {
+        spec.field_name: spec
+        for spec in with_readings(iter_field_specs(field_def_enum), plan)
+    }
     new_issues = _check_structure(plan, list(specs), raw_table.columns)
     settled: list[MappingIssue] = []
     seen = {_question(issue) for issue in plan.settled}
@@ -1354,7 +1367,10 @@ def attach_issue_evidence(
     """
     if ranking_config is None:
         ranking_config = RankingConfig()
-    specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
+    specs = {
+        spec.field_name: spec
+        for spec in with_readings(iter_field_specs(field_def_enum), plan)
+    }
     issues = []
     for issue in plan.issues:
         spec = specs.get(issue.field_name or "")

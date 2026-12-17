@@ -55,6 +55,7 @@ from .plan_validation import (
     validate_plan,
 )
 from .read_table import FileFormat, detect_file_format, read_table
+from .reading import with_readings
 from .workspace import Workspace
 
 #: Who decides the plan when a model is given.
@@ -320,7 +321,7 @@ def onboard(
         )
         result = needs_review_result(raw_table, plan)
     result.read_options = read_options
-    result.fields = list(iter_field_specs(field_def_enum))
+    result.fields = with_readings(iter_field_specs(field_def_enum), plan)
     result.original_headers = {
         **raw_table.renamed_columns,
         **dict.fromkeys(raw_table.unnamed_columns, ""),

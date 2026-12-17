@@ -21,6 +21,7 @@ from .mapping_plan import AgentRun, FieldRuling, MappingPlan
 from .notation import spec_for_column
 from .parsers import ParseResult
 from .read_table import ROW_NO_COLUMN, RawTable
+from .reading import reading_in_words, with_readings
 
 #: Row numbers kept in one finding.
 MAX_FINDING_ROW_NOS = 20
@@ -128,7 +129,7 @@ class _Run:
     ):
         self.raw_table = raw_table
         self.plan = plan
-        self.specs = list(iter_field_specs(field_def_enum))
+        self.specs = with_readings(iter_field_specs(field_def_enum), plan)
         self.row_nos: list[int] = raw_table.df[ROW_NO_COLUMN].to_list()
         self.quarantine: dict[int, list[str]] = {}  # row index -> reasons
         self.findings: list[Finding] = renamed_column_findings(raw_table)
@@ -144,6 +145,17 @@ class _Run:
             own = spec_for_column(spec, raw_table, mapping.source_column)
             results = [own.parser.parse(raw) for raw in raw_values]
             self.note_header_unit(spec, own, mapping.source_column, raw_values)
+            if mapping.reading:
+                self.findings.append(
+                    Finding(
+                        severity="info",
+                        kind="other",
+                        field_name=spec.field_name,
+                        source_column=mapping.source_column,
+                        action_taken=f"read as {reading_in_words(mapping.reading)}, as a person said",
+                        message="a person chose how the column is written",
+                    )
+                )
             self.raw[spec.field_name] = raw_values
             self.results[spec.field_name] = results
             self.typed[spec.field_name] = [result.value for result in results]

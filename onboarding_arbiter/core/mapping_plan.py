@@ -61,6 +61,7 @@ class ColumnMapping(BaseModel):
     confidence: float = Field(ge=0.0, le=1.0)  #: How sure the mapping step is; below the review threshold, validation turns it into an issue.
     rationale: str = Field()  #: The evidence behind the choice: name tier, parse rate, sample values.
     confirmed: bool = Field(default=False)  #: A person chose it, which settles doubts about it. Never set for an agent's answer.
+    reading: dict[str, T.Any] = Field(default_factory=dict)  #: Parser settings that a person chose for the column, such as its date formats; see :mod:`.reading`. Empty for the schema's own reading.
     # fmt: on
 
 

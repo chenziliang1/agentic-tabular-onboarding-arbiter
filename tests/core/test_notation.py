@@ -379,7 +379,14 @@ class TestDatesWithTwoReadings:
         (found,) = second_readings(
             tmp_path, [date_spec("sent")], "02/10/2026", "03/10/2026"
         )
-        assert found == ("sent", "02/10/2026", "2026-02-10", "2026-10-02", None)
+        assert found == (
+            "sent",
+            "02/10/2026",
+            "2026-02-10",
+            "2026-10-02",
+            None,
+            "DD/MM/YYYY",
+        )
 
     @pytest.mark.parametrize(
         "rows",
@@ -424,7 +431,7 @@ class TestNumbersWithTwoReadings:
     @pytest.mark.parametrize("parser", [MONEY, WEIGHT])
     def test_three_digits_behind_every_point(self, tmp_path, parser):
         (found,) = second_readings(tmp_path, [spec_of(parser)], "1.101", "950")
-        assert found == ("amount", "1.101", "1.101", "1101", None)
+        assert found == ("amount", "1.101", "1.101", "1101", None, "1.234,56")
 
     def test_decimal_comma(self, tmp_path):
         parser = FloatParser(decimal_comma=True)

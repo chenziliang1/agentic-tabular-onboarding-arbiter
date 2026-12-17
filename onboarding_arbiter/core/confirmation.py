@@ -29,6 +29,7 @@ from .field_spec import iter_field_specs
 from .mapping_plan import ColumnMapping, MappingIssue, MappingPlan
 from .pipeline import OnboardingConfig, fixed_plan_step, onboard, settings_of
 from .plan_validation import rechecked
+from .reading import parse_reading
 
 
 class SavedPlan(BaseModel):
@@ -81,6 +82,7 @@ def apply_answers(
     saved: SavedPlan,
     columns: T.Mapping[str, str | None],
     accepted: T.Iterable[str] = (),
+    readings: T.Mapping[str, T.Mapping[str, T.Any]] | None = None,
 ) -> MappingPlan:
     """
     The saved plan with a person's answers in it. Issues of the answered fields
@@ -90,10 +92,19 @@ def apply_answers(
 
     :param columns: field to its column, None for a field without one.
     :param accepted: fields whose column in the plan is right.
+    :param readings: field to the parser settings of how its column is written,
+        from :func:`~.reading.parse_reading`; empty for the schema's own. A
+        reading also accepts the column of a field that has no other answer.
+        A reading stays with the field until it is changed.
     :raises ValueError: if an answer names no field or column, or accepts a
         field for which the plan has no column, or several.
     """
     answers = dict(columns)
+    readings = dict(readings or {})
+    accepted = list(accepted)
+    accepted += [
+        name for name in readings if name not in answers and name not in accepted
+    ]
     for name in accepted:
         if name in answers:
             raise ValueError(f"two answers for {name}")
@@ -109,6 +120,10 @@ def apply_answers(
         if column is not None and column not in saved.columns:
             hint = _did_you_mean(column, saved.columns)
             raise ValueError(f"the file has no column {column!r}{hint}")
+    for name, reading in readings.items():
+        if reading and answers.get(name) is None:
+            raise ValueError(f"{name} has no column to read in another way")
+    before_readings = {m.field_name: m.reading for m in saved.plan.mappings}
     decided = {
         name: ColumnMapping(
             field_name=name,
@@ -116,6 +131,9 @@ def apply_answers(
             confidence=1.0,
             rationale="Decided by a person.",
             confirmed=True,
+            reading=dict(readings.get(name, before_readings.get(name) or {}))
+            if column is not None
+            else {},
         )
         for name, column in answers.items()
     }
@@ -150,6 +168,20 @@ def apply_answers(
     return MappingPlan(mappings=mappings, issues=issues, settled=settled)
 
 
+def _readings(
+    field_def_enum: type[enum.Enum], texts: T.Mapping[str, str] | None
+) -> dict[str, dict[str, T.Any]]:
+    specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
+    readings = {}
+    for name, text in (texts or {}).items():
+        if name not in specs:
+            raise ValueError(
+                f"there is no field {name!r}{_did_you_mean(name, list(specs))}"
+            )
+        readings[name] = parse_reading(specs[name], text)
+    return readings
+
+
 def confirm(
     field_def_enum: type[enum.Enum],
     plan_path: str | Path,
@@ -158,6 +190,7 @@ def confirm(
     *,
     source_path: str | Path | None = None,
     onboarding_config: OnboardingConfig | None = None,
+    readings: T.Mapping[str, str] | None = None,
 ) -> OnboardingResult:
     """
     Finish a run with a person's answers: the plan is validated again and
@@ -168,6 +201,9 @@ def confirm(
     :param columns: field to its column, None for a field without one.
     :param accepted: fields whose column in the plan is right.
     :param source_path: where the source file is now, when it was moved.
+    :param readings: field to how its column is written, where the schema reads
+        it another way, such as ``DD/MM/YYYY`` or ``1.234,56``; an empty text
+        goes back to the schema's way. See :mod:`.reading`.
     :param onboarding_config: the settings of the first run.
     :raises ValueError: if the file, the schema, or the settings are not those
         the plan was made with, or an answer does not fit; see
@@ -194,7 +230,9 @@ def confirm(
     return onboard(
         field_def_enum,
         source,
-        mapping_step=fixed_plan_step(apply_answers(saved, columns, accepted)),
+        mapping_step=fixed_plan_step(
+            apply_answers(saved, columns, accepted, _readings(field_def_enum, readings))
+        ),
         onboarding_config=onboarding_config,
         **saved.read_options,
     )
