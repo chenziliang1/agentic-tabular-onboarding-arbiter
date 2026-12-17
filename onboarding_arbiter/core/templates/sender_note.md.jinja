@@ -42,7 +42,7 @@ We cannot use this file, because information that we need is missing. Please add
 {% elif status == "needs_review" %}
 We have not loaded this file yet. Please look at the points below.
 {% elif status == "failed" %}
-We could not load this file.{% for error in errors %} {{ error | prose }}.{% endfor %}
+We could not load this file.{% for error in errors %} {{ error | prose | capitalize_first }}.{% endfor %}
 
 {% else %}
 We loaded {{ n_loaded }} of {{ n_loaded + n_rejected }} rows. Please look at the points below.
