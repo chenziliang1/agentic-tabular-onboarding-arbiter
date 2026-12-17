@@ -6,54 +6,18 @@ errs the result must be a question, never a silent wrong answer.
 
 import pytest
 
-from onboarding_arbiter.api import GoldenCase, onboard, score_case
+from onboarding_arbiter.api import score_case
 from onboarding_arbiter.use_cases.distributor_sales import (
     GOLDEN_CASES,
     ONBOARDING_CONFIG,
     OrderFields,
     get_golden_case,
 )
-from tests.agents import decide, field_of, read_all, report
-from tests.scripted_model import ScriptedModel
+from tests.use_cases.golden_agents import run_golden
 
 
-def golden_report(case: GoldenCase, field: str) -> dict:
-    """What a correct subagent says about one field."""
-    if field in case.sources:
-        return dict(column=case.sources[field])
-    columns, kind = case.issue_fields[field], case.issue_kind(field)
-    column = columns[0] if kind == "bad_values" else None
-    return dict(column=column, issue_kind=kind, issue_candidates=columns)
-
-
-def golden_decisions(case: GoldenCase) -> dict:
-    """What a correct arbiter decides."""
-    decisions = dict(case.sources)
-    for field, columns in case.issue_fields.items():
-        decisions[field] = dict(
-            issue_kind=case.issue_kind(field), issue_candidates=columns
-        )
-    return decisions
-
-
-def run(case, tmp_path, reports=None, decisions=None):
-    def script(turn):
-        field = field_of(turn)
-        if field is not None:
-            return report(
-                **{**golden_report(case, field), **(reports or {}).get(field, {})}
-            )
-        if turn.number == 1:
-            return read_all(turn)
-        return decide(**{**golden_decisions(case), **(decisions or {})})
-
-    return onboard(
-        OrderFields,
-        case.path,
-        model=ScriptedModel(script),
-        runs_dir=tmp_path / "runs",
-        onboarding_config=ONBOARDING_CONFIG,
-    )
+def run(case, tmp_path, **changes):
+    return run_golden(OrderFields, ONBOARDING_CONFIG, case, tmp_path, **changes)
 
 
 @pytest.mark.parametrize("case", GOLDEN_CASES, ids=lambda case: case.filename)

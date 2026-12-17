@@ -4,8 +4,8 @@ to the final :class:`~.executor.OnboardingResult`.
 
 The Mapping Step, which decides the plan, comes in three forms:
 
-- ``mode="arbitrated"``: one subagent per target field, then the arbiter reads
-  their files and decides (:func:`arbitrated_mapping_step`);
+- ``mode="arbitrated"``: one subagent per target field or group of fields, then
+  the arbiter reads their files and decides (:func:`arbitrated_mapping_step`);
 - ``mode="single"``: one agent decides every field (:func:`single_mapping_step`);
 - any function that returns a Mapping Plan, such as :func:`fixed_plan_step` with
   a golden plan in tests.
@@ -33,9 +33,16 @@ from .agent import (
 )
 from .arbiter import ArbiterConfig, run_arbiter
 from .candidates import MappingContext, RankingConfig, build_mapping_context
-from .dossier import Dossier, FieldReport, FieldWriter, ReadingDesk, write_json
+from .dossier import (
+    Dossier,
+    FieldReport,
+    FieldWriter,
+    GroupReport,
+    ReadingDesk,
+    write_json,
+)
 from .executor import OnboardingResult, execute, needs_review_result
-from .field_agent import FieldAgentConfig, run_field_agents
+from .field_agent import FieldAgentConfig, check_field_groups, run_field_agents
 from .field_spec import check_field_def_enum
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
 from .plan_validation import (
@@ -117,8 +124,8 @@ def arbitrated_mapping_step(
     extra_tools: list[T.Any] | None = None,
 ) -> MappingStep:
     """
-    A Mapping Step where one subagent per field writes files into a new run
-    folder, and the arbiter reads them and decides.
+    A Mapping Step where one subagent per field, or per group of fields, writes
+    files into a new run folder, and the arbiter reads them and decides.
 
     :param arbiter_model: model of the arbiter; the subagents' when None.
     """
@@ -128,7 +135,7 @@ def arbitrated_mapping_step(
         [
             *SESSION_TOOLS,
             *(FieldWriter.write_note, ReadingDesk.list_files, ReadingDesk.read_files),
-            *(FieldReport, AgentAnswer),
+            *(FieldReport, GroupReport, AgentAnswer),
         ],
     )
     last_model = model if arbiter_model is None else arbiter_model
@@ -155,6 +162,7 @@ def arbitrated_mapping_step(
             session,
             last_model,
             dossier,
+            groups=config.field_agent.groups,
             agent_config=config.agent,
             arbiter_config=config.arbiter,
             validation_config=config.validation,
@@ -211,7 +219,8 @@ def onboard(
     :param extra_tools: Strands tools added to every agent's tools; they must be
         safe to call from several threads at once.
     :raises ValueError: if the arguments contradict each other, or a rule
-        between fields in the settings does not fit the schema.
+        between fields or a group of fields in the settings does not fit the
+        schema.
     :raises SubagentsFailedError: if every subagent failed, which means the
         model cannot be used at all.
     :raises FieldDefEnumError: if the Field Def Enum is invalid.
@@ -241,6 +250,7 @@ def onboard(
     ranking_config = onboarding_config.ranking
     check_field_def_enum(field_def_enum)
     check_field_relations(field_def_enum, onboarding_config.validation)
+    check_field_groups(field_def_enum, onboarding_config.field_agent.groups)
     raw_table = read_table(path, file_format=file_format)
     context = build_mapping_context(
         field_def_enum, raw_table, ranking_config=ranking_config

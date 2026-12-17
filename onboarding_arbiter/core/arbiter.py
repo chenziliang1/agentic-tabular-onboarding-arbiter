@@ -98,6 +98,7 @@ def build_briefing(
     columns: list[str],
     analyses: dict[str, FieldAnalysis],
     validation_config: ValidationConfig,
+    groups: dict[str, tuple[str, ...]] | None = None,
 ) -> str:
     """
     ``briefing.md``: what stands out across all analyses. Written by code, from
@@ -157,6 +158,13 @@ def build_briefing(
         ghosts = [c for c in named if c not in columns]
         if ghosts:
             unknown.append(f"- `{name}` names columns the file lacks: {_names(ghosts)}")
+    if groups:
+        # Two fields of one group agreeing is one opinion, not two.
+        lines += ["", "## Studied together by one agent", ""]
+        lines += [
+            f"- `{group}`: {', '.join(f'`{name}`' for name in names)}"
+            for group, names in groups.items()
+        ]
     lines += ["", "## Needs attention", ""]
     attention = [
         f"- {quote_name(column)} is wanted by {', '.join(f'`{n}`' for n in names)}"
@@ -217,6 +225,7 @@ def _ask_arbiter(
     files: dict[str, str],
     required: list[str],
     briefing: str,
+    groups: dict[str, tuple[str, ...]],
     *,
     agent_config: AgentConfig,
     arbiter_config: ArbiterConfig,
@@ -240,6 +249,7 @@ def _ask_arbiter(
             row_no_column=ROW_NO_COLUMN,
             review_threshold=validation_config.review_threshold,
             allow_column_reuse=validation_config.allow_column_reuse,
+            groups=groups,
             cross_field_notes=cross_field_facts(
                 session.specs.values(), agent_config, validation_config
             ),
@@ -291,6 +301,7 @@ def run_arbiter(
     model: ModelSource,
     dossier: Dossier,
     *,
+    groups: dict[str, tuple[str, ...]] | None = None,
     agent_config: AgentConfig | None = None,
     arbiter_config: ArbiterConfig | None = None,
     validation_config: ValidationConfig | None = None,
@@ -303,7 +314,11 @@ def run_arbiter(
     A failed attempt is repeated in a new conversation over the same files.
     Never raises for a failing model: without an answer the plan holds one
     issue, so the run ends at needs_review with the subagents' work kept.
+
+    :param groups: the groups of fields that were studied together; see
+        :class:`~.field_agent.FieldAgentConfig`.
     """
+    groups = groups or {}
     arbiter_config = arbiter_config or ArbiterConfig()
     validation_config = validation_config or ValidationConfig()
     specs = session.specs
@@ -312,7 +327,11 @@ def run_arbiter(
     paths = {name: f"fields/{name}/analysis.json" for name in specs}
     required = [path for path in paths.values() if path in files]
     briefing = build_briefing(
-        specs.values(), session.raw_table.columns, analyses, validation_config
+        specs.values(),
+        session.raw_table.columns,
+        analyses,
+        validation_config,
+        groups,
     )
     write_text(dossier.arbitration / "briefing.md", briefing)
 
@@ -324,6 +343,7 @@ def run_arbiter(
             files,
             required,
             briefing,
+            groups,
             agent_config=agent_config or AgentConfig(),
             arbiter_config=arbiter_config,
             validation_config=validation_config,

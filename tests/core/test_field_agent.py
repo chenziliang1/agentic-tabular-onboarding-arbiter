@@ -9,10 +9,11 @@ from onboarding_arbiter.core.dossier import Dossier
 from onboarding_arbiter.core.field_agent import (
     FieldAgentConfig,
     SubagentsFailedError,
+    check_field_groups,
     run_field_agents,
 )
 from onboarding_arbiter.core.workspace import Workspace
-from tests.agents import field_of, report
+from tests.agents import field_of, fields_of, group_report, report
 from tests.fixtures import (
     make_fields,
     note_spec,
@@ -182,3 +183,121 @@ def test_all_failing_is_an_error(run):
     config = FieldAgentConfig(max_attempts=1)
     with pytest.raises(SubagentsFailedError, match="not logged in"):
         run(lambda turn: RuntimeError("not logged in"), field_agent_config=config)
+
+
+class TestGroups:
+    """One subagent for fields that are only clear together."""
+
+    CONFIG = FieldAgentConfig(groups={"both": ("order_date", "order_id")})
+
+    @staticmethod
+    def study(turn):
+        names = fields_of(turn)
+        if turn.number == 1:
+            return [call("write_note", filename="n.md", content=f"about {names}")]
+        answers = {name: ANSWERS[name] for name in names}
+        return group_report(**answers) if len(names) > 1 else report(ANSWERS[names[0]])
+
+    def test_one_agent_one_report_per_field(self, run):
+        runs = run(self.study, field_agent_config=self.CONFIG)
+        assert [r.name for r in runs] == ["group:both", "field:note"]
+        for field, column in ANSWERS.items():
+            analysis = run.dossier.read_analysis(field)
+            assert (analysis.status, analysis.field_name) == ("ok", field)
+            assert analysis.report.recommended_column == column
+            assert analysis.group == (None if field == "note" else "both")
+            evidence = run.dossier.field_folder(field) / "evidence.json"
+            assert json.loads(evidence.read_text())["field_name"] == field
+        folder = run.dossier.root / "groups/both"
+        assert sorted(p.name for p in folder.iterdir()) == [
+            "notes",
+            "run.json",
+            "tool_calls.jsonl",
+        ]
+        assert not (run.dossier.field_folder("order_id") / "notes").exists()
+
+    def test_prompt(self, run):
+        run(self.study, field_agent_config=self.CONFIG)
+        prompts = {len(fields_of(t)): t.system_prompt for t in run.model.turns}
+        group, single = prompts[2], prompts[1]
+        assert "You study 2 related target fields" in group
+        assert "below 0.7 for `order_id`, 0.85 for `order_date`." in group
+        assert "Never recommend one column for two" in group
+        others = group.split("## The other target fields")[1].split("## What")[0]
+        assert "`note`" in others
+        assert "`order_id`" not in others
+        assert "GroupReport" not in single
+        assert "You study one target field" in single
+
+    def test_a_missing_report_is_asked_for_again(self, run):
+        tries = []
+
+        def script(turn):
+            if len(fields_of(turn)) < 2 or turn.number == 1:
+                return self.study(turn)
+            tries.append(1)
+            if len(tries) == 1:
+                return group_report(order_id="ID")
+            return self.study(turn)
+
+        runs = run(script, field_agent_config=self.CONFIG)
+        assert runs[0].error is None
+        assert runs[0].turns == 4
+        assert run.dossier.read_analysis("order_date").status == "ok"
+
+    @pytest.mark.parametrize(
+        "answer, problem",
+        [
+            (dict(order_id="ID"), "0 reports about order_date"),
+            (dict(order_id="ID", order_date="Ghost"), "'Ghost' does not exist"),
+        ],
+    )
+    def test_one_bad_report_does_not_spoil_the_other(self, run, answer, problem):
+        def script(turn):
+            grouped = len(fields_of(turn)) > 1
+            return group_report(**answer) if grouped else self.study(turn)
+
+        runs = run(script, field_agent_config=self.CONFIG)
+        assert problem in runs[0].error
+        assert run.dossier.read_analysis("order_id").status == "ok"
+        failed = run.dossier.read_analysis("order_date")
+        assert failed.status == "failed"
+        assert problem in failed.error
+
+    def test_two_reports_about_one_field_are_none(self, run):
+        twice = group_report(order_id="ID", order_date="Order Date")
+        twice[0].input["reports"].append(twice[0].input["reports"][0])
+
+        def script(turn):
+            return twice if len(fields_of(turn)) > 1 else self.study(turn)
+
+        run(script, field_agent_config=self.CONFIG)
+        assert "2 reports" in run.dossier.read_analysis("order_id").error
+
+    @pytest.mark.parametrize(
+        "groups, problem",
+        [
+            ({"Dates!": ("order_id", "note")}, "lowercase"),
+            ({"../x": ("order_id", "note")}, "lowercase"),
+            ({"a": ("order_id",)}, "two or more"),
+            ({"a": ("order_id", "ghost")}, "ghost"),
+            ({"a": ("order_id", "order_id")}, "already"),
+            ({"a": ("order_id", "note"), "b": ("note", "order_date")}, "already"),
+        ],
+    )
+    def test_bad_groups(self, groups, problem):
+        with pytest.raises(ValueError, match=problem):
+            check_field_groups(FIELDS, groups)
+
+
+def test_a_subagent_sees_only_its_own_candidates(run):
+    """Every other column is a name in a list; a tool shows the rest."""
+    run(study)
+    briefs = {
+        field_of(t): json.loads(t.user_text.split("```json")[1].split("```")[0])
+        for t in run.model.turns
+    }
+    dates = briefs["order_date"]
+    assert [f["field_name"] for f in dates["fields"]] == ["order_date"]
+    assert [c["column"] for c in dates["columns"]] == ["Order Date"]
+    assert dates["other_columns"] == ["ID"]

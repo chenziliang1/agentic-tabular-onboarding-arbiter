@@ -72,6 +72,10 @@ names with double quotes in SQL.
    it. Use "bad_values" only when the right column exists but so many of its
    values fail that it is a partial candidate, or not on the shortlist at all.
    Never map a partial candidate: name it in an issue.
+{% if specs | selectattr("is_long_text") | list %}
+
+{% include "_long_text.md.jinja" %}
+{% endif %}
 {% if cross_field_notes %}
 
 ## Facts about how fields relate

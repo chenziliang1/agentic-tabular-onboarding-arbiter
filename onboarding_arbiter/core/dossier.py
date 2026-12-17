@@ -116,6 +116,26 @@ class FieldReport(BaseModel):
         )
 
 
+class GroupFieldReport(FieldReport):
+    """
+    A subagent's answer for one field of its group.
+    """
+
+    # fmt: off
+    field_name: str = Field(description="The target field this report is about.")
+    # fmt: on
+
+
+class GroupReport(BaseModel):
+    """
+    The answer of a subagent that studies several related fields.
+    """
+
+    # fmt: off
+    reports: list[GroupFieldReport] = Field(description="Exactly one report per target field of your group.")
+    # fmt: on
+
+
 class FieldAnalysis(BaseModel):
     """
     The content of ``analysis.json``.
@@ -123,6 +143,7 @@ class FieldAnalysis(BaseModel):
 
     # fmt: off
     field_name: str = Field()  #: The target field.
+    group: str | None = Field(default=None)  #: The group it was studied in; None when it had a subagent of its own.
     status: T.Literal["ok", "failed"] = Field()  #: failed when the subagent ended without a usable answer.
     error: str | None = Field(default=None)  #: Why it failed.
     report: FieldReport | None = Field(default=None)  #: The answer; None when it failed.
@@ -221,6 +242,8 @@ def analysis_markdown(analysis: FieldAnalysis) -> str:
     ``analysis.md``: an analysis for people.
     """
     lines = [f"# `{analysis.field_name}`", ""]
+    if analysis.group is not None:
+        lines += [f"Studied in the group `{analysis.group}`.", ""]
     report = analysis.report
     if report is None:
         return "\n".join([*lines, f"The subagent failed: {analysis.error}", ""])
@@ -240,12 +263,17 @@ def analysis_markdown(analysis: FieldAnalysis) -> str:
 
 class FieldWriter:
     """
-    Writes the folder of one field during one attempt of its subagent. Once
-    closed it refuses to write, so an abandoned attempt cannot add files later.
+    Writes the files of one subagent during one attempt. Once closed it refuses
+    to write, so an abandoned attempt cannot add files later.
+
+    :param folder: the subagent's own folder, for its notes and tool calls.
+    :param field_folders: the folder of each field it studies. For a subagent
+        with a single field, that is its own folder.
     """
 
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, field_folders: dict[str, Path]):
         self.folder = folder
+        self.field_folders = field_folders
         self._lock = threading.Lock()
         self._closed = False
 
@@ -280,21 +308,24 @@ class FieldWriter:
 
     def finish(
         self,
-        analysis: FieldAnalysis,
-        evidence: FieldEvidence,
+        findings: list[tuple[FieldAnalysis, FieldEvidence]],
         tool_calls: list[dict[str, T.Any]],
         run: AgentRun,
     ) -> None:
         """
-        Write the files that close an analysis, then refuse further notes.
+        Write the files that close an attempt, then refuse further notes.
+
+        :param findings: the analysis and the evidence of every field studied.
         """
         with self._lock:
             self._closed = True
-            write_json(self.folder / "evidence.json", evidence)
             write_jsonl(self.folder / "tool_calls.jsonl", tool_calls)
             write_json(self.folder / "run.json", run)
-            write_text(self.folder / "analysis.md", analysis_markdown(analysis))
-            write_json(self.folder / "analysis.json", analysis)
+            for analysis, evidence in findings:
+                folder = self.field_folders[analysis.field_name]
+                write_json(folder / "evidence.json", evidence)
+                write_text(folder / "analysis.md", analysis_markdown(analysis))
+                write_json(folder / "analysis.json", analysis)
 
     def abandon(self) -> None:
         """
@@ -302,7 +333,8 @@ class FieldWriter:
         """
         with self._lock:
             self._closed = True
-            shutil.rmtree(self.folder, ignore_errors=True)
+            for folder in {self.folder, *self.field_folders.values()}:
+                shutil.rmtree(folder, ignore_errors=True)
 
 
 def make_run_id(source_path: str | Path, now: datetime.datetime | None = None) -> str:
@@ -366,7 +398,7 @@ class Dossier:
 
     def field_folder(self, field_name: str) -> Path:
         """
-        Folder of one subagent.
+        Folder of one target field.
         """
         return self.root / "fields" / field_name
 
@@ -374,11 +406,22 @@ class Dossier:
         """
         Start one attempt at a field, with an empty folder.
         """
-        folder = self.field_folder(field_name)
-        if folder.exists():
-            shutil.rmtree(folder)
-        folder.mkdir(parents=True)
-        return FieldWriter(folder)
+        return self._open(self.field_folder(field_name), [field_name])
+
+    def open_group(self, group: str, field_names: list[str]) -> FieldWriter:
+        """
+        Start one attempt at a group of fields. Its notes and tool calls go to a
+        folder of the group, what it says about each field to the field's own.
+        """
+        return self._open(self.root / "groups" / group, field_names)
+
+    def _open(self, folder: Path, field_names: list[str]) -> FieldWriter:
+        field_folders = {name: self.field_folder(name) for name in field_names}
+        for each in {folder, *field_folders.values()}:
+            if each.exists():
+                shutil.rmtree(each)
+            each.mkdir(parents=True)
+        return FieldWriter(folder, field_folders)
 
     def read_analysis(self, field_name: str) -> FieldAnalysis:
         """
@@ -399,10 +442,11 @@ class Dossier:
     def index(self) -> dict[str, str]:
         """
         Path and content of every file the arbiter may read: regular files
-        under ``context/`` and ``fields/``, by their path in the run folder.
+        under ``context/``, ``fields/`` and ``groups/``, by their path in the run
+        folder.
         """
         files = {}
-        for top in ("context", "fields"):
+        for top in ("context", "fields", "groups"):
             for path in sorted((self.root / top).rglob("*")):
                 hidden = path.name.startswith(".") or path.name in _NOT_INDEXED
                 if path.is_symlink() or not path.is_file() or hidden:
@@ -418,8 +462,10 @@ def written_by(path: str) -> str:
     """
     # By position: a target field may itself be called "notes".
     parts = path.split("/")
-    if parts[0] == "fields" and len(parts) > 2:
-        if parts[2:] == ["analysis.json"] or (parts[2] == "notes" and parts[3:]):
+    if parts[0] in ("fields", "groups") and len(parts) > 2:
+        if parts[2] == "notes" and parts[3:]:
+            return "agent"
+        if parts[0] == "fields" and parts[2:] == ["analysis.json"]:
             return "agent"
     return "code"
 

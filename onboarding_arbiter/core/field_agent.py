@@ -1,13 +1,16 @@
 """
-Field subagents: one agent per target field, run in parallel. Each studies its
-own field in depth, cannot see the others, and leaves its work as files in the
-dossier.
+Field subagents, run in parallel: one agent per target field, or one for a group
+of related fields that are only clear together, such as several dates. Each
+studies its own fields in depth, cannot see the other agents, and leaves its
+work as files in the dossier.
 
 Entry point: :func:`run_field_agents`.
 """
 
 from __future__ import annotations
 
+import enum
+import re
 import typing as T
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -27,11 +30,12 @@ from .agent import (
     sum_attempts,
     tool_summary,
 )
-from .candidates import Candidate, ColumnProfile, MappingContext
+from .candidates import ColumnProfile, FieldContext, MappingContext
 from .dossier import (
     Dossier,
     FieldAnalysis,
     FieldReport,
+    GroupReport,
     measure_evidence,
 )
 from .field_spec import FieldSpec, iter_field_specs
@@ -46,6 +50,9 @@ FIELD_SYSTEM_PROMPT_TEMPLATE = TEMPLATES_DIR / "field_system_prompt.md.jinja"
 #: Default user message template of a field subagent.
 FIELD_USER_PROMPT_TEMPLATE = TEMPLATES_DIR / "field_user_prompt.md.jinja"
 
+# A group name is also a folder name.
+_GROUP_NAME = re.compile(r"[a-z][a-z0-9_]{0,59}")
+
 
 class FieldAgentConfig(BaseModel):
     """
@@ -54,25 +61,91 @@ class FieldAgentConfig(BaseModel):
     """
 
     # fmt: off
+    groups: dict[str, tuple[str, ...]] = Field(default_factory=dict)  #: Related fields that one subagent studies together, by a name for the group, such as {"dates": ("order_date", "ship_date")}. Fields in no group get a subagent each.
     max_workers: int = Field(default=5, ge=1)  #: Subagents running at the same time.
     max_turns: int = Field(default=15, ge=1)  #: Most model turns of one subagent.
-    max_attempts: int = Field(default=2, ge=1)  #: Times a subagent is started before its field counts as failed.
+    max_attempts: int = Field(default=2, ge=1)  #: Times a subagent is started before its fields count as failed.
     system_prompt_template: Path | None = Field(default=None)  #: Replaces the default system prompt template.
     user_prompt_template: Path | None = Field(default=None)  #: Replaces the default user message template.
     # fmt: on
 
 
+def check_field_groups(
+    field_def_enum: type[enum.Enum], groups: dict[str, tuple[str, ...]]
+) -> None:
+    """
+    Check that the groups fit the schema.
+
+    :raises ValueError: if a group has a bad name, fewer than two fields, an
+        unknown field, or a field that is listed twice or in another group too.
+    """
+    known = {spec.field_name for spec in iter_field_specs(field_def_enum)}
+    taken: dict[str, str] = {}
+    for group, names in groups.items():
+        what = f"field group {group!r}"
+        if _GROUP_NAME.fullmatch(group) is None:
+            raise ValueError(f"{what}: use lowercase letters, digits and _ as its name")
+        if len(names) < 2:
+            raise ValueError(f"{what} needs two or more fields")
+        unknown = [name for name in names if name not in known]
+        if unknown:
+            raise ValueError(f"{what} names unknown fields: {unknown}")
+        for name in names:
+            if name in taken:
+                raise ValueError(
+                    f"{what}: {name} is already in the group {taken[name]!r}"
+                )
+            taken[name] = group
+
+
+class Assignment(T.NamedTuple):
+    """
+    What one subagent works on.
+    """
+
+    group: str | None  # None for a field on its own.
+    specs: list[FieldSpec]
+
+    @property
+    def run_name(self) -> str:
+        """The name of its :class:`~.mapping_plan.AgentRun`."""
+        if self.group is None:
+            return f"field:{self.specs[0].field_name}"
+        return f"group:{self.group}"
+
+
+def assign_fields(
+    field_def_enum: type[enum.Enum], groups: dict[str, tuple[str, ...]]
+) -> list[Assignment]:
+    """
+    One assignment per subagent, in the order of the schema's first fields.
+    """
+    specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
+    group_of = {name: group for group, names in groups.items() for name in names}
+    assignments = []
+    done = set()
+    for name, spec in specs.items():
+        group = group_of.get(name)
+        if group is None:
+            assignments.append(Assignment(None, [spec]))
+        elif group not in done:
+            done.add(group)
+            members = [s for n, s in specs.items() if group_of.get(n) == group]
+            assignments.append(Assignment(group, members))
+    return assignments
+
+
 class FieldBrief(BaseModel):
     """
     What one subagent starts from: the part of the Mapping Context about its
-    field, and every source column.
+    fields.
     """
 
     # fmt: off
     n_rows: int = Field(description="Number of data rows in the file, header excluded.")
-    candidates: list[Candidate] = Field(description="Shortlist of source columns that could hold your field: compatible ones, best first, then partial ones. A column is left out when it is entirely empty or hardly any of its values parse as the field's type. An empty list means no column fits.")
-    left_out: int = Field(description="How many more compatible columns fit as well but are not listed, because the shortlist is full. When it is not 0, look beyond the shortlist.")
-    columns: list[ColumnProfile] = Field(description="A profile of every source column, in file order, whether or not it is on the shortlist.")
+    fields: list[FieldContext] = Field(description="The shortlist of each field you study.")
+    columns: list[ColumnProfile] = Field(description="A profile of every column on these shortlists, in file order.")
+    other_columns: list[str] = Field(description="Names of the source columns on none of them, in file order. Their values do not fit, or fit no better than those of many listed ones; look at one with a tool when its name suggests that it matters.")
     # fmt: on
 
 
@@ -83,7 +156,7 @@ class SubagentsFailedError(RuntimeError):
 
 
 def build_field_system_prompt(
-    spec: FieldSpec,
+    assignment: Assignment,
     other_specs: list[FieldSpec],
     tools: list[T.Any],
     *,
@@ -92,46 +165,87 @@ def build_field_system_prompt(
     validation_config: ValidationConfig,
 ) -> str:
     """
-    Render the system prompt of the subagent for one field.
+    Render the system prompt of one subagent.
     """
+    specs = assignment.specs
     return render_template(
         field_agent_config.system_prompt_template or FIELD_SYSTEM_PROMPT_TEMPLATE,
-        spec=spec,
+        group=assignment.group,
+        spec=specs[0],
+        specs=specs,
         other_specs=other_specs,
         tools=[tool_summary(agent_tool) for agent_tool in tools],
         table_name=TABLE_NAME,
         row_no_column=ROW_NO_COLUMN,
         context_fields=describe_model(FieldBrief),
-        review_threshold=validation_config.review_threshold_for(spec),
+        thresholds={
+            spec.field_name: validation_config.review_threshold_for(spec)
+            for spec in specs
+        },
+        allow_column_reuse=validation_config.allow_column_reuse,
         cross_field_notes=cross_field_facts(
-            [spec, *other_specs], agent_config, validation_config
+            [*specs, *other_specs], agent_config, validation_config
         ),
         extra_instructions=agent_config.extra_instructions,
     )
 
 
 def build_field_user_prompt(
-    spec: FieldSpec, context: MappingContext, field_agent_config: FieldAgentConfig
+    assignment: Assignment,
+    context: MappingContext,
+    field_agent_config: FieldAgentConfig,
 ) -> str:
     """
-    Render the user message of the subagent for one field.
+    Render the user message of one subagent. It sees the candidates of its own
+    fields only: every other column would be noise, times the subagents.
     """
-    field = next(f for f in context.fields if f.field_name == spec.field_name)
+    names = [spec.field_name for spec in assignment.specs]
+    fields = [f for f in context.fields if f.field_name in names]
+    listed = {c.column for f in fields for c in f.candidates}
     brief = FieldBrief(
         n_rows=context.n_rows,
-        candidates=field.candidates,
-        left_out=field.left_out,
-        columns=context.columns,
+        fields=fields,
+        columns=[p for p in context.columns if p.column in listed],
+        other_columns=[p.column for p in context.columns if p.column not in listed],
     )
     return render_template(
         field_agent_config.user_prompt_template or FIELD_USER_PROMPT_TEMPLATE,
-        field_name=spec.field_name,
+        field_names=names,
         context_json=brief.model_dump_json(indent=2),
     )
 
 
-def _run_one_field(
-    spec: FieldSpec,
+def _split_answer(
+    assignment: Assignment, answer: FieldReport | GroupReport | None, columns: list[str]
+) -> tuple[dict[str, FieldReport], dict[str, str]]:
+    """
+    The usable report of each field, and what is wrong with the others'.
+    """
+    names = [spec.field_name for spec in assignment.specs]
+    reports: dict[str, FieldReport] = {}
+    problems: dict[str, str] = {}
+    for name in names:
+        if answer is None:
+            continue
+        if isinstance(answer, GroupReport):
+            about = [r for r in answer.reports if r.field_name == name]
+        else:
+            about = [answer]
+        if len(about) != 1:
+            problems[name] = f"the answer has {len(about)} reports about {name}"
+            continue
+        column = about[0].recommended_column
+        if column is not None and column not in columns:
+            problems[name] = f"recommended column {column!r} does not exist"
+            continue
+        reports[name] = FieldReport(
+            **{key: getattr(about[0], key) for key in FieldReport.model_fields}
+        ).clipped()
+    return reports, problems
+
+
+def _run_one(
+    assignment: Assignment,
     session: OnboardingSession,
     context: MappingContext,
     model: ModelSource,
@@ -141,14 +255,20 @@ def _run_one_field(
     field_agent_config: FieldAgentConfig,
     validation_config: ValidationConfig,
     extra_tools: list[T.Any],
-) -> AgentRun:
+) -> tuple[AgentRun, bool]:
     """
-    Run one subagent, again if it fails, and write its folder either way.
+    Run one subagent, again if it fails, and write its files either way.
+
+    :returns: its cost, and whether any field got a usable report.
     """
-    others = [s for s in session.specs.values() if s.field_name != spec.field_name]
+    names = [spec.field_name for spec in assignment.specs]
+    others = [spec for name, spec in session.specs.items() if name not in names]
     runs: list[AgentRun] = []
     for attempt in range(1, field_agent_config.max_attempts + 1):
-        writer = dossier.open_field(spec.field_name)
+        if assignment.group is None:
+            writer = dossier.open_field(names[0])
+        else:
+            writer = dossier.open_group(assignment.group, names)
         log = ToolCallLog()
         tools = [writer.write_note, *session.tools(), *extra_tools]
 
@@ -156,7 +276,7 @@ def _run_one_field(
             agent = new_agent(
                 model,
                 build_field_system_prompt(
-                    spec,
+                    assignment,
                     others,
                     tools,
                     agent_config=agent_config,
@@ -168,34 +288,36 @@ def _run_one_field(
             agent.add_hook(log.record, AfterToolCallEvent)
             return agent
 
-        _, report, run = start(
+        _, answer, run = start(
             build,
-            build_field_user_prompt(spec, context, field_agent_config),
-            FieldReport,
+            build_field_user_prompt(assignment, context, field_agent_config),
+            FieldReport if assignment.group is None else GroupReport,
             max_turns=field_agent_config.max_turns,
         )
-        column = None if report is None else report.recommended_column
-        if column is not None and column not in session.raw_table.columns:
-            run.error = f"recommended column {column!r} does not exist"
-            report = None
+        reports, problems = _split_answer(assignment, answer, session.raw_table.columns)
+        if problems:
+            run.error = "; ".join(problems.values())
         runs.append(run)
-        if report is not None or attempt == field_agent_config.max_attempts:
+        if len(reports) == len(names) or attempt == field_agent_config.max_attempts:
             break
         writer.abandon()
-    run = sum_attempts(f"field:{spec.field_name}", runs)
-    if report is not None:
-        report = report.clipped()
-    analysis = FieldAnalysis(
-        field_name=spec.field_name,
-        status="failed" if report is None else "ok",
-        error=run.error,
-        report=report,
-    )
-    evidence = measure_evidence(
-        spec, session.raw_table, context, report, session.ranking_config
-    )
-    writer.finish(analysis, evidence, log.calls, run)
-    return run
+    run = sum_attempts(assignment.run_name, runs)
+    findings = []
+    for spec in assignment.specs:
+        report = reports.get(spec.field_name)
+        analysis = FieldAnalysis(
+            field_name=spec.field_name,
+            group=assignment.group,
+            status="failed" if report is None else "ok",
+            error=problems.get(spec.field_name, run.error) if report is None else None,
+            report=report,
+        )
+        evidence = measure_evidence(
+            spec, session.raw_table, context, report, session.ranking_config
+        )
+        findings.append((analysis, evidence))
+    writer.finish(findings, log.calls, run)
+    return run, bool(reports)
 
 
 def run_field_agents(
@@ -210,20 +332,22 @@ def run_field_agents(
     extra_tools: list[T.Any] | None = None,
 ) -> list[AgentRun]:
     """
-    Run one subagent per target field and wait for all of them. Their analyses
-    are in the dossier; what is returned is only their cost, in schema order.
+    Run every subagent and wait for all of them. Their analyses are in the
+    dossier; what is returned is only their cost, in schema order.
 
-    One failed subagent does not stop the others: its folder says it failed,
-    and the arbiter's gate sends its field to a person.
+    One failed subagent does not stop the others: the folders of its fields say
+    so, and the arbiter's gate sends those fields to a person.
 
+    :raises ValueError: if a group does not fit the schema.
     :raises SubagentsFailedError: when every subagent failed.
     """
-    specs = list(iter_field_specs(session.field_def_enum))
     field_agent_config = field_agent_config or FieldAgentConfig()
+    check_field_groups(session.field_def_enum, field_agent_config.groups)
+    assignments = assign_fields(session.field_def_enum, field_agent_config.groups)
 
-    def run_one(spec: FieldSpec) -> AgentRun:
-        return _run_one_field(
-            spec,
+    def run_one(assignment: Assignment) -> tuple[AgentRun, bool]:
+        return _run_one(
+            assignment,
             session,
             context,
             model,
@@ -235,8 +359,9 @@ def run_field_agents(
         )
 
     with ThreadPoolExecutor(max_workers=field_agent_config.max_workers) as pool:
-        runs = list(pool.map(run_one, specs))
-    if all(run.error for run in runs):
+        results = list(pool.map(run_one, assignments))
+    runs = [run for run, _ in results]
+    if not any(usable for _, usable in results):
         raise SubagentsFailedError(
             f"all {len(runs)} subagents failed; the first one with: {runs[0].error}"
         )

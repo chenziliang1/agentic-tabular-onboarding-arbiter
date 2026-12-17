@@ -1,5 +1,5 @@
 {#-
-User message of one field subagent. Variables: field_name, context_json.
+User message of one subagent. Variables: field_names, context_json.
 -#}
 What code worked out about the uploaded file:
 
@@ -7,4 +7,4 @@ What code worked out about the uploaded file:
 {{ context_json }}
 ```
 
-Study `{{ field_name }}`, save your notes, then answer.
+Study {% for name in field_names %}`{{ name }}`{{ ", " if not loop.last }}{% endfor %}, save your notes, then answer.

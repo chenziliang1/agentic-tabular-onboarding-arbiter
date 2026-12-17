@@ -55,7 +55,7 @@ def dossier(tmp_path, raw_table):
 
 def finish(writer, analysis):
     evidence = FieldEvidence(field_name=analysis.field_name)
-    writer.finish(analysis, evidence, [{"tool": "run_sql"}], AgentRun(name="x"))
+    writer.finish([(analysis, evidence)], [{"tool": "run_sql"}], AgentRun(name="x"))
 
 
 class TestCreate:
@@ -177,6 +177,44 @@ class TestFieldWriter:
         assert list(dossier.open_field("order_id").folder.rglob("*")) == []
 
 
+class TestGroup:
+    """Notes and tool calls in the group's folder, findings in each field's."""
+
+    def test_layout(self, dossier):
+        writer = dossier.open_group("both", ["order_id", "order_date"])
+        writer.write_note(filename="a.md", content="one")
+        findings = [
+            (
+                FieldAnalysis(
+                    field_name=name, group="both", status="ok", report=report()
+                ),
+                FieldEvidence(field_name=name),
+            )
+            for name in ("order_id", "order_date")
+        ]
+        writer.finish(findings, [], AgentRun(name="x"))
+        files = {path: written_by(path) for path in dossier.index()}
+        code = ["context/mapping_context.json", "context/schema.md"]
+        code += ["groups/both/tool_calls.jsonl"]
+        code += [f"fields/{n}/evidence.json" for n in ("order_id", "order_date")]
+        agent = [f"fields/{n}/analysis.json" for n in ("order_id", "order_date")]
+        agent += ["groups/both/notes/a.md"]
+        assert files == dict.fromkeys(code, "code") | dict.fromkeys(agent, "agent")
+        assert dossier.read_analysis("order_date").group == "both"
+        text = (dossier.field_folder("order_id") / "analysis.md").read_text()
+        assert "group `both`" in text
+
+    def test_abandoned_attempt_leaves_nothing(self, dossier):
+        names = ["order_id", "order_date"]
+        first = dossier.open_group("both", names)
+        first.write_note(filename="stale.md", content="x")
+        write_text(dossier.field_folder("order_id") / "analysis.json", "{}")
+        first.abandon()
+        assert "error" in first.write_note(filename="late.md", content="x")
+        assert not (dossier.root / "groups/both").exists()
+        assert not dossier.field_folder("order_id").exists()
+
+
 def test_unusable_analysis_reads_as_failed(dossier):
     assert dossier.read_analysis("order_id").status == "failed"
     writer = dossier.open_field("order_id")
@@ -236,6 +274,9 @@ def test_written_by_goes_by_position():
         assert {written_by(f"fields/{field}/{name}") for name in agent} == {"agent"}
         assert {written_by(f"fields/{field}/{name}") for name in code} == {"code"}
     assert written_by("context/schema.md") == "code"
+    assert written_by("groups/notes/notes/x.md") == "agent"
+    assert written_by("groups/notes/tool_calls.jsonl") == "code"
+    assert written_by("groups/notes/analysis.json") == "code"  # no such file
 
 
 class TestReadingDesk:
