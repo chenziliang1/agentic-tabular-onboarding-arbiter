@@ -1,4 +1,3 @@
-import polars as pl
 import pytest
 
 from onboarding_arbiter.core.confirmation import confirm, save_plan
@@ -14,6 +13,7 @@ from onboarding_arbiter.core.parsers import (
     StrParser,
 )
 from onboarding_arbiter.core.pipeline import fixed_plan_step, onboard
+from onboarding_arbiter.core.read_table import read_table
 from onboarding_arbiter.core.report import (
     make_report_paths,
     render_report,
@@ -70,10 +70,10 @@ def test_every_rejected_row_is_written(run):
     result, note, paths = run("\n".join(rows) + "\n")
     assert result.status == "partial"
     assert note.startswith("# About your file `sales.tsv`\n\nWe loaded 150 of 181 rows")
-    assert "All 31 rows that were not loaded are in `sales-t.rejected.csv`" in note
+    assert "All 31 rows that were not loaded are in `sales-t.rejected.xlsx`" in note
     assert "- Values found: `six`" in note
     assert "171 and 10 more" in note
-    rejected = pl.read_csv(paths.rejected, infer_schema_length=0)
+    rejected = read_table(paths.rejected).df
     assert rejected["Row"].to_list() == [str(n) for n in range(151, 182)]
     assert rejected["Reason"].to_list()[:2] == [
         "Quantity: the value cannot be read",
@@ -204,4 +204,6 @@ def test_repeated_rows_set_aside(tmp_path):
     result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
     paths = make_report_paths(path, slug="t")
     write_report(result, paths)
-    assert "Order ID: the value is repeated" in paths.rejected.read_text()
+    assert read_table(paths.rejected).df["Reason"].to_list() == [
+        "Order ID: the value is repeated, but must be unique"
+    ]

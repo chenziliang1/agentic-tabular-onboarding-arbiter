@@ -12,13 +12,13 @@ only), with paths from :func:`make_report_paths`.
 
 from __future__ import annotations
 
-import csv
 import datetime
 import re
 import typing as T
 from pathlib import Path
 
 import polars as pl
+import xlsxwriter
 from pydantic import BaseModel, Field
 
 from .executor import REASON_COLUMN, OnboardingResult
@@ -38,7 +38,9 @@ DEFAULT_REPORT_NAME = "{stem}-{slug}.report.md"
 DEFAULT_NORMALIZED_NAME = "{stem}-{slug}.tsv"
 #: Default file names for the sender: the note, and the rejected rows.
 DEFAULT_SENDER_NOTE_NAME = "{stem}-{slug}.for-sender.md"
-DEFAULT_REJECTED_NAME = "{stem}-{slug}.rejected.csv"
+DEFAULT_REJECTED_NAME = "{stem}-{slug}.rejected.xlsx"
+#: Characters an Excel cell can hold.
+EXCEL_MAX_CHARS = 32767
 #: Prefix of :func:`default_slug`; generated files can be git-ignored by it.
 SLUG_PREFIX = "onboarded"
 
@@ -290,9 +292,11 @@ def render_report(
 
 def _write_rejected(result: OnboardingResult, path: Path) -> None:
     """
-    The rejected rows under the headers they came with, which may repeat. As a
-    CSV file that says its encoding: cells may hold quotes and line breaks, and
-    the people who correct it are likely to open it in Excel.
+    The rejected rows under the headers they came with, which may repeat. As an
+    Excel workbook of text cells: the people who correct it are likely to open
+    it in Excel, which would read 000123 in a CSV file as the number 123 and
+    turn 1-2 into a date. Cells may hold quotes and line breaks, and one that
+    begins with = stays text, not a formula.
     """
     rows = result.quarantine_df
     labels = {spec.field_name: spec.display_name for spec in result.fields}
@@ -312,13 +316,22 @@ def _write_rejected(result: OnboardingResult, path: Path) -> None:
         ours.get(column, title)
         for column, title in zip(rows.columns, headers, strict=True)
     ]
-    with path.open("w", encoding="utf-8-sig", newline="") as file:
-        writer = csv.writer(file)
-        writer.writerow(header)
-        for row in rows.iter_rows():
-            cells = ["" if cell is None else cell for cell in row]
-            cells[reason_at] = words_for_reasons(cells[reason_at], labels)
-            writer.writerow(cells)
+    book = xlsxwriter.Workbook(str(path), {"strings_to_numbers": False})
+    sheet = book.add_worksheet("Rows not loaded")
+    text = book.add_format({"num_format": "@"})
+    bold = book.add_format({"num_format": "@", "bold": True})
+    sheet.set_column(0, len(header) - 1, 16, text)
+    for index, title in enumerate(header):
+        sheet.write_string(0, index, title, bold)
+    for row_index, row in enumerate(rows.iter_rows(), start=1):
+        cells = ["" if cell is None else str(cell) for cell in row]
+        cells[reason_at] = words_for_reasons(cells[reason_at], labels)
+        for index, cell in enumerate(cells):
+            if cell:
+                sheet.write_string(row_index, index, cell[:EXCEL_MAX_CHARS], text)
+    sheet.freeze_panes(1, 0)
+    sheet.ignore_errors({"number_stored_as_text": f"A1:XFD{rows.height + 1}"})
+    book.close()
 
 
 def write_report(

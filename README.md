@@ -81,7 +81,7 @@ python3 -m venv .venv
 除了给自己看的报告, 还会写两个可以发给数据方的文件 (有内容才写):
 
 - `.for-sender.md`: 缺什么字段, 它是什么意思, 怎么写, 举例; 哪些值不能用, 在哪些行; 哪些问题只有数据方能回答. 不提 Agent 的过程. 它是草稿, 里面有源文件的值, 发之前请看一遍, 你自己能回答的问题可以删掉.
-- `.rejected.csv`: 没有载入的每一行, 原样, 最后一列写明原因. 改好后可以直接当新文件载入. 直接用 Excel 双击打开时, `000123` 这样的编号会丢掉前面的 0, 日期也可能被改写; 要改的话请用 "导入文本" 并把这些列设成文本.
+- `.rejected.xlsx`: 没有载入的每一行, 原样, 最后一列写明原因. 每个单元格都是文本, 所以 `000123` 这样的编号和 `1-2` 这样的值用 Excel 打开也不会被改掉, `=` 开头的值也不会变成公式. 改好后可以直接当新文件载入.
 
 ## 样例
 
@@ -211,7 +211,7 @@ runs/<时间>-<文件名>-<随机后缀>/
 ├── arbitration/        briefing.md  decision.json  decision.md  tool_calls.jsonl  run.json  final_plan.json
 ├── context/            schema.md  mapping_context.json
 ├── <文件名>-onboarded-<时间>    .report.md (报告)  .plan.json (给 confirm 用)  .tsv (结果, 载入后才有)
-│                                .for-sender.md, .rejected.csv (给数据方, 有内容才有)
+│                                .for-sender.md, .rejected.xlsx (给数据方, 有内容才有)
 └── manifest.json
 ```
 

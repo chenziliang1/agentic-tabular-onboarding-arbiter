@@ -4,6 +4,7 @@ who sent the file. Each test is one way a person could be taken to have
 answered what they never saw, or be asked the same thing twice.
 """
 
+import polars as pl
 import pytest
 
 from onboarding_arbiter.api import (
@@ -300,8 +301,11 @@ class TestWordsForTheSender:
         assert "### Sent, column `Date` (column 3)" in flow.note
         assert "### Boxes, column 4, which has no name" in flow.note
         assert "Date__2" not in flow.note and "column_4" not in flow.note
-        header = flow.paths.rejected.read_text(encoding="utf-8-sig").splitlines()[0]
-        assert header == "Row,ID,Date,Date,,Net,Reason"
+        import fastexcel
+
+        sheet = fastexcel.read_excel(flow.paths.rejected).load_sheet(0, header_row=None)
+        header = sheet.to_polars().row(0)
+        assert header == ("Row", "ID", "Date", "Date", "", "Net", "Reason")
 
     def test_a_failed_run(self, tmp_path):
         sent = spec(
@@ -462,3 +466,20 @@ class TestSecondLook:
         }
         (issue,) = apply_gate(fields, table, plan, analyses, set())[0].issues
         assert "read as (a number, such as 1234.50, in lb;" in issue.suggestion
+
+
+class TestRejectedRowsInExcel:
+    """What Excel would change in a CSV file stays as it was."""
+
+    def test_cells_are_text_cells(self, flow):
+        import fastexcel
+
+        text = "ID\tSent\tBoxes\tNet\tCode\tNote\n"
+        text += "A\t10/13/2026\tmany\t1.50\t000123\t=1+1\n"
+        text += "".join(f"B{i}\t10/13/2026\t1\t1.50\t7\tx\n" for i in range(9))
+        flow.start(text, plan_of(**PLAN), name="orders.tsv")
+        sheet = fastexcel.read_excel(flow.paths.rejected).load_sheet(0)
+        df = sheet.to_polars()
+        assert df.schema["Code"] == pl.String and df["Code"].to_list() == ["000123"]
+        assert df["Note"].to_list() == ["=1+1"]
+        assert read_table(flow.paths.rejected).df["Row"].to_list() == ["1"]
