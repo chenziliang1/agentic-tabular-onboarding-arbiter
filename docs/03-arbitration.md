@@ -59,4 +59,25 @@ Briefing 直接进入提示词, 所以只包含代码算出的值和固定词汇
 
 仲裁崩溃或没给出答案时, 会在同一批文件上重新开始一次对话. 仍然失败的话, `decision.json` 的 `status` 是 `failed`, 结果停在 needs_review, subagent 的文件全部保留.
 
-之后走与单 Agent 模式相同的 Plan 校验: 列复用, 置信度阈值, 平局, 解析率, 主键重复.
+之后走与单 Agent 模式相同的 Plan 校验: 列复用, 置信度阈值, 平局, 解析率, 主键重复, 字段先后.
+
+### 字段先后
+
+有些字段的值在同一行里必然有先后, 例如下单不晚于发货, 发货不晚于送达. 在设置里声明:
+
+```python
+from onboarding_arbiter.api import OnboardingConfig, ValidationConfig
+
+ONBOARDING_CONFIG = OnboardingConfig(
+    validation=ValidationConfig(
+        field_orders=[("order_date", "ship_date", "delivery_date")],
+    ),
+)
+```
+
+这条规则会写进每个 Agent 的提示词, 也由代码逐行检查. 只要有一行违反, 整个文件就停下来问人, 报告里列出违反的行. 代码不知道是哪个字段对错了列, 所以问的是整个方案, 不是某个字段.
+
+- 相等不算违反. 空值和解析不了的值不参与比较. 中间的字段没有列或者为空时, 仍然比较它两边的字段.
+- 日期, 时间和数字都可以用, 但同一组字段必须是同一种类型. 写错字段名或类型时, 还没调用模型就会报错.
+- 一行笔误也会拦下整个文件. 改好那一行再重跑即可.
+- 它只能发现违反顺序的错误. 如果错的列恰好也符合顺序, 例如把付款到期日当成送达日, 它发现不了.
