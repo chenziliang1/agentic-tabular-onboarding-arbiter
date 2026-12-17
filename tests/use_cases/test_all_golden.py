@@ -2,9 +2,13 @@
 What holds for the golden answers of every use case.
 """
 
-import pytest
+import datetime
+import re
 
-from onboarding_arbiter.api import fixed_plan_step, onboard
+import pytest
+import xlsxwriter
+
+from onboarding_arbiter.api import fixed_plan_step, onboard, read_table
 from onboarding_arbiter.cli import USE_CASES, load_use_case
 
 CASES = [
@@ -27,3 +31,33 @@ def test_issue_kinds_name_every_issue_of_a_right_column(suite, case):
     on_top = {name: kind for name, kind in found.items() if name in case.sources}
     named = {n: kind for n, kind in case.issue_kinds.items() if n in case.sources}
     assert on_top == named
+
+
+@pytest.mark.parametrize("suite, case", CASES, ids=[case.filename for _, case in CASES])
+def test_the_same_data_from_excel(suite, case, tmp_path):
+    """With true date cells, as a person who types dates into Excel gets them."""
+    table = read_table(case.path)
+    path = tmp_path / "same.xlsx"
+    with xlsxwriter.Workbook(path) as workbook:
+        sheet = workbook.add_worksheet()
+        date_format = workbook.add_format({"num_format": "yyyy-mm-dd"})
+        sheet.write_row(0, 0, table.columns)
+        for c, name in enumerate(table.columns):
+            for r, text in enumerate(table.df[name].to_list(), start=1):
+                if re.fullmatch(r"\d{4}-\d\d-\d\d", text):
+                    date = datetime.date.fromisoformat(text)
+                    sheet.write_datetime(r, c, date, date_format)
+                else:
+                    sheet.write_string(r, c, text)
+    results = [
+        onboard(
+            suite.schema,
+            source,
+            mapping_step=fixed_plan_step(case.plan()),
+            onboarding_config=suite.config,
+        )
+        for source in (case.path, path)
+    ]
+    assert results[1].status == results[0].status == case.expected_status
+    if results[0].typed_df is not None:
+        assert results[1].typed_df.equals(results[0].typed_df)

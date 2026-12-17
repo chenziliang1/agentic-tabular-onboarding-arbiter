@@ -116,6 +116,16 @@ def _at_least_one(text: str) -> int:
     return number
 
 
+def parse_separator(text: str) -> str:
+    """
+    A separator from the command line, where a tab is hard to type.
+    """
+    return {"tab": "\t", "\\t": "\t"}.get(text, text)
+
+
+READ_OPTIONS = ("sheet", "encoding", "separator")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """
     The command line parser.
@@ -162,6 +172,16 @@ def build_parser() -> argparse.ArgumentParser:
     one.add_argument("--mode", choices=T.get_args(Mode), default="arbitrated")
     one.add_argument(
         "--output-dir", type=Path, help="for the report; default: the run folder"
+    )
+    one.add_argument("--sheet", help="Excel sheet, when several have data")
+    one.add_argument(
+        "--encoding", help="of a text file that is not UTF-8, such as gb18030"
+    )
+    one.add_argument(
+        "--separator",
+        type=parse_separator,
+        help="between the cells of a text file, such as ';' or tab; found from "
+        "the first lines by default",
     )
 
     many = commands.add_parser(
@@ -246,6 +266,7 @@ def run_onboard(arguments: argparse.Namespace, suite: Suite) -> int:
         mode=arguments.mode,
         runs_dir=arguments.runs_dir,
         onboarding_config=suite.config,
+        **{name: getattr(arguments, name) for name in READ_OPTIONS},
     )
     output_dir = arguments.output_dir or result.run_dir or arguments.runs_dir
     written = write_report(

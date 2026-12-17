@@ -3,6 +3,7 @@ from pathlib import Path
 
 import polars as pl
 import pytest
+import xlsxwriter
 
 from onboarding_arbiter.core.read_table import (
     ROW_NO_COLUMN,
@@ -125,3 +126,87 @@ def test_clipping_twice_keeps_the_full_length():
     assert clip_value(once, 300) == "x" * 300 + "… [5001 characters in all]"
     assert clip_value(once, 1500) == once
     assert clip_value(once, 1510) == once
+
+
+class TestWhatTheFileDoesNotSay:
+    """Settled when only one reading is possible, and an error when not."""
+
+    def workbook(self, tmp_path, **sheets):
+        path = tmp_path / "a.xlsx"
+        with xlsxwriter.Workbook(path) as workbook:
+            for name, rows in sheets.items():
+                sheet = workbook.add_worksheet(name)
+                for number, row in enumerate(rows):
+                    sheet.write_row(number, 0, row)
+                if name.startswith("Hidden"):
+                    sheet.hide()
+        return path
+
+    ROWS = (("ID", "Qty"), ("A1", 3))
+
+    def test_the_only_filled_sheet(self, tmp_path):
+        path = self.workbook(
+            tmp_path, Empty=[], Data=self.ROWS, HiddenLists=[("x",), ("y",)]
+        )
+        assert read_table(path).columns == ["ID", "Qty"]
+        assert read_table(path, sheet="HiddenLists").columns == ["x"]
+
+    def test_two_filled_sheets(self, tmp_path):
+        path = self.workbook(tmp_path, Cover=[("Read me",)], Data=self.ROWS)
+        with pytest.raises(
+            ValueError, match=r"2 sheets with data: \['Cover', 'Data'\]"
+        ):
+            read_table(path)
+        assert read_table(path, sheet="Data").columns == ["ID", "Qty"]
+        with pytest.raises(ValueError, match="no sheet 'data'"):
+            read_table(path, sheet="data")
+
+    def test_empty_workbook(self, tmp_path):
+        with pytest.raises(ValueError, match="is empty"):
+            read_table(self.workbook(tmp_path, Data=[]))
+
+    @pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+    def test_encoding_declared_in_the_file(self, tmp_path, encoding):
+        path = tmp_path / "a.csv"
+        path.write_bytes("编号,Café\n1,é\n".encode(encoding))
+        table = read_table(path)
+        assert table.columns == ["编号", "Café"]
+        assert table.df["Café"].to_list() == ["é"]
+
+    def test_other_encoding(self, tmp_path):
+        path = tmp_path / "a.csv"
+        path.write_bytes("编号,数量\n1,2\n".encode("gb18030"))
+        with pytest.raises(ValueError, match="gb18030 reads the header as '编号,数量'"):
+            read_table(path)
+        assert read_table(path, encoding="gb18030").columns == ["编号", "数量"]
+        with pytest.raises(ValueError, match="unknown encoding 'nope'"):
+            read_table(path, encoding="nope")
+
+    @pytest.mark.parametrize("separator", [",", ";", "\t", "|"])
+    def test_separator(self, tmp_path, separator):
+        rows = [["ID", "Amount", "Note"], ["1", "x", "a"], ["2", "y", "b"]]
+        path = write(
+            tmp_path / "a.csv", "".join(separator.join(r) + "\n" for r in rows)
+        )
+        assert read_table(path).columns == rows[0]
+
+    def test_separator_among_other_marks(self, tmp_path):
+        text = 'Name;Amount;Note\nA;1,5;"x;y"\nB;2,5;one, two\n'
+        table = read_table(write(tmp_path / "a.csv", text))
+        assert table.df["Note"].to_list() == ["x;y", "one, two"]
+        # One column and nothing to split: the commas are part of the text.
+        table = read_table(write(tmp_path / "b.csv", "Note\na; b\nc\n"))
+        assert table.columns == ["Note"]
+
+    def test_given_separator_wins(self, tmp_path):
+        path = write(tmp_path / "a.csv", "a;b,c\n1;2,3\n")
+        assert read_table(path, separator=",").columns == ["a;b", "c"]
+        with pytest.raises(ValueError, match="one character"):
+            read_table(path, separator=", ")
+
+    def test_options_must_fit_the_file(self, tmp_path):
+        excel = self.workbook(tmp_path, Data=self.ROWS)
+        with pytest.raises(ValueError, match="not Excel"):
+            read_table(excel, encoding="utf-8")
+        with pytest.raises(ValueError, match="no sheets"):
+            read_table(write(tmp_path / "a.csv", "a,b\n"), sheet="Data")

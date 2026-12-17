@@ -3,15 +3,25 @@ Read a source file into a Raw Table: every cell a string, exactly as written,
 with no type inference. The first row is always the header; blank header cells
 are named ``column_<position>`` and repeated names get ``__2``, ``__3``.
 
+A date cell of an Excel file has no written form of its own. It is read as
+``2026-10-05 00:00:00``, which every date field accepts.
+
+What cannot be told from the file for sure, such as which of two filled sheets
+is meant, is an error that names the choices, never a guess.
+
 Entry point: :func:`read_table`, which returns a :class:`RawTable`.
 """
 
 from __future__ import annotations
 
+import codecs
+import csv
+import io
 import re
 import typing as T
 from pathlib import Path
 
+import fastexcel
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,11 +32,24 @@ MAX_COLUMNS = 1999
 #: Longest cell value shown to an agent, in characters.
 MAX_SHOWN_CHARS = 300
 
-#: A supported source file format.
+#: What may separate the cells of a .csv or .txt file.
+SEPARATORS = (",", ";", "\t", "|")
+#: Lines read to find out which one does.
+SEPARATOR_LINES = 50
+#: Encodings named when a text file is not UTF-8.
+LIKELY_ENCODINGS = ("gb18030", "cp1252")
+_BOMS = {
+    codecs.BOM_UTF8: "utf-8-sig",
+    codecs.BOM_UTF16_LE: "utf-16",
+    codecs.BOM_UTF16_BE: "utf-16",
+}
+
+#: A supported source file format. "csv" is any text file with quotes.
 FileFormat = T.Literal["csv", "tsv", "excel"]
 
 _SUFFIX_TO_FORMAT: dict[str, FileFormat] = {
     ".csv": "csv",
+    ".txt": "csv",
     ".tsv": "tsv",
     ".tab": "tsv",
     ".xlsx": "excel",
@@ -72,27 +95,103 @@ def detect_file_format(path: Path) -> FileFormat:
     return _SUFFIX_TO_FORMAT[suffix]
 
 
-def _read_grid(path: Path, file_format: FileFormat) -> pl.DataFrame:
+def _find_sheet(path: Path, sheet: str | None) -> str:
     """
-    Read every row, header included, as strings with positional column names.
+    The sheet to read: the one named, else the only visible one with cells.
+
+    :raises ValueError: if there is no such sheet, or more than one.
     """
-    if file_format == "excel":
-        grid = pl.read_excel(
-            path,
-            has_header=False,
-            infer_schema_length=0,
-            drop_empty_rows=False,
-            drop_empty_cols=False,
+    workbook = fastexcel.read_excel(path)
+    names = workbook.sheet_names
+    if sheet is not None:
+        if sheet not in names:
+            raise ValueError(f"{path.name!r} has no sheet {sheet!r}, only {names}")
+        return sheet
+    filled = []
+    for name in names:
+        loaded = workbook.load_sheet(name, header_row=None)
+        if loaded.visible == "visible" and loaded.total_height:
+            filled.append(name)
+    if len(filled) > 1:
+        raise ValueError(
+            f"{path.name!r} has {len(filled)} sheets with data: {filled}; "
+            "name the one to read with sheet"
         )
-        return grid.cast(pl.String)
-    if file_format == "tsv":
-        separator = "\t"
-        quote_char = None
-    else:
-        separator = ","
-        quote_char = '"'
-    return pl.read_csv(
+    return filled[0] if filled else names[0]
+
+
+def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
+    grid = pl.read_excel(
         path,
+        sheet_name=_find_sheet(path, sheet),
+        has_header=False,
+        infer_schema_length=0,
+        drop_empty_rows=False,
+        drop_empty_cols=False,
+        raise_if_empty=False,
+    )
+    return grid.cast(pl.String)
+
+
+def _decode(path: Path, encoding: str | None) -> str:
+    """
+    The text of a file: in the encoding given, else the one its first bytes
+    declare, else UTF-8.
+
+    :raises ValueError: if it is none of them. Nearly any bytes can be read as
+        nearly any encoding, so guessing would garble names without an error.
+    """
+    data = path.read_bytes()
+    if encoding is None:
+        encoding = "utf-8"
+        for bom, name in _BOMS.items():
+            if data.startswith(bom):
+                encoding = name
+    try:
+        return data.decode(encoding)
+    except LookupError as e:
+        raise ValueError(f"unknown encoding {encoding!r}") from e
+    except UnicodeDecodeError as e:
+        first_line = data.split(b"\n", 1)[0]
+        looks = "; ".join(
+            f"{name} reads the header as {first_line.decode(name, 'replace').strip()!r}"
+            for name in LIKELY_ENCODINGS
+        )
+        raise ValueError(
+            f"{path.name!r} is not {encoding} text; name its encoding. {looks}"
+        ) from e
+
+
+def _find_separator(text: str) -> str:
+    """
+    The separator that splits the first lines into equally many cells, at least
+    two; the one that gives most cells when several do, and a comma when none
+    does.
+    """
+    best, most = ",", 1
+    for separator in SEPARATORS:
+        rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
+        widths = set()
+        try:
+            for row, _ in zip(rows, range(SEPARATOR_LINES), strict=False):
+                if row:
+                    widths.add(len(row))
+        except csv.Error:
+            continue
+        if len(widths) == 1 and max(widths) > most:
+            best, most = separator, max(widths)
+    return best
+
+
+def _read_text(
+    path: Path, file_format: FileFormat, encoding: str | None, separator: str | None
+) -> pl.DataFrame:
+    text = _decode(path, encoding)
+    if separator is None:
+        separator = "\t" if file_format == "tsv" else _find_separator(text)
+    quote_char = None if file_format == "tsv" else '"'
+    return pl.read_csv(
+        io.BytesIO(text.encode()),
         has_header=False,
         separator=separator,
         quote_char=quote_char,
@@ -155,17 +254,36 @@ def _clean_header(raw_names: list[str | None]) -> tuple[list[str], dict[str, str
 def read_table(
     path: str | Path,
     file_format: FileFormat | None = None,
+    *,
+    sheet: str | None = None,
+    encoding: str | None = None,
+    separator: str | None = None,
 ) -> RawTable:
     """
-    Read a CSV, TSV, or Excel file (first sheet) into a :class:`RawTable`.
+    Read a CSV, TSV, or Excel file into a :class:`RawTable`.
 
     :param file_format: inferred from the suffix when None.
-    :raises ValueError: if the format is unknown or the file has no header row.
+    :param sheet: the Excel sheet; needed only when several have data.
+    :param encoding: of a text file, such as "gb18030"; needed only when it is
+        neither UTF-8 nor says so in its first bytes.
+    :param separator: between the cells of a text file; found from the first
+        lines when None.
+    :raises ValueError: if the format is unknown, the file has no header row,
+        or one of the choices above is needed or does not fit the file.
     """
     path = Path(path)
     if file_format is None:
         file_format = detect_file_format(path)
-    grid = _read_grid(path, file_format)
+    if file_format == "excel":
+        if encoding is not None or separator is not None:
+            raise ValueError("encoding and separator are for text files, not Excel")
+        grid = _read_excel(path, sheet)
+    else:
+        if sheet is not None:
+            raise ValueError(f"{path.name!r} is not an Excel file and has no sheets")
+        if separator is not None and len(separator.encode()) != 1:
+            raise ValueError(f"separator must be one character, not {separator!r}")
+        grid = _read_text(path, file_format, encoding, separator)
     if grid.height == 0:
         raise ValueError(f"{path.name!r} is empty; the first row must be the header")
     if grid.width > MAX_COLUMNS:

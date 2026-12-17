@@ -51,6 +51,10 @@ python3 -m venv .venv
 | `--use-case` | 用哪个样例的 schema 和设置, 默认 `distributor_sales`, 见下表 |
 | `--schema`, `--config` | 用自己的 schema 和设置代替样例, 写成 `包.模块:名字`. 只给 `--schema` 时用框架默认设置 |
 | `--runs-dir` | 运行文件夹放在哪里, 默认 `runs/` |
+| `--sheet` | Excel 工作表的名字. 只有一张可见的表有数据时不用给 |
+| `--encoding`, `--separator` | 文本文件的编码 (例如 `gb18030`) 和分隔符 (例如 `';'`, `tab`). UTF-8 和常见分隔符会自动识别 |
+
+能读 `.csv`, `.txt`, `.tsv`, `.tab`, `.xlsx`, `.xlsm`, `.xls`. 拿不准该怎么读时, 例如两张工作表都有数据, 会报错并列出选项, 不会猜. 第一行必须是表头.
 
 退出码: 0 已载入, 3 需要人决定, 1 数据未通过, 4 运行出错没有结果 (加 `--debug` 看堆栈).
 

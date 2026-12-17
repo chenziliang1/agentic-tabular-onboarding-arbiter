@@ -16,7 +16,7 @@ from onboarding_arbiter.core.dossier import (
 from onboarding_arbiter.core.field_spec import FieldSpec
 from onboarding_arbiter.core.gate import apply_gate
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
-from onboarding_arbiter.core.parsers import DateParser
+from onboarding_arbiter.core.parsers import BoolParser, DateParser
 from onboarding_arbiter.core.plan_validation import ValidationConfig
 from tests.fixtures import (
     make_fields,
@@ -455,7 +455,10 @@ class TestReviewFindings:
         fields = make_fields(
             order_id_spec(),
             order_date_spec(),
-            quantity_spec(required=False, parser=DateParser(formats=("%Y",))),
+            quantity_spec(
+                required=False,
+                parser=BoolParser(true_tokens=("t",), false_tokens=("f",)),
+            ),
             note_spec(),
         )
         reports = {"quantity": said(None, confidence=0.1)}
@@ -464,7 +467,7 @@ class TestReviewFindings:
         assert outcome("quantity", table, reports, plan, fields=fields) == "escalated"
         nameless = quantity_spec(
             required=False,
-            parser=DateParser(formats=("%Y",)),
+            parser=BoolParser(true_tokens=("t",), false_tokens=("f",)),
             candidate_columns=(),
         )
         fields = make_fields(order_id_spec(), order_date_spec(), nameless, note_spec())

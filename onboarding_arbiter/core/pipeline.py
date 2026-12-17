@@ -201,6 +201,9 @@ def onboard(
     mapping_step: MappingStep | None = None,
     onboarding_config: OnboardingConfig | None = None,
     file_format: FileFormat | None = None,
+    sheet: str | None = None,
+    encoding: str | None = None,
+    separator: str | None = None,
     extra_tools: list[T.Any] | None = None,
 ) -> OnboardingResult:
     """
@@ -216,6 +219,8 @@ def onboard(
     :param runs_dir: where arbitrated runs write their files. They hold raw
         values of the source file, so treat the folder like the file itself.
     :param mapping_step: a replacement for the agents, returning a plan.
+    :param file_format, sheet, encoding, separator: how to read the file when
+        it does not say; see :func:`~.read_table.read_table`.
     :param extra_tools: Strands tools added to every agent's tools; they must be
         safe to call from several threads at once.
     :raises ValueError: if the arguments contradict each other, or a rule
@@ -251,7 +256,11 @@ def onboard(
     check_field_def_enum(field_def_enum)
     check_field_relations(field_def_enum, onboarding_config.validation)
     check_field_groups(field_def_enum, onboarding_config.field_agent.groups)
-    raw_table = read_table(path, file_format=file_format)
+    given = dict(
+        file_format=file_format, sheet=sheet, encoding=encoding, separator=separator
+    )
+    read_options = {name: value for name, value in given.items() if value is not None}
+    raw_table = read_table(path, **read_options)
     context = build_mapping_context(
         field_def_enum, raw_table, ranking_config=ranking_config
     )
@@ -277,6 +286,7 @@ def onboard(
             field_def_enum, raw_table, plan, ranking_config=ranking_config
         )
         result = needs_review_result(raw_table, plan)
+    result.read_options = read_options
     result.context = context
     result.proposed_plan = outcome.answered_plan or outcome.plan
     result.agent_run = outcome.agent_run

@@ -67,6 +67,21 @@ def contains_token_run(tokens: list[str], run: list[str]) -> bool:
     return False
 
 
+# An ISO date, with the midnight that Excel and databases put behind it.
+_ISO_DATE_PATTERN = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[ T]00:00(?::00(?:\.0+)?)?)?")
+_ISO_DATETIME_PATTERN = re.compile(
+    r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?"
+)
+
+
+def _reads_iso(formats: tuple[str, ...]) -> bool:
+    """
+    Whether ISO dates may be read besides the formats: not when one of them
+    writes the day where ISO has the month.
+    """
+    return not any(fmt.startswith("%Y-%d") for fmt in formats)
+
+
 class ParseResult(BaseModel):
     """
     The outcome of parsing one raw cell. Parsers never raise; they return this.
@@ -365,6 +380,10 @@ class DateParser(BaseParser):
     """
     A calendar date. Formats are tried in order and the first match wins, so the
     order is how the schema author resolves ambiguity such as ``03/04/2026``.
+
+    An ISO date is read after them even when it is not among them, also with a
+    midnight behind it: that is how a date cell of an Excel file arrives, and
+    the formats cannot know where a file comes from.
     """
 
     # fmt: off
@@ -379,6 +398,12 @@ class DateParser(BaseParser):
             except ValueError:
                 continue
             return ParseResult.success(parsed.date())
+        iso = _ISO_DATE_PATTERN.fullmatch(text)
+        if iso is not None and _reads_iso(self.formats):
+            try:
+                return ParseResult.success(datetime.date.fromisoformat(iso[1]))
+            except ValueError:
+                pass
         formats = ", ".join(self.formats)
         return ParseResult.failure(
             f"{text!r} matches none of the date formats: {formats}"
@@ -389,7 +414,10 @@ class DateParser(BaseParser):
         One line describing what this parser accepts.
         """
         formats = ", ".join(self.formats)
-        return f"date, formats tried in order: {formats}"
+        text = f"date, formats tried in order: {formats}"
+        if "%Y-%m-%d" not in self.formats and _reads_iso(self.formats):
+            text = f"{text}, then 2026-10-05"
+        return text
 
     def dtype(self) -> pl.DataType:
         """
@@ -408,6 +436,9 @@ class DatetimeParser(BaseParser):
     """
     A timestamp. Without :attr:`timezone`, values must be naive; with it, naive
     values are read in that timezone and aware values are converted to it.
+
+    ``2026-10-05 14:30:00`` is read after the formats even when it is not among
+    them, as for :class:`DateParser`.
     """
 
     # fmt: off
@@ -432,6 +463,12 @@ class DatetimeParser(BaseParser):
             except ValueError:
                 continue
             return self._apply_timezone(text, parsed)
+        if _ISO_DATETIME_PATTERN.fullmatch(text) and _reads_iso(self.formats):
+            try:
+                parsed = datetime.datetime.fromisoformat(text)
+                return self._apply_timezone(text, parsed)
+            except ValueError:
+                pass
         formats = ", ".join(self.formats)
         return ParseResult.failure(
             f"{text!r} matches none of the datetime formats: {formats}"

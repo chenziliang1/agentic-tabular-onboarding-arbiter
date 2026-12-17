@@ -339,3 +339,44 @@ def test_a_placeholder_outside_the_calendar_is_a_bad_value(timezone, text):
     result = parser.parse(text)
     assert "outside the calendar" in result.error
     assert parser.parse("2026-10-01T10:00:00Z").error is None
+
+
+class TestDatesFromExcelAndDatabases:
+    """Their date cells read the same whatever formats the schema names."""
+
+    PARSER = DateParser(formats=("%m/%d/%Y",))
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "2026-10-05",
+            "2026-10-05 00:00:00",
+            "2026-10-05T00:00",
+            "2026-10-05 00:00:00.000",
+        ],
+    )
+    def test_date(self, text):
+        assert_ok(self.PARSER.parse(text), datetime.date(2026, 10, 5))
+
+    @pytest.mark.parametrize("text", ["2026-10-05 14:30:00", "2026-13-05", "2026-1-5"])
+    def test_not_a_date(self, text):
+        assert_failed(self.PARSER.parse(text))
+
+    def test_the_agent_is_told(self):
+        assert self.PARSER.describe().endswith("%m/%d/%Y, then 2026-10-05")
+        parser = DateParser(formats=("%m/%d/%Y", "%Y-%m-%d"))
+        assert parser.describe().endswith("%m/%d/%Y, %Y-%m-%d")
+
+    def test_formats_come_first_and_are_not_mixed_with_iso(self):
+        parser = DateParser(formats=("%Y-%d-%m",))
+        assert_ok(parser.parse("2026-05-10"), datetime.date(2026, 10, 5))
+        assert_failed(parser.parse("2026-10-25"))  # ISO would read it
+        assert "then" not in parser.describe()
+
+    def test_datetime(self):
+        parser = DatetimeParser(formats=("%d.%m.%Y %H:%M",))
+        value = datetime.datetime(2026, 10, 5, 14, 30)
+        assert_ok(parser.parse("2026-10-05 14:30:00"), value)
+        assert_ok(parser.parse("05.10.2026 14:30"), value)
+        assert_failed(parser.parse("2026-10-05"))
+        assert_failed(parser.parse("2026-10-05 25:00:00"))

@@ -210,3 +210,16 @@ def test_module_entry_point(monkeypatch, capsys):
     with pytest.raises(SystemExit) as e:
         runpy.run_module("onboarding_arbiter", run_name="__main__")
     assert e.value.code == 0
+
+
+def test_how_to_read_the_file(scripted, tmp_path, capsys):
+    lines = [line.split("\t") for line in CASE.path.read_text().splitlines()]
+    lines = [[*line, "备注"] for line in lines]
+    path = tmp_path / "a.txt"
+    path.write_bytes("\n".join(map(";".join, lines)).encode("gb18030"))
+    arguments = ["onboard", str(path), "--runs-dir", str(tmp_path / "runs")]
+    assert cli.main(arguments) == cli.EXIT_ERROR
+    assert "name its encoding" in capsys.readouterr().err
+    assert cli.main([*arguments, "--encoding", "gb18030", "--separator", ";"]) == 0
+    assert "status: success" in capsys.readouterr().out
+    assert cli.parse_separator("tab") == cli.parse_separator("\\t") == "\t"
