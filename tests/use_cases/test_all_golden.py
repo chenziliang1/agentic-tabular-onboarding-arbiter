@@ -9,11 +9,13 @@ import pytest
 import xlsxwriter
 
 from onboarding_arbiter.api import fixed_plan_step, onboard, read_table
-from onboarding_arbiter.cli import USE_CASES, load_use_case
+from onboarding_arbiter.cli import LARGE_USE_CASES, USE_CASES, load_use_case
 
 CASES = [
     (suite, case)
-    for suite in (load_use_case(name) for name in USE_CASES)
+    for suite in (
+        load_use_case(name) for name in USE_CASES if name not in LARGE_USE_CASES
+    )
     for case in suite.cases
 ]
 

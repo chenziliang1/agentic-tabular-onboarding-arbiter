@@ -41,8 +41,11 @@ USE_CASES = {
     "distributor_sales": "OrderFields",
     "shipment_ledger": "ShipmentFields",
     "repair_requests": "RepairFields",
+    "tool_rentals": "RentalFields",
 }
 DEFAULT_USE_CASE = "distributor_sales"
+#: Examples that "all" leaves out: their files are large and made on demand.
+LARGE_USE_CASES = ("tool_rentals",)
 #: What ``evaluate`` can compare, simplest first.
 EVALUATION_MODES: tuple[str, ...] = (*T.get_args(Baseline), *T.get_args(Mode)[::-1])
 #: Model used when none is given.
@@ -242,7 +245,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--use-case",
         choices=[*USE_CASES, "all"],
         action="append",
-        help=f"may be repeated; default {DEFAULT_USE_CASE}",
+        help=f"may be repeated; default {DEFAULT_USE_CASE}. all leaves out "
+        f"{', '.join(LARGE_USE_CASES)}",
     )
     many.add_argument(
         "--cases",
@@ -269,7 +273,7 @@ def load_suites(
         names = arguments.use_case or DEFAULT_USE_CASE
         names = [names] if isinstance(names, str) else names
         if "all" in names:
-            names = list(USE_CASES)
+            names = [name for name in USE_CASES if name not in LARGE_USE_CASES]
         return [load_use_case(name) for name in dict.fromkeys(names)]
     if arguments.use_case:
         parser.error("give --use-case or your own --schema, not both")
@@ -484,6 +488,14 @@ def run_evaluate(arguments: argparse.Namespace, suites: list[Suite]) -> int:
             print(f"no golden case has the file name {names}", file=sys.stderr)
             return 1
         work = [(s, case) for s, case in work if case.filename in arguments.only]
+    missing = [case.filename for _, case in work if not case.path.exists()]
+    if missing:
+        print(f"there is no file {', '.join(missing)}", file=sys.stderr)
+        for name in arguments.use_case or ():
+            if name in LARGE_USE_CASES:
+                make = f"python -m onboarding_arbiter.use_cases.{name}.make_data"
+                print(f"make the files first: {make}", file=sys.stderr)
+        return 1
     output: dict[str, T.Any] = {}
     summaries: dict[str, EvaluationSummary] = {}
     for mode in dict.fromkeys(arguments.mode or ("single", "arbitrated")):

@@ -9,3 +9,5 @@ htmlcov/
 .DS_Store
 # run folders hold raw values of the onboarded files: never commit them
 runs/
+# made on demand, 90 MB
+onboarding_arbiter/use_cases/tool_rentals/data/

@@ -9,8 +9,9 @@ from strands.models.anthropic import AnthropicModel
 from onboarding_arbiter import cli
 from onboarding_arbiter.api import OnboardingConfig, fixed_plan_step, onboard
 from onboarding_arbiter.models.claude_cli import ClaudeCliModel
-from onboarding_arbiter.use_cases import shipment_ledger
+from onboarding_arbiter.use_cases import shipment_ledger, tool_rentals
 from onboarding_arbiter.use_cases.distributor_sales import DATA_DIR, get_golden_case
+from onboarding_arbiter.use_cases.tool_rentals.make_data import make_files
 from tests.agents import decide, field_of, read_all, report
 from tests.fixtures import plan_of
 from tests.scripted_model import ScriptedModel
@@ -299,3 +300,19 @@ def test_the_command_names_every_open_field(tmp_path, capsys):
     assert "--use-case" in command
     named = {a for a in command if a.endswith("_date") or a.endswith("_date=COLUMN")}
     assert {"order_date", "ship_date"} <= {a.partition("=")[0] for a in named}
+
+
+def test_large_examples_are_made_first(monkeypatch, tmp_path, capsys):
+    cases = tool_rentals.golden_cases(tmp_path)
+    monkeypatch.setattr(tool_rentals, "GOLDEN_CASES", cases)
+    arguments = ["evaluate", "--use-case", "tool_rentals", "--mode", "values"]
+    assert cli.main(arguments) == 1
+    assert "use_cases.tool_rentals.make_data" in capsys.readouterr().err
+    make_files(tmp_path, n_rows=30)
+    assert cli.main(arguments) == 0
+
+
+def test_all_leaves_out_large_examples():
+    parser = cli.build_parser()
+    arguments = parser.parse_args(["evaluate", "--use-case", "all"])
+    assert sum(len(s.cases) for s in cli.load_suites(parser, arguments)) == 20
