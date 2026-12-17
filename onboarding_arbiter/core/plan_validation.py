@@ -40,10 +40,11 @@ from .mapping_plan import (
 from .notation import (
     ForeignCurrency,
     find_foreign_currency,
+    find_second_readings,
     header_conflict,
     spec_for_column,
 )
-from .parsers import FloatParser
+from .parsers import FloatParser, IntParser
 from .read_table import ROW_NO_COLUMN, RawTable
 
 #: Duplicate identifier values named in the message of an issue.
@@ -804,10 +805,60 @@ def _check_currency_columns(
     return issues
 
 
+def _check_second_readings(
+    plan: MappingPlan, specs: dict[str, FieldSpec], raw_table: RawTable
+) -> list[MappingIssue]:
+    """
+    An unclear_values issue when dates could have day and month the other way
+    round, and one when points could separate thousands: one question for all
+    columns concerned, because a file is written in one way.
+    """
+    kinds: dict[str, list[tuple[str, FieldSpec]]] = {"dates": [], "numbers": []}
+    names: dict[str, str] = {}
+    for mapping in plan.mappings:
+        spec, column = specs.get(mapping.field_name), mapping.source_column
+        if spec is None or column not in raw_table.columns:
+            continue
+        names[column] = mapping.field_name
+        if _is_time(spec):
+            kinds["dates"].append((column, spec))
+        elif isinstance(spec.parser, (FloatParser, IntParser)):
+            kinds["numbers"].append((column, spec))
+    issues = []
+    for kind, mapped in kinds.items():
+        found = find_second_readings(mapped, raw_table)
+        if not found:
+            continue
+        first = next((reading for reading in found if reading.against), found[0])
+        columns = [reading.column for reading in found]
+        listed = ", ".join(f"{names[column]} (`{column}`)" for column in columns)
+        if kind == "dates":
+            why = "nothing in the file, such as a day above 12, says which is right"
+            suggestion = "Write the dates as 2026-10-25, so that day and month cannot be mixed up."
+        else:
+            why = "every number like it has three digits behind its only mark"
+            suggestion = "Write the numbers without a mark for thousands, and say which mark is the decimal one."
+        if first.against is not None:
+            why = f"`{first.against}` makes sense only the other way"
+        issues.append(
+            MappingIssue(
+                field_name=names[columns[0]] if len(columns) == 1 else None,
+                kind="unclear_values",
+                candidates=columns,
+                message=(
+                    f"{kind} in {listed} can be read in two ways: `{first.raw}` is read as "
+                    f"{first.read_as}, but it could be {first.could_be}; {why}"
+                ),
+                suggestion=suggestion,
+            )
+        )
+    return issues
+
+
 def rechecked(issue: MappingIssue) -> bool:
     """
     Whether validation itself finds an issue again, word for word, if it still
-    holds: broken rules between fields, and amounts in another currency.
+    holds: broken rules between fields, and unclear values in several columns.
     """
     return issue.kind in CONFLICT_KINDS or (
         issue.kind == "unclear_values" and issue.field_name is None
@@ -835,7 +886,8 @@ def validate_plan(
       confidence below the field's review threshold; then a rejected column (``review_rejected_columns``),
       or else a tie with another column (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
-    - a header or a column that gives amounts another unit or currency;
+    - a header or a column that gives amounts another unit or currency, and
+      dates and numbers that could be read in two ways;
     - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
     What code only doubts goes to ``settled`` instead when a person confirmed
@@ -913,6 +965,7 @@ def validate_plan(
             spec = specs[mapping.field_name]
             conflicts.append(_check_header(mapping, spec, raw_table))
     conflicts.extend(_check_currency_columns(plan, specs, raw_table))
+    conflicts.extend(_check_second_readings(plan, specs, raw_table))
     for order in validation_config.field_orders:
         conflicts.append(_check_field_order(plan, order, specs, raw_table))
     for field_sum in validation_config.field_sums:

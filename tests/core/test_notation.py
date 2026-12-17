@@ -8,8 +8,18 @@ from onboarding_arbiter.core.candidates import (
 )
 from onboarding_arbiter.core.confirmation import confirm, save_plan
 from onboarding_arbiter.core.field_spec import FieldSpec
-from onboarding_arbiter.core.notation import header_conflict, spec_for_column
-from onboarding_arbiter.core.parsers import FloatParser, IntParser, StrParser
+from onboarding_arbiter.core.notation import (
+    find_second_readings,
+    header_conflict,
+    spec_for_column,
+)
+from onboarding_arbiter.core.parsers import (
+    DateParser,
+    DatetimeParser,
+    FloatParser,
+    IntParser,
+    StrParser,
+)
 from onboarding_arbiter.core.pipeline import fixed_plan_step, onboard
 from onboarding_arbiter.core.plan_validation import validate_plan
 from onboarding_arbiter.core.report import render_report
@@ -197,3 +207,114 @@ class TestWholeRun:
             plan = plan_of(order_id="ID", net="Net", currency=column)
             plan = validate_plan(fields, table, plan, context)
             assert [issue.kind for issue in plan.issues] == kinds
+
+
+def date_spec(name, *formats):
+    return spec_of(DateParser(formats=formats or ("%Y-%m-%d", "%m/%d/%Y")), name)
+
+
+def second_readings(tmp_path, specs, *rows):
+    names = "\t".join(spec.field_name for spec in specs)
+    table = write_table(tmp_path, "\n".join([names, *rows]) + "\n")
+    return find_second_readings([(s.field_name, s) for s in specs], table)
+
+
+class TestDatesWithTwoReadings:
+    def test_no_day_above_12(self, tmp_path):
+        (found,) = second_readings(
+            tmp_path, [date_spec("sent")], "02/10/2026", "03/10/2026"
+        )
+        assert found == ("sent", "02/10/2026", "2026-02-10", "2026-10-02", None)
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ("02/10/2026", "02/25/2026"),  # the 25th settles it
+            ("2026-02-10", "2026-03-10"),
+            ("02/02/2026", "03/03/2026"),  # the same date either way
+        ],
+    )
+    def test_clear(self, tmp_path, rows):
+        assert second_readings(tmp_path, [date_spec("sent")], *rows) == []
+
+    def test_another_column_settles_it(self, tmp_path):
+        specs = [date_spec("sent"), date_spec("back")]
+        rows = ["02/10/2026\t02/25/2026", "02/11/2026\t03/01/2026"]
+        assert second_readings(tmp_path, specs, *rows) == []
+
+    def test_another_column_speaks_against_it(self, tmp_path):
+        specs = [date_spec("sent"), date_spec("back")]
+        rows = ["02/10/2026\t2026-10-03", "03/10/2026\t25/10/2026"]
+        (found,) = second_readings(tmp_path, specs, *rows)
+        assert (found.column, found.against) == ("sent", "25/10/2026")
+
+    def test_both_orders_allowed(self, tmp_path):
+        """The first format takes 02/10 for February, whatever the rest says."""
+        spec = date_spec("sent", "%m/%d/%Y", "%d/%m/%Y")
+        (found,) = second_readings(tmp_path, [spec], "02/10/2026", "25/10/2026")
+        assert found.against == "25/10/2026"
+
+    def test_a_typo_changes_nothing(self, tmp_path):
+        rows = [f"01/{day}/2026" for day in range(13, 32)] + ["02/13/2026"]
+        rows += ["02/10/2026", "25/10/2026"]
+        assert second_readings(tmp_path, [date_spec("sent")], *rows) == []
+
+    def test_times(self, tmp_path):
+        spec = spec_of(DatetimeParser(formats=("%d.%m.%Y %H:%M",)), "sent")
+        (found,) = second_readings(tmp_path, [spec], "02.10.2026 08:00")
+        assert (found.read_as, found.could_be) == ("2026-10-02", "2026-02-10")
+
+
+class TestNumbersWithTwoReadings:
+    @pytest.mark.parametrize("parser", [MONEY, WEIGHT])
+    def test_three_digits_behind_every_point(self, tmp_path, parser):
+        (found,) = second_readings(tmp_path, [spec_of(parser)], "1.101", "950")
+        assert found == ("amount", "1.101", "1.101", "1101", None)
+
+    def test_decimal_comma(self, tmp_path):
+        parser = FloatParser(decimal_comma=True)
+        (found,) = second_readings(tmp_path, [spec_of(parser)], "1,101", "2.000")
+        assert (found.read_as, found.could_be) == ("1.101", "1101")
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ("1.101", "12.5"),
+            ("1.101", "0.250"),
+            ("1.101", "1234.567"),
+            ("1.101", "1,234.567"),
+            ("1,101", "2,500"),  # thousands, as usual
+            ("1101", "950"),
+        ],
+    )
+    def test_clear(self, tmp_path, rows):
+        assert second_readings(tmp_path, [spec_of(MONEY)], *rows) == []
+
+    @pytest.mark.parametrize("clear", ["$12.50", "1,200"])
+    def test_another_column_settles_it(self, tmp_path, clear):
+        other = spec_of(IntParser() if clear == "1,200" else MONEY, "other")
+        rows = [f"1.101\t{clear}"]
+        assert second_readings(tmp_path, [spec_of(MONEY), other], *rows) == []
+
+    def test_contrary_values(self, tmp_path):
+        rows = ["1.101"] * 9 + ["1.234.567", "12,50"]
+        (found,) = second_readings(tmp_path, [spec_of(MONEY)], *rows)
+        assert found.against == "1.234.567"
+
+
+def test_one_question_for_all_dates(tmp_path):
+    fields = make_fields(
+        order_id_spec(), date_spec("sent"), date_spec("back"), spec_of(MONEY, "net")
+    )
+    rows = "ID\tS\tB\tN\nA\t02/10/2026\t03/10/2026\t1.50\n"
+    plan = plan_of(order_id="ID", sent="S", back="B", net="N")
+    path = write_file(tmp_path, rows)
+    result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+    (issue,) = result.plan.issues
+    assert (issue.field_name, issue.kind) == (None, "unclear_values")
+    assert issue.candidates == ["S", "B"]
+    assert "could be 2026-10-02; nothing in the file" in issue.message
+    saved = save_plan(result, tmp_path / "a.plan.json")
+    result = confirm(fields, saved, {}, ["sent", "back"])
+    assert result.status == "success"
+    assert "can be read in two ways" in render_report(result)

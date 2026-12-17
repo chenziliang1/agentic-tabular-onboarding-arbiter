@@ -7,18 +7,22 @@ A unit that the field's parser declares is applied. Everything else that does
 not fit the field, such as another currency, is a conflict: code has no rate to
 convert with, so a person decides.
 
+It also finds columns that could be read in two ways: ``02/10/2026`` when no
+day is above 12, ``1.101`` when every point has three digits behind it.
+
 Entry point: :func:`spec_for_column`, which everything that reads a column with
-a field's parser goes through, and :func:`header_conflict` and
-:func:`find_foreign_currency` for plan validation.
+a field's parser goes through, and for plan validation :func:`header_conflict`,
+:func:`find_foreign_currency`, and :func:`find_second_readings`.
 """
 
 from __future__ import annotations
 
+import datetime
 import re
 import typing as T
 
 from .field_spec import FieldSpec, tokenize_name
-from .parsers import FloatParser, IntParser
+from .parsers import DateParser, DatetimeParser, FloatParser, IntParser
 from .read_table import RawTable
 
 _BRACKETS = re.compile(r"[(\[{]([^)\]}]*)[)\]}]")
@@ -201,4 +205,149 @@ def find_foreign_currency(
         if foreign:
             names = tuple(sorted({_CURRENCIES[value] for value in foreign}))
             found.append(ForeignCurrency(column, names, len(foreign)))
+    return found
+
+
+#: Share of the telling values that may speak for the other reading: typos.
+MAX_CONTRARY_RATE = 0.05
+_NUMBER = re.compile(r"\d[\d.,]*")
+#: Reads as a number with three decimals, or as a whole one in thousands.
+_THREE_DIGITS = re.compile(r"[1-9]\d{0,2}[.,]\d{3}")
+
+
+class Reading(T.NamedTuple):
+    """How the values of one column can be read: the way they are, and the other."""
+
+    n_for: int  # values that make sense only as they are read
+    against: list[str]  # values that make sense only the other way
+    either: tuple[str, str, str] | None  # one that does both ways, and both results
+
+
+class SecondReading(T.NamedTuple):
+    """A column that could as well be read another way."""
+
+    column: str
+    raw: str
+    read_as: str
+    could_be: str
+    against: str | None  # a value that speaks for the other reading, if any
+
+
+def _swap_day_and_month(fmt: str) -> str | None:
+    """
+    The format with day and month the other way round; None when their order is
+    clear: a month in letters, or a year in front.
+    """
+    if fmt.startswith(("%Y", "%y")) or not ("%d" in fmt and "%m" in fmt):
+        return None
+    return fmt.replace("%d", "%_").replace("%m", "%d").replace("%_", "%m")
+
+
+def _first_part(fmt: str) -> str:
+    return "day" if fmt.index("%d") < fmt.index("%m") else "month"
+
+
+def _strptime(text: str, formats: T.Iterable[str]) -> tuple[str, T.Any] | None:
+    for fmt in formats:
+        try:
+            return fmt, datetime.datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _read_dates(parser: DateParser | DatetimeParser, values: list[str]) -> Reading:
+    n_for, against, either = 0, [], None
+    swapped = {fmt: _swap_day_and_month(fmt) for fmt in parser.formats}
+    others = [fmt for fmt in swapped.values() if fmt is not None]
+    preferred = _preferred_order(parser)
+    for text in values:
+        match = _strptime(text, parser.formats)
+        if match is None:
+            if _strptime(text, others) is not None:
+                against.append(text)
+            continue
+        fmt, value = match
+        if swapped[fmt] is None:
+            continue
+        other = _strptime(text, [swapped[fmt]])
+        if other is None:
+            if _first_part(fmt) == preferred:
+                n_for += 1
+            else:
+                against.append(text)
+        elif other[1] != value and either is None:
+            either = (text, f"{value:%Y-%m-%d}", f"{other[1]:%Y-%m-%d}")
+    return Reading(n_for, against, either)
+
+
+def _preferred_order(parser: DateParser | DatetimeParser) -> str:
+    """
+    Which of day and month comes first in the first format where that matters:
+    a date that fits both ways is read like this.
+    """
+    for fmt in parser.formats:
+        if _swap_day_and_month(fmt) is not None:
+            return _first_part(fmt)
+    return "month"
+
+
+def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading:
+    n_for, against, either = 0, [], None
+    whole = isinstance(parser, IntParser)
+    point, comma = (",", ".") if not whole and parser.decimal_comma else (".", ",")
+    for text in values:
+        match = _NUMBER.search(text)
+        number = match[0].rstrip(".,") if match is not None else ""
+        marks = [mark for mark in number if mark in ".,"]
+        if not marks:
+            continue
+        if not parser.parse(text).ok:
+            # 1.234.567 and 1.234,56 are numbers all the same, read the other way.
+            if marks[0] == point and (marks[-1] == comma or len(marks) > 1):
+                against.append(text)
+        elif whole or len(marks) > 1:
+            n_for += 1
+        elif marks[0] == comma:
+            continue  # 1,234: the usual way to write thousands
+        elif not _THREE_DIGITS.fullmatch(number):
+            n_for += 1
+        elif either is None:
+            digits = number.replace(point, "")
+            either = (text, number.replace(point, "."), digits)
+    return Reading(n_for, against, either)
+
+
+def find_second_readings(
+    columns: T.Iterable[tuple[str, FieldSpec]], raw_table: RawTable
+) -> list[SecondReading]:
+    """
+    Those of the mapped columns that hold values which could be read in two
+    ways, while nothing in the file says which one is right. A file is written
+    in one way, so a clear value in any of the columns, such as ``10/25/2026``
+    or ``12.50``, settles it for all that have no contrary values of their own.
+
+    :param columns: date columns only, or number columns only, with their fields.
+    """
+    readings: dict[str, Reading] = {}
+    for column, spec in columns:
+        cells = dict.fromkeys(raw_table.df[column].to_list())
+        values = [raw.strip() for raw in cells if not spec.parser.parse(raw).is_null]
+        read = _read_dates
+        if isinstance(spec.parser, (FloatParser, IntParser)):
+            read = _read_numbers
+        readings[column] = read(spec.parser, values)
+    anywhere = sum(reading.n_for for reading in readings.values())
+    against_anywhere = [text for r in readings.values() for text in r.against]
+    found = []
+    for column, reading in readings.items():
+        if reading.either is None:
+            continue
+        own = bool(reading.n_for or reading.against)
+        n_for = reading.n_for if own else anywhere
+        against = reading.against if own else against_anywhere
+        if n_for and len(against) <= MAX_CONTRARY_RATE * n_for:
+            continue
+        contrary = against[0] if against else None
+        found.append(SecondReading(column, *reading.either, contrary))
     return found
