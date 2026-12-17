@@ -37,9 +37,10 @@ MAX_INT_DIGITS = 100
 
 _ASCII_TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 _INT_PLAIN_PATTERN = re.compile(r"^[+-]?\d+$")
-_INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?\d{1,3}(,\d{3})+$")
+# No number in thousands begins with 0: 0,123 has a decimal comma.
+_INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+$")
 _FLOAT_PLAIN_PATTERN = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
-_FLOAT_THOUSANDS_PATTERN = re.compile(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$")
+_FLOAT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$")
 #: Turns 1.234,56 into 1,234.56.
 _SWAP_MARKS = str.maketrans(".,", ",.")
 
@@ -76,6 +77,10 @@ _ISO_DATE_PATTERN = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[ T]00:00(?::00(?:\.0+)?)
 _ISO_DATETIME_PATTERN = re.compile(
     r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?"
 )
+
+
+#: What Excel has in a date cell without a date: day 0, also behind a mere time.
+_EXCEL_DAY_ZERO = ("1899-12-30", "1899-12-31")
 
 
 def _reads_iso(formats: tuple[str, ...]) -> bool:
@@ -276,7 +281,7 @@ class FloatParser(BaseParser):
     currency_symbols: tuple[str, ...] = Field(default=("$",))  #: Stripped from either end, case-insensitive.
     allow_percent: bool = Field(default=False)  #: Accept ``12.5%`` as 0.125.
     allow_parentheses: bool = Field(default=False)  #: Accept ``(500)`` as -500, as accountants write it.
-    decimal_comma: bool = Field(default=False)  #: The comma is the decimal mark and the point separates thousands: ``1.234,56``.
+    decimal_comma: bool = Field(default=False)  #: The comma is the decimal mark and the point separates thousands: ``1.234,56``. Not for Excel files, whose number cells have a decimal point.
     units: dict[str, float] = Field(default_factory=dict)  #: Units that may follow the number, each with its worth in the field's own unit, such as ``{"kg": 1, "g": 0.001}`` or ``{"K": 1000, "M": 1000000}``. A number without one is in the field's own unit.
     # fmt: on
 
@@ -313,10 +318,13 @@ class FloatParser(BaseParser):
             sign = text[:1]
             text = text[1:].strip()
         lower = text.lower()
-        for symbol in self.currency_symbols:
+        for symbol in sorted(self.currency_symbols, key=len, reverse=True):
             symbol_lower = symbol.lower()
             if lower.startswith(symbol_lower):
-                text = text[len(symbol) :].strip()
+                rest = text[len(symbol) :].strip()
+                if symbol[-1:].isalpha() and rest.startswith("."):
+                    break  # Rs.500 is not half a rupee: the point ends the symbol
+                text = rest
                 break
             if lower.endswith(symbol_lower):
                 text = text[: len(text) - len(symbol)].strip()
@@ -468,6 +476,8 @@ class DateParser(BaseParser):
             return ParseResult.success(parsed.date())
         iso = _ISO_DATE_PATTERN.fullmatch(text)
         if iso is not None and _reads_iso(self.formats):
+            if iso[1] in _EXCEL_DAY_ZERO:
+                return ParseResult.failure(f"{text!r} is how Excel stores no date")
             try:
                 return ParseResult.success(datetime.date.fromisoformat(iso[1]))
             except ValueError:
@@ -532,6 +542,8 @@ class DatetimeParser(BaseParser):
                 continue
             return self._apply_timezone(text, parsed)
         if _ISO_DATETIME_PATTERN.fullmatch(text) and _reads_iso(self.formats):
+            if text.startswith(_EXCEL_DAY_ZERO):
+                return ParseResult.failure(f"{text!r} is how Excel stores no date")
             try:
                 parsed = datetime.datetime.fromisoformat(text)
                 return self._apply_timezone(text, parsed)

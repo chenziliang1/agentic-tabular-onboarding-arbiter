@@ -315,6 +315,10 @@ def _check_identifier(
     return []
 
 
+#: Issues about rows that break a rule between fields.
+CONFLICT_KINDS: tuple[IssueKind, ...] = ("order_conflict", "sum_conflict")
+
+
 class _MappedField(T.NamedTuple):
     """A mapped field, with the typed values of its column, None for a cell without one."""
 
@@ -620,7 +624,11 @@ def _check_tie(
         message=(
             f"{names} match {mapping.field_name} equally well: same name tier ({chosen.name_tier}) and parse rate "
             f"({chosen.parse_rate:.2f}). The data alone cannot tell which one it is. "
-            f"The agent leaned towards `{chosen.column}`: {mapping.rationale}"
+            + (
+                f"A person chose `{chosen.column}`."
+                if mapping.confirmed
+                else f"The agent leaned towards `{chosen.column}`: {mapping.rationale}"
+            )
         ),
         suggestion=f"Name the columns after what they mean, so the one holding {mapping.field_name} is clear.",
     )
@@ -670,14 +678,18 @@ def _check_rejected_columns(
         if evidence.null_rate < 1.0 and evidence.parse_rate < min_parse_rate:
             examples = ", ".join(evidence.failed_examples)
             used = "no column" if source is None else f"`{source}`"
+            if mapping.confirmed:
+                who = f"A person chose {used} instead."
+            else:
+                who = f"The agent used {used} instead: {mapping.rationale}"
             return MappingIssue(
                 field_name=spec.field_name,
                 kind="bad_values",
                 candidates=[c for c in (column, source) if c is not None],
                 message=(
                     f"`{column}` has the exact name of {spec.field_name}, but only {evidence.parse_rate:.0%} of its "
-                    f"values parse, below the {min_parse_rate:.0%} this field requires. The agent used "
-                    f"{used} instead: {mapping.rationale} Values that fail: {examples}."
+                    f"values parse, below the {min_parse_rate:.0%} this field requires. "
+                    f"{who} Values that fail: {examples}."
                 ),
                 suggestion=f"Write every {spec.display_name} value in one accepted format: {spec.parser.describe()}.",
             )
@@ -707,9 +719,10 @@ def validate_plan(
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
     - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
-    What code only doubts goes to ``overruled`` instead when a person confirmed
-    the mapping: a rejected column, a tie, and broken rules between fields that
-    were all confirmed. The other problems stay issues.
+    What code only doubts goes to ``settled`` instead when a person confirmed
+    the mapping: a rejected column or a tie. So do broken rules between fields
+    that were all confirmed, if the person has seen them: then the plan comes
+    with them in ``settled``. The other problems stay issues.
 
     :param context: the Mapping Context the plan was made from; the tie check
         reads its shortlists.
@@ -724,7 +737,7 @@ def validate_plan(
         ranking_config = RankingConfig()
     specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
     new_issues = _check_structure(plan, list(specs), raw_table.columns)
-    overruled: list[MappingIssue] = []
+    settled: list[MappingIssue] = []
     if not validation_config.allow_column_reuse:
         new_issues.extend(_check_reused_columns(plan))
     for mapping in plan.mappings:
@@ -740,7 +753,7 @@ def validate_plan(
                     suggestion=f"add a column for {spec.display_name}",
                 )
             )
-        doubts = overruled if mapping.confirmed else new_issues
+        doubts = settled if mapping.confirmed else new_issues
         threshold = validation_config.review_threshold_for(spec)
         if mapping.source_column is not None and mapping.confidence < threshold:
             new_issues.append(
@@ -779,17 +792,29 @@ def validate_plan(
     for sizes in validation_config.field_sizes:
         conflicts.append(_check_field_sizes(plan, sizes, specs, raw_table))
     unconfirmed = {m.source_column for m in plan.mappings if not m.confirmed}
+    seen = {(issue.kind, issue.message) for issue in plan.settled}
     for conflict in conflicts:
         if conflict is not None:
-            by_agents = unconfirmed & set(conflict.candidates)
-            (new_issues if by_agents else overruled).append(conflict)
+            # Two dates mixed up in the answers are a new question.
+            decided = not unconfirmed & set(conflict.candidates)
+            known = (conflict.kind, conflict.message) in seen
+            (settled if decided and known else new_issues).append(conflict)
     issues = list(plan.issues)
     reported = {(issue.field_name, issue.kind) for issue in plan.issues}
     for issue in new_issues:
         if issue.field_name is not None and (issue.field_name, issue.kind) in reported:
             continue
         issues.append(issue)
-    return MappingPlan(mappings=list(plan.mappings), issues=issues, overruled=overruled)
+    # What was settled before and is not found again by code, such as a doubt of
+    # an agent. A broken rule not found again is not broken any more.
+    found = {(issue.field_name, issue.kind) for issue in (*settled, *issues)}
+    settled += [
+        issue
+        for issue in plan.settled
+        if issue.kind not in CONFLICT_KINDS
+        and (issue.field_name is None or (issue.field_name, issue.kind) not in found)
+    ]
+    return MappingPlan(mappings=list(plan.mappings), issues=issues, settled=settled)
 
 
 def _evenly_spaced(indexes: list[int], count: int) -> list[int]:

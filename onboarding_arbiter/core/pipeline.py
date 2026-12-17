@@ -39,19 +39,21 @@ from .dossier import (
     FieldWriter,
     GroupReport,
     ReadingDesk,
+    file_sha256,
     write_json,
 )
 from .executor import OnboardingResult, execute, needs_review_result
 from .field_agent import FieldAgentConfig, check_field_groups, run_field_agents
-from .field_spec import check_field_def_enum
+from .field_spec import check_field_def_enum, iter_field_specs
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
+from .parsers import FloatParser
 from .plan_validation import (
     ValidationConfig,
     attach_issue_evidence,
     check_field_relations,
     validate_plan,
 )
-from .read_table import FileFormat, read_table
+from .read_table import FileFormat, detect_file_format, read_table
 from .workspace import Workspace
 
 #: Who decides the plan when a model is given.
@@ -190,6 +192,30 @@ def fixed_plan_step(plan: MappingPlan) -> MappingStep:
     return step
 
 
+def settings_of(config: OnboardingConfig) -> dict[str, T.Any]:
+    """
+    The settings that decide which questions validation asks, as JSON.
+    """
+    return config.model_dump(mode="json", include={"ranking", "validation"})
+
+
+def _check_no_decimal_comma(field_def_enum: type[enum.Enum]) -> None:
+    """
+    Excel keeps a number, not how it is written, and it is read with a decimal
+    point. A field with decimal commas would take 1.234 for 1234.
+    """
+    names = [
+        spec.field_name
+        for spec in iter_field_specs(field_def_enum)
+        if isinstance(spec.parser, FloatParser) and spec.parser.decimal_comma
+    ]
+    if names:
+        raise ValueError(
+            f"{', '.join(names)}: decimal_comma is for text files; number cells of an "
+            "Excel file have a decimal point. Use a schema without it for Excel files"
+        )
+
+
 def onboard(
     field_def_enum: type[enum.Enum],
     path: str | Path,
@@ -257,9 +283,15 @@ def onboard(
     check_field_relations(field_def_enum, onboarding_config.validation)
     check_field_groups(field_def_enum, onboarding_config.field_agent.groups)
     given = dict(
-        file_format=file_format, sheet=sheet, encoding=encoding, separator=separator
+        file_format=file_format or detect_file_format(Path(path)),
+        sheet=sheet,
+        encoding=encoding,
+        separator=separator,
     )
     read_options = {name: value for name, value in given.items() if value is not None}
+    if given["file_format"] == "excel":
+        _check_no_decimal_comma(field_def_enum)
+    source_sha256 = file_sha256(Path(path))
     raw_table = read_table(path, **read_options)
     context = build_mapping_context(
         field_def_enum, raw_table, ranking_config=ranking_config
@@ -287,6 +319,8 @@ def onboard(
         )
         result = needs_review_result(raw_table, plan)
     result.read_options = read_options
+    result.source_sha256 = source_sha256
+    result.settings = settings_of(onboarding_config)
     result.context = context
     result.proposed_plan = outcome.answered_plan or outcome.plan
     result.agent_run = outcome.agent_run

@@ -246,7 +246,7 @@ def test_confirm(monkeypatch, tmp_path, capsys):
     arguments = ["onboard", path, "--mode", "single", "--output-dir", str(tmp_path)]
     assert cli.main(arguments) == 3
     out = capsys.readouterr().out
-    command = shlex.split(out.strip().splitlines()[-1])
+    command = shlex.split(out.strip().splitlines()[-2])
     assert command[:4] == ["python", "-m", "onboarding_arbiter", "confirm"]
     assert command[-2:] == ["--set", "order_date=COLUMN"]
     assert cli.main([*command[3:-1], "order_date=COLUMN"]) == cli.EXIT_ERROR
@@ -277,14 +277,14 @@ def test_answers():
     assert cli.parse_answer("order_date=") == ("order_date", None)
 
 
-def test_the_command_names_every_open_field(tmp_path, capsys):
-    """Rows that break a rule name columns, not fields."""
+def test_the_command_asks_for_every_field_in_question(tmp_path, capsys):
+    """Rows that break a rule name columns, not fields. Running the command as
+    it is printed decides nothing."""
     case = shipment_ledger.GOLDEN_CASES[0]
-    sources = case.sources
     swapped = {
-        **sources,
-        "order_date": sources["ship_date"],
-        "ship_date": sources["order_date"],
+        **case.sources,
+        "order_date": case.sources["ship_date"],
+        "ship_date": case.sources["order_date"],
     }
     result = onboard(
         shipment_ledger.ShipmentFields,
@@ -295,11 +295,34 @@ def test_the_command_names_every_open_field(tmp_path, capsys):
     arguments = cli.build_parser().parse_args(
         ["onboard", str(case.path), "--use-case", "shipment_ledger"]
     )
+
+    def printed():
+        line = next(
+            line
+            for line in capsys.readouterr().out.splitlines()
+            if line.startswith("  python -m")
+        )
+        return shlex.split(line)[3:]
+
     assert cli.show_result(arguments, result, tmp_path) == 3
-    command = shlex.split(capsys.readouterr().out.strip().splitlines()[-1])
-    assert "--use-case" in command
-    named = {a for a in command if a.endswith("_date") or a.endswith("_date=COLUMN")}
-    assert {"order_date", "ship_date"} <= {a.partition("=")[0] for a in named}
+    command = printed()
+    assert {"order_date=COLUMN", "ship_date=COLUMN"} <= set(command)
+    assert "--accept" not in command
+    assert cli.main(command) == cli.EXIT_ERROR
+    capsys.readouterr()
+    # One column for two fields: asked again, with both fields to fill in.
+    one = case.sources["order_date"]
+    filled = [a.replace("=COLUMN", f"={one}") for a in command]
+    assert cli.main(filled) == 3
+    again = printed()
+    assert {"order_date=COLUMN", "ship_date=COLUMN"} <= set(again)
+    right = [
+        a.replace("=COLUMN", f"={case.sources[a.partition('=')[0]]}")
+        if a.endswith("=COLUMN")
+        else a
+        for a in again
+    ]
+    assert cli.main(right) == 0
 
 
 def test_large_examples_are_made_first(monkeypatch, tmp_path, capsys):

@@ -3,11 +3,13 @@ Carry on after a person decided. A run leaves its plan in a file; a person
 answers for the fields in question, and the run is finished from that file
 without asking any agent again.
 
-A person may overrule what code or an agent only doubts: a tie, low confidence,
-a column with many bad values, rows that contradict a rule between fields.
-Whatever was overruled stays in :attr:`~.mapping_plan.MappingPlan.overruled` and
-in the report. What cannot be loaded stays an issue whatever anybody says: a
-required field without a column, a repeated identifier.
+A person may settle any doubt of code or of an agent: a tie, low confidence, a
+column with many bad values, rows that contradict a rule between fields. Every
+doubt settled this way stays in :attr:`~.mapping_plan.MappingPlan.settled` and in
+the report. A rule is settled only once the person has seen it broken: answers
+that break one are a new question. What cannot be loaded stays an issue whatever
+anybody says: a required field without a column, a repeated identifier, one
+column for two fields.
 
 Entry points: :func:`save_plan` after a run, then :func:`confirm`.
 """
@@ -24,8 +26,9 @@ from pydantic import BaseModel, Field
 from .dossier import file_sha256, write_json
 from .executor import OnboardingResult
 from .field_spec import iter_field_specs
-from .mapping_plan import ColumnMapping, MappingPlan
-from .pipeline import OnboardingConfig, fixed_plan_step, onboard
+from .mapping_plan import ColumnMapping, MappingIssue, MappingPlan
+from .pipeline import OnboardingConfig, fixed_plan_step, onboard, settings_of
+from .plan_validation import CONFLICT_KINDS
 
 
 class SavedPlan(BaseModel):
@@ -36,10 +39,12 @@ class SavedPlan(BaseModel):
     # fmt: off
     source_path: str = Field()  #: The source file.
     source_sha256: str = Field()  #: Its content: a plan says nothing about another file.
-    read_options: dict[str, str] = Field(default_factory=dict)  #: How it was read, as given to onboard.
+    read_options: dict[str, str] = Field(default_factory=dict)  #: How it was read, so that it is read the same way again.
+    settings: dict[str, T.Any] = Field()  #: The ranking and validation settings: with others, an open question could vanish.
     field_names: list[str] = Field()  #: Fields of the target schema.
     columns: list[str] = Field()  #: Source columns, as named in the plan.
     plan: MappingPlan = Field()  #: The plan after validation, with its open issues.
+    about_the_plan: list[MappingIssue] = Field(default_factory=list)  #: Those issues that name no field and are not from validation, which therefore would not find them again.
     # fmt: on
 
 
@@ -48,17 +53,19 @@ def save_plan(result: OnboardingResult, path: str | Path) -> Path:
     Write the plan of a run that :func:`~.pipeline.onboard` returned. The file
     holds raw values of the source file as evidence.
     """
-    if result.context is None:
+    if result.context is None or result.proposed_plan is None:
         raise ValueError("only the result of onboard can be saved")
     path = Path(path)
-    source = Path(result.source_path).resolve()
+    proposed = result.proposed_plan.issues
     saved = SavedPlan(
-        source_path=str(source),
-        source_sha256=file_sha256(source),
+        source_path=str(Path(result.source_path).resolve()),
+        source_sha256=result.source_sha256,
         read_options=result.read_options,
+        settings=result.settings,
         field_names=[field.field_name for field in result.context.fields],
         columns=[column.column for column in result.context.columns],
         plan=result.plan,
+        about_the_plan=[issue for issue in proposed if issue.field_name is None],
     )
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, saved)
@@ -77,22 +84,23 @@ def apply_answers(
 ) -> MappingPlan:
     """
     The saved plan with a person's answers in it. Issues of the answered fields
-    are gone, and so are those that name no field, because validation finds
-    them again when they still hold. Every other issue stays open.
+    are settled. Those that name no field are left out where validation finds
+    them again, and stay open otherwise until every field is answered.
 
     :param columns: field to its column, None for a field without one.
     :param accepted: fields whose column in the plan is right.
     :raises ValueError: if an answer names no field or column, or accepts a
-        field the plan has no mapping for.
+        field for which the plan has no column, or several.
     """
     answers = dict(columns)
     for name in accepted:
         if name in answers:
             raise ValueError(f"two answers for {name}")
-        mapping = saved.plan.get_mapping(name)
-        if mapping is None and name in saved.field_names:
-            raise ValueError(f"the plan has no column for {name}: name one")
-        answers[name] = None if mapping is None else mapping.source_column
+        chosen = {m.source_column for m in saved.plan.mappings if m.field_name == name}
+        if len(chosen) != 1 and name in saved.field_names:
+            many = "several columns" if chosen else "no column"
+            raise ValueError(f"the plan has {many} for {name}: name one")
+        answers[name] = chosen.pop() if chosen else None
     for name, column in answers.items():
         if name not in saved.field_names:
             hint = _did_you_mean(name, saved.field_names)
@@ -111,14 +119,26 @@ def apply_answers(
         for name, column in answers.items()
     }
     kept = {m.field_name: m for m in saved.plan.mappings} | decided
-    return MappingPlan(
-        mappings=[kept[name] for name in saved.field_names if name in kept],
-        issues=[
-            issue
-            for issue in saved.plan.issues
-            if issue.field_name is not None and issue.field_name not in answers
-        ],
+    mappings = [kept[name] for name in saved.field_names if name in kept]
+    issues, settled = [], []
+    for issue in saved.plan.issues:
+        if issue.field_name is None:
+            if issue.kind in CONFLICT_KINDS:
+                settled.append(issue)  # seen, which counts if it is still there
+        elif issue.field_name not in answers:
+            # One for a field that does not exist could never be answered.
+            if issue.field_name in saved.field_names:
+                issues.append(issue)
+        elif issue.kind != "invalid_plan":
+            settled.append(issue)
+    everything = len(mappings) == len(saved.field_names) and all(
+        mapping.confirmed for mapping in mappings
     )
+    (settled if everything else issues).extend(saved.about_the_plan)
+    for issue in saved.plan.settled:
+        if issue not in settled:
+            settled.append(issue)
+    return MappingPlan(mappings=mappings, issues=issues, settled=settled)
 
 
 def confirm(
@@ -140,8 +160,9 @@ def confirm(
     :param accepted: fields whose column in the plan is right.
     :param source_path: where the source file is now, when it was moved.
     :param onboarding_config: the settings of the first run.
-    :raises ValueError: if the file or the schema is not the one the plan was
-        made for, or an answer does not fit; see :func:`apply_answers`.
+    :raises ValueError: if the file, the schema, or the settings are not those
+        the plan was made with, or an answer does not fit; see
+        :func:`apply_answers`.
     """
     text = Path(plan_path).read_text(encoding="utf-8")
     saved = SavedPlan.model_validate_json(text)
@@ -154,6 +175,12 @@ def confirm(
     if [s.field_name for s in iter_field_specs(field_def_enum)] != saved.field_names:
         raise ValueError(
             f"this plan was made for another schema, with the fields {saved.field_names}"
+        )
+    onboarding_config = onboarding_config or OnboardingConfig()
+    if settings_of(onboarding_config) != saved.settings:
+        raise ValueError(
+            "this plan was made with other ranking or validation settings: give "
+            "the configuration of the first run"
         )
     return onboard(
         field_def_enum,

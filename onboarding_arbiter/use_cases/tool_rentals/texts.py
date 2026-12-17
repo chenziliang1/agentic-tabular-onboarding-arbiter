@@ -8,10 +8,11 @@ the workshop did later is also about the machine, and a review of the shop is
 also written by the customer.
 """
 
-#: Per category: its machines, what customers say, what the yard finds.
-MACHINES: dict[str, tuple[list[str], list[str], list[str]]] = {
+#: Per category: its machines and about how many kilograms they weigh, what
+#: customers say, what the yard finds.
+MACHINES: dict[str, tuple[dict[str, int], list[str], list[str]]] = {
     "CUTTING": (
-        ["Floor saw 14 in", "Tile saw 10 in"],
+        {"Floor saw 14 in": 65, "Tile saw 10 in": 32},
         [
             "We cut about {n} feet of old concrete for a drain and after that the blade wandered to the left.",
             "The saw bogged down every time I pushed it, even when I only took half an inch at a time.",
@@ -30,7 +31,7 @@ MACHINES: dict[str, tuple[list[str], list[str], list[str]]] = {
         ],
     ),
     "DRILLING": (
-        ["Rotary hammer 2 in", "Core drill rig"],
+        {"Rotary hammer 2 in": 11, "Core drill rig": 48},
         [
             "It drilled the first {n} holes like butter and then it only spun without hammering.",
             "We anchored a steel post in the garage floor, nothing heavier than that.",
@@ -49,7 +50,7 @@ MACHINES: dict[str, tuple[list[str], list[str], list[str]]] = {
         ],
     ),
     "LIFTING": (
-        ["Scissor lift 19 ft", "Material hoist"],
+        {"Scissor lift 19 ft": 1230, "Material hoist": 160},
         [
             "We painted a gym ceiling with it and went up and down maybe {n} times a day.",
             "On Thursday it would not come down until we pulled the emergency handle.",
@@ -68,7 +69,7 @@ MACHINES: dict[str, tuple[list[str], list[str], list[str]]] = {
         ],
     ),
     "EARTHMOVING": (
-        ["Mini excavator 1.7 t", "Plate compactor"],
+        {"Mini excavator 1.7 t": 1700, "Plate compactor": 90},
         [
             "We dug a trench for a water line, {n} yards long, and the ground was mostly clay.",
             "One track came off on the slope and we put it back on with a pry bar.",
@@ -87,9 +88,9 @@ MACHINES: dict[str, tuple[list[str], list[str], list[str]]] = {
         ],
     ),
     "POWER": (
-        ["Generator 6 kW", "Air compressor 185 cfm"],
+        {"Generator 6 kW": 95, "Air compressor 185 cfm": 980},
         [
-            "It ran our food stand for {n} days and the lights flickered whenever the fridge came on.",
+            "It ran our food stand for {n} hours and the lights flickered whenever the fridge came on.",
             "The thing shut itself off around noon each day, I think it got too hot in the sun.",
             "I filled it with regular gas, the sticker was half gone and I could not read the rest.",
             "It is a lot louder than the one I had last year, the neighbors complained.",
@@ -106,7 +107,7 @@ MACHINES: dict[str, tuple[list[str], list[str], list[str]]] = {
         ],
     ),
     "CLEANING": (
-        ["Pressure washer 4000 psi", "Carpet extractor"],
+        {"Pressure washer 4000 psi": 45, "Carpet extractor": 38},
         [
             "I did the driveway and {n} windows with it and the pressure dropped a little more every hour.",
             "The hose popped off the gun and sprayed half of the garage.",
@@ -148,7 +149,7 @@ CUSTOMER_LINES = [
 YARD_LINES = [
     "Hour meter reads {n} more than at handover.",
     "Serial plate readable, matches the sheet.",
-    "All accessories from the list are there.",
+    "Went through the list of accessories with the customer.",
     "One safety sticker missing, the others readable.",
     "Started on the second try, idles rough.",
     "Came back dirty, hosed off before the check.",

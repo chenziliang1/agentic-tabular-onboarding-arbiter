@@ -189,7 +189,29 @@ def test_either_day_back_fits_every_rule(folder):
             onboarding_config=ONBOARDING_CONFIG,
         )
         assert result.status == "success"
-        assert {issue.kind for issue in result.plan.overruled} <= {"ambiguous"}
+        assert {issue.kind for issue in result.plan.settled} == {"ambiguous"}
+
+
+def test_nothing_tells_the_two_days_back_apart():
+    """Neither the rent nor how long after the pickup they are."""
+    rows = make_data.FILES["06-undecidable-dates.tsv"].rows(3000)
+    due = [(row["due"] - row["pickup"]).days for row in rows]
+    back = [(row["back"] - row["pickup"]).days for row in rows]
+    assert (min(due), max(due)) == (min(back), max(back)) == (0, 20)
+    assert statistics.mean(due) == pytest.approx(statistics.mean(back), abs=0.5)
+    rent = [row["total"] - row["tax"] - row["damage"] for row in rows]
+    for days in (due, back):
+        assert abs(statistics.correlation(days, rent)) < 0.06
+    # In the other files the rent does tell.
+    rows = make_data.FILES["01-clear-names.xlsx"].rows(3000)
+    back = [(row["back"] - row["pickup"]).days for row in rows]
+    assert statistics.correlation(back, [row["rent"] for row in rows]) > 0.5
+
+
+def test_weights_are_those_of_the_machines():
+    for row in make_data.FILES["03-vague-names.csv"].rows(N_ROWS):
+        usual = make_data.MACHINES[row["category"]][0][row["machine"]]
+        assert row["weight"] == pytest.approx(usual, rel=0.16)
 
 
 @each_file

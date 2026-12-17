@@ -77,7 +77,9 @@ class OnboardingResult(BaseModel):
     # fmt: off
     status: Status = Field()  #: See the output contract.
     source_path: str = Field()  #: Path of the source file.
-    read_options: dict[str, str] = Field(default_factory=dict)  #: How onboard was told to read it: file_format, sheet, encoding, separator, as far as given.
+    read_options: dict[str, str] = Field(default_factory=dict)  #: How it was read: file_format, and sheet, encoding, and separator as far as given to onboard.
+    source_sha256: str = Field(default="")  #: What the source file held when it was read, set by onboard.
+    settings: dict[str, T.Any] = Field(default_factory=dict)  #: The ranking and validation settings as JSON, set by onboard.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.
     proposed_plan: MappingPlan | None = Field(default=None)  #: The plan as the last agent answered it, before the gate and plan validation; set by onboard.
     mapped_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, raw strings.

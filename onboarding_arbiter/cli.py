@@ -197,8 +197,8 @@ def build_parser() -> argparse.ArgumentParser:
     one.add_argument(
         "--separator",
         type=parse_separator,
-        help="between the cells of a text file, such as ';' or tab; found from "
-        "the first lines by default",
+        help="between the cells of a text file, such as ';' or tab; by default "
+        "found from the first lines, and a tab in .tsv and .tab files",
     )
 
     answer = commands.add_parser(
@@ -349,19 +349,20 @@ def confirm_command(
         value = getattr(arguments, name)
         if value is not None:
             parts += [f"--{name.replace('_', '-')}", value]
-    asked = [issue.field_name for issue in result.plan.issues if issue.field_name]
-    for name in dict.fromkeys(asked):
-        parts += ["--set", f"{name}=COLUMN"]
-    in_conflict = {
+    open_fields = {issue.field_name for issue in result.plan.issues}
+    in_question = {
         column
         for issue in result.plan.issues
         if issue.field_name is None
         for column in issue.candidates
     }
-    for m in result.plan.mappings:
-        open_ = m.source_column in in_conflict and not m.confirmed
-        if open_ and m.field_name not in asked:
-            parts += ["--accept", m.field_name]
+    open_fields |= {
+        m.field_name for m in result.plan.mappings if m.source_column in in_question
+    }
+    names = [field.field_name for field in result.context.fields]
+    # An issue may be about the plan as a whole: then every field is open.
+    for name in [name for name in names if name in open_fields] or names:
+        parts += ["--set", f"{name}=COLUMN"]
     return shlex.join(parts)
 
 
@@ -380,6 +381,8 @@ def show_result(
     print(f"status: {result.status}")
     for mapping in result.plan.mappings:
         print(f"  {mapping.field_name} <- {mapping.source_column or '(none)'}")
+    for issue in result.plan.settled:
+        print(f"  ! {issue.field_name or 'plan'}: settled by you: {issue.message}")
     for issue in result.plan.issues:
         print(f"  ? {issue.field_name or 'plan'}: {issue.kind}: {issue.message}")
     if result.run_dir is not None:
@@ -387,8 +390,11 @@ def show_result(
     for path in written:
         print(f"wrote: {path}")
     if result.status == "needs_review":
-        print("\nTo decide, name the columns and run:")
+        print("\nTo decide, put the right name for every COLUMN and run:")
         print(f"  {confirm_command(arguments, result, plan_path)}")
+        print(
+            "FIELD= says there is no column, --accept FIELD that the one above is right."
+        )
     return EXIT_CODES[result.status]
 
 

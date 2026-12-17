@@ -210,3 +210,58 @@ class TestWhatTheFileDoesNotSay:
             read_table(excel, encoding="utf-8")
         with pytest.raises(ValueError, match="no sheets"):
             read_table(write(tmp_path / "a.csv", "a,b\n"), sheet="Data")
+
+    def test_only_hidden_sheets_have_data(self, tmp_path):
+        path = self.workbook(tmp_path, Data=[], HiddenOld=self.ROWS)
+        with pytest.raises(ValueError, match=r"only in hidden sheets: \['HiddenOld'\]"):
+            read_table(path)
+        assert read_table(path, sheet="HiddenOld").columns == ["ID", "Qty"]
+
+    def test_a_column_of_hours_worked(self, tmp_path):
+        path = tmp_path / "a.xlsx"
+        with xlsxwriter.Workbook(path) as workbook:
+            sheet = workbook.add_worksheet()
+            sheet.write_row(0, 0, ("id", "worked"))
+            sheet.write(1, 0, "a")
+            sheet.write(1, 1, 1.5, workbook.add_format({"num_format": "[h]:mm"}))
+        assert read_table(path).columns == ["id", "worked"]
+
+    @pytest.mark.parametrize(
+        "text, named",
+        [
+            # Both split every line into two.
+            ("Name;Price, EUR\nA;1,50\nB;2,75\n", "',', ';' split every line"),
+            # Two decimal commas a line: the comma gives even more cells.
+            ("A, b;C, d\n1,5;2,5\n", "',', ';' split every line"),
+            # A line that is too short, and a title above the header.
+            ("id;qty;note\n1;5;x\n2;6\n3;7;y\n", "';' split some lines"),
+            ("id;price\n1;5,5\n2\n3;7,5\n", "';' split some lines"),
+            ("Report\nid;qty\n1;2\n3;4\n", "';' split some lines"),
+        ],
+    )
+    def test_doubtful_separator(self, tmp_path, text, named):
+        path = write(tmp_path / "a.csv", text)
+        with pytest.raises(ValueError, match=named):
+            read_table(path)
+
+    def test_lines_with_too_many_cells(self, tmp_path):
+        path = write(tmp_path / "a.csv", "a;b\n1;2;3\n")
+        with pytest.raises(ValueError, match="more cells than the first one"):
+            read_table(path, separator=";")
+
+    def test_a_short_line_among_commas(self, tmp_path):
+        path = write(tmp_path / "a.csv", "a,b\n1,2\n3\n")
+        assert read_table(path).df["b"].to_list()[0] == "2"
+
+    @pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be"])
+    def test_utf_16_that_does_not_say_so(self, tmp_path, encoding):
+        path = tmp_path / "a.csv"
+        path.write_bytes("id,name\n1,Bob\n".encode(encoding))
+        with pytest.raises(ValueError, match="looks like UTF-16"):
+            read_table(path)
+        assert read_table(path, encoding=encoding).df["name"].to_list() == ["Bob"]
+
+    def test_utf_32(self, tmp_path):
+        path = tmp_path / "a.csv"
+        path.write_bytes("id,name\n1,Bob\n".encode("utf-32"))
+        assert read_table(path).df["name"].to_list() == ["Bob"]

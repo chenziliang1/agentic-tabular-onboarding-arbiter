@@ -4,7 +4,8 @@ with no type inference. The first row is always the header; blank header cells
 are named ``column_<position>`` and repeated names get ``__2``, ``__3``.
 
 A date cell of an Excel file has no written form of its own. It is read as
-``2026-10-05 00:00:00``, which every date field accepts.
+``2026-10-05 00:00:00``, which every date field accepts. A number cell is read
+with a decimal point, and a cell that shows an error, such as ``#N/A``, is empty.
 
 What cannot be told from the file for sure, such as which of two filled sheets
 is meant, is an error that names the choices, never a guess.
@@ -42,6 +43,9 @@ _BOMS = {
     codecs.BOM_UTF8: "utf-8-sig",
     codecs.BOM_UTF16_LE: "utf-16",
     codecs.BOM_UTF16_BE: "utf-16",
+    # After UTF-16, whose mark is the beginning of this one.
+    codecs.BOM_UTF32_LE: "utf-32",
+    codecs.BOM_UTF32_BE: "utf-32",
 }
 
 #: A supported source file format. "csv" is any text file with quotes.
@@ -107,17 +111,24 @@ def _find_sheet(path: Path, sheet: str | None) -> str:
         if sheet not in names:
             raise ValueError(f"{path.name!r} has no sheet {sheet!r}, only {names}")
         return sheet
-    filled = []
+    filled, hidden = [], []
     for name in names:
-        loaded = workbook.load_sheet(name, header_row=None)
-        if loaded.visible == "visible" and loaded.total_height:
-            filled.append(name)
-    if len(filled) > 1:
+        loaded = workbook.load_sheet(name, header_row=None, dtypes="string")
+        if loaded.total_height:
+            (filled if loaded.visible == "visible" else hidden).append(name)
+    if len(filled) == 1:
+        return filled[0]
+    if filled or hidden:
+        what = (
+            f"{len(filled)} sheets with data"
+            if filled
+            else "data only in hidden sheets"
+        )
         raise ValueError(
-            f"{path.name!r} has {len(filled)} sheets with data: {filled}; "
+            f"{path.name!r} has {what}: {filled or hidden}; "
             "name the one to read with sheet"
         )
-    return filled[0] if filled else names[0]
+    return names[0]
 
 
 def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
@@ -147,6 +158,16 @@ def _decode(path: Path, encoding: str | None) -> str:
         for bom, name in _BOMS.items():
             if data.startswith(bom):
                 encoding = name
+        head = data[:64]
+        if (
+            encoding == "utf-8"
+            and len(head) > 3
+            and not (any(head[::2]) and any(head[1::2]))
+        ):
+            raise ValueError(
+                f"{path.name!r} looks like UTF-16 that does not say so; name its "
+                "encoding: utf-16-le or utf-16-be"
+            )
     try:
         return data.decode(encoding)
     except LookupError as e:
@@ -162,25 +183,53 @@ def _decode(path: Path, encoding: str | None) -> str:
         ) from e
 
 
-def _find_separator(text: str) -> str:
+def _widths(text: str, separator: str) -> list[int]:
+    """Cells per line of the first lines that are not empty."""
+    rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
+    widths: list[int] = []
+    try:
+        for row, _ in zip(rows, range(SEPARATOR_LINES), strict=False):
+            if row:
+                widths.append(len(row))
+    except csv.Error:
+        widths.append(0)  # a cell too long for this reader: not even
+    return widths
+
+
+def _find_separator(text: str, filename: str) -> str:
     """
-    The separator that splits the first lines into equally many cells, at least
-    two; the one that gives most cells when several do, and a comma when none
-    does.
+    The one separator that splits the first lines into equally many cells. A
+    comma when none splits the header, as in a file of one column.
+
+    :raises ValueError: if several split them evenly, or if one splits the
+        header, or most other lines, but not all evenly.
     """
-    best, most = ",", 1
+    even, uneven = [], []
     for separator in SEPARATORS:
-        rows = csv.reader(io.StringIO(text, newline=""), delimiter=separator)
-        widths = set()
-        try:
-            for row, _ in zip(rows, range(SEPARATOR_LINES), strict=False):
-                if row:
-                    widths.add(len(row))
-        except csv.Error:
+        widths = _widths(text, separator)
+        if not widths or max(widths) < 2:
             continue
-        if len(widths) == 1 and max(widths) > most:
-            best, most = separator, max(widths)
-    return best
+        if min(widths) == max(widths):
+            even.append(separator)
+            continue
+        # Lines that agree on more than one cell: the table under a title.
+        usual = max(set(widths[1:]), key=widths[1:].count, default=1)
+        if widths[0] > 1 or (usual > 1 and widths[1:].count(usual) > len(widths) / 2):
+            uneven.append(separator)
+    if len(even) == 1:
+        return even[0]
+    if even or uneven not in ([], [","]):
+        what = (
+            "split every line evenly"
+            if even
+            else "split some lines, none of them all evenly"
+        )
+        raise ValueError(
+            f"cannot tell what separates the cells of {filename!r}: "
+            f"{', '.join(map(repr, even or uneven))} {what}. Name the separator, and "
+            "see that the first line is the header"
+        )
+    return ","
 
 
 def _read_text(
@@ -188,17 +237,24 @@ def _read_text(
 ) -> pl.DataFrame:
     text = _decode(path, encoding)
     if separator is None:
-        separator = "\t" if file_format == "tsv" else _find_separator(text)
+        separator = "\t" if file_format == "tsv" else _find_separator(text, path.name)
     quote_char = None if file_format == "tsv" else '"'
-    return pl.read_csv(
-        io.BytesIO(text.encode()),
-        has_header=False,
-        separator=separator,
-        quote_char=quote_char,
-        infer_schema=False,
-        empty_string_is_null=False,
-        raise_if_empty=False,
-    )
+    try:
+        return pl.read_csv(
+            io.BytesIO(text.encode()),
+            has_header=False,
+            separator=separator,
+            quote_char=quote_char,
+            infer_schema=False,
+            empty_string_is_null=False,
+            raise_if_empty=False,
+        )
+    except pl.exceptions.ComputeError as e:
+        raise ValueError(
+            f"{path.name!r} cannot be read with the separator {separator!r}: a line "
+            "has more cells than the first one, or a quote is never closed. Name the "
+            "separator if it is another one, and see that the first line is the header"
+        ) from e
 
 
 # The end of a value that clip_value has cut.
@@ -266,8 +322,8 @@ def read_table(
     :param sheet: the Excel sheet; needed only when several have data.
     :param encoding: of a text file, such as "gb18030"; needed only when it is
         neither UTF-8 nor says so in its first bytes.
-    :param separator: between the cells of a text file; found from the first
-        lines when None.
+    :param separator: between the cells of a text file. When None it is a tab
+        in a .tsv or .tab file, and found from the first lines in any other.
     :raises ValueError: if the format is unknown, the file has no header row,
         or one of the choices above is needed or does not fit the file.
     """

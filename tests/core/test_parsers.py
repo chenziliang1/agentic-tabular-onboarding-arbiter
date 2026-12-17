@@ -540,3 +540,29 @@ class TestDatesFromExcelAndDatabases:
         assert_ok(parser.parse("05.10.2026 14:30"), value)
         assert_failed(parser.parse("2026-10-05"))
         assert_failed(parser.parse("2026-10-05 25:00:00"))
+
+
+@pytest.mark.parametrize(
+    "parser, text",
+    [
+        # Excel writes these for a date cell that holds no date.
+        (DateParser(formats=("%m/%d/%Y",)), "1899-12-31 00:00:00"),
+        (DatetimeParser(formats=("%m/%d/%Y %H:%M",)), "1899-12-31 09:30:00"),
+        # Nobody writes 123 like this.
+        (FloatParser(), "0,123"),
+        (FloatParser(decimal_comma=True), "0.123"),
+        (FloatParser(decimal_comma=True, units={"kg": 1}), "0.250 kg"),
+        (IntParser(allow_thousands_sep=True), "0,123"),
+        # The point belongs to the symbol.
+        (FloatParser(currency_symbols=("Rs",)), "Rs.500"),
+    ],
+)
+def test_no_number_or_date_is_better_than_a_wrong_one(parser, text):
+    assert_failed(parser.parse(text))
+
+
+def test_the_longest_currency_symbol_wins():
+    parser = FloatParser(currency_symbols=("Rs", "Rs."))
+    assert_ok(parser.parse("Rs.500"), 500.0)
+    assert_ok(parser.parse("Rs 500"), 500.0)
+    assert_ok(FloatParser(currency_symbols=("$",)).parse("$.50"), 0.5)

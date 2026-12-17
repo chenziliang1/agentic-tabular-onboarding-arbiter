@@ -3,6 +3,7 @@ import pytest
 from onboarding_arbiter.api import (
     MappingIssue,
     OnboardingConfig,
+    SavedPlan,
     ValidationConfig,
     confirm,
     fixed_plan_step,
@@ -67,10 +68,11 @@ def test_a_tie_is_decided(saved):
     chosen = result.plan.get_mapping("order_date")
     assert chosen.confirmed and chosen.confidence == 1.0
     assert not result.plan.get_mapping("ship_date").confirmed
-    (doubt,) = result.plan.overruled
+    (doubt,) = result.plan.settled
     assert (doubt.field_name, doubt.kind) == ("order_date", "ambiguous")
     report = render_report(result)
-    assert "## What you decided against" in report
+    assert "## Settled by a person" in report
+    assert "A person chose `Date 1`." in report
     assert "| decided |" in report
 
 
@@ -90,7 +92,7 @@ def test_a_decision_may_contradict_what_others_were_given(saved, tmp_path):
     path = save_plan(result, tmp_path / "second.plan.json")
     result = again(path, accepted=["ship_date"])
     assert result.status == "success"
-    assert {i.kind for i in result.plan.overruled} == {"ambiguous", "order_conflict"}
+    assert {i.kind for i in result.plan.settled} == {"ambiguous", "order_conflict"}
 
 
 def test_other_questions_stay_open(saved):
@@ -175,10 +177,108 @@ def test_the_file_is_read_the_same_way(tmp_path):
         encoding="gb18030",
         separator="\t",
     )
-    assert result.read_options == {"encoding": "gb18030", "separator": "\t"}
+    assert result.read_options == {
+        "file_format": "csv",
+        "encoding": "gb18030",
+        "separator": "\t",
+    }
     path = save_plan(result, tmp_path / "x.plan.json")
     result = again(path, {"order_date": "Date 1"})
     assert result.typed_df.height == table.n_rows
+
+
+def test_answers_that_break_a_rule_are_a_new_question(saved):
+    """Two dates mixed up in the answers are shown before they are loaded."""
+    _, path = saved(**PLAN)
+    answers = {"order_date": "Sent", "ship_date": "Date 1"}
+    result = again(path, answers)
+    (issue,) = result.plan.issues
+    assert issue.kind == "order_conflict"
+    path = save_plan(result, path.with_name("second.plan.json"))
+    result = again(path, accepted=["order_date", "ship_date"])
+    assert result.status == "success"
+    assert "order_conflict" in {i.kind for i in result.plan.settled}
+
+
+def test_doubts_of_an_agent_are_kept(saved):
+    doubt = MappingIssue(field_name="quantity", kind="other", message="In boxes?")
+    _, path = saved(issues=[doubt], **PLAN)
+    result = again(path, accepted=["order_date", "quantity"])
+    assert result.status == "success"
+    assert "In boxes?" in {i.message for i in result.plan.settled}
+    assert "In boxes?" in render_report(result)
+
+
+def test_low_confidence_is_kept(saved):
+    path = saved(**PLAN)[1]
+    data = SavedPlan.model_validate_json(path.read_text())
+    plan = data.plan.model_copy(update={"issues": []})
+    plan.get_mapping("quantity").confidence = 0.3
+    result = onboard(
+        FIELDS,
+        data.source_path,
+        mapping_step=fixed_plan_step(plan),
+        onboarding_config=CONFIG,
+    )
+    save_plan(result, path)
+    result = again(path, accepted=["order_date", "quantity"])
+    assert result.status == "success"
+    assert any("confidence 0.30" in i.message for i in result.plan.settled)
+
+
+def test_a_question_about_the_whole_plan_needs_every_field(saved):
+    question = MappingIssue(field_name=None, kind="other", message="Two companies?")
+    _, path = saved(issues=[question], **PLAN)
+    result = again(path, accepted=["order_date"])
+    assert [i.message for i in result.plan.issues] == ["Two companies?"]
+    save_plan(result, path)
+    result = again(path, accepted=list(PLAN))
+    assert result.status == "success"
+    assert "Two companies?" in {i.message for i in result.plan.settled}
+
+
+def test_an_issue_of_an_unknown_field_is_no_dead_end(saved):
+    issue = MappingIssue(field_name="order_dat", kind="other", message="m")
+    _, path = saved(issues=[issue], **PLAN)
+    assert again(path, accepted=["order_date"]).status == "success"
+
+
+def test_accepting_one_of_two_columns(saved):
+    result, path = saved(**PLAN)
+    data = SavedPlan.model_validate_json(path.read_text())
+    data.plan.mappings.append(mapping("order_date", "Date 2"))
+    path.write_text(data.model_dump_json())
+    with pytest.raises(ValueError, match="several columns for order_date"):
+        again(path, accepted=["order_date"])
+
+
+def test_other_settings_could_hide_a_question(saved):
+    _, path = saved(**PLAN)
+    with pytest.raises(ValueError, match="other ranking or validation settings"):
+        again(path, {"order_date": "Date 1"}, onboarding_config=None)
+
+
+def test_a_file_changed_during_the_run(tmp_path):
+    """The plan is about what was read, not about what is there when it is saved."""
+    source = tmp_path / "orders.tsv"
+    source.write_text(ROWS)
+
+    def step(session, context):
+        source.write_text(ROWS.replace("A1", "B1"))
+        return plan_of(**PLAN)
+
+    result = onboard(FIELDS, source, mapping_step=step, onboarding_config=CONFIG)
+    path = save_plan(result, tmp_path / "x.plan.json")
+    with pytest.raises(ValueError, match="changed since"):
+        again(path, {"order_date": "Date 1"})
+
+
+def test_a_renamed_copy_is_read_as_the_first_time(saved, tmp_path):
+    """A quote means nothing in a .tsv file, and much in a .txt file."""
+    _, path = saved(ROWS.replace("\tQty", '\t"Qty'), **{**PLAN, "quantity": '"Qty'})
+    copy = (tmp_path / "orders.tsv").rename(tmp_path / "orders.bak")
+    result = again(path, {"order_date": "Date 1"}, source_path=copy)
+    assert result.status == "success"
 
 
 def test_an_agent_cannot_confirm():

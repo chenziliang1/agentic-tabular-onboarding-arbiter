@@ -15,7 +15,7 @@
 
 LLM 只判断 "哪个字段来自哪一列", 不碰单元格. 拿不准就停下来问人.
 
-在现有的 20 个样例文件上, 单 Agent 已经全对, 仲裁没有让结果更准, 费用却是 3 倍; 它确定多给的是每个字段一份可以复查的书面分析. 数据和取舍见 [实测](docs/04-evaluation.md).
+在前三个样例的 20 个文件上, 单 Agent 已经全对, 仲裁没有让结果更准, 费用却是 3 倍; 它确定多给的是每个字段一份可以复查的书面分析. 数据和取舍见 [实测](docs/04-evaluation.md).
 
 ## 安装
 
@@ -52,16 +52,16 @@ python3 -m venv .venv
 | `--schema`, `--config` | 用自己的 schema 和设置代替样例, 写成 `包.模块:名字`. 只给 `--schema` 时用框架默认设置 |
 | `--runs-dir` | 运行文件夹放在哪里, 默认 `runs/` |
 | `--sheet` | Excel 工作表的名字. 只有一张可见的表有数据时不用给 |
-| `--encoding`, `--separator` | 文本文件的编码 (例如 `gb18030`) 和分隔符 (例如 `';'`, `tab`). UTF-8 和常见分隔符会自动识别 |
+| `--encoding`, `--separator` | 文本文件的编码 (例如 `gb18030`) 和分隔符 (例如 `';'`, `tab`). UTF-8 自动识别. 分隔符: `.tsv`, `.tab` 按制表符读, 其他文件看前几行识别 |
 
-能读 `.csv`, `.txt`, `.tsv`, `.tab`, `.xlsx`, `.xlsm`, `.xls`. 拿不准该怎么读时, 例如两张工作表都有数据, 会报错并列出选项, 不会猜. 第一行必须是表头.
+能读 `.csv`, `.txt`, `.tsv`, `.tab`, `.xlsx`, `.xlsm`, `.xls`. 拿不准该怎么读时, 例如两张工作表都有数据, 或者分号和逗号都说得通, 会报错并列出选项, 不会猜. 第一行必须是表头. Excel 里显示错误的单元格 (`#N/A`, `#REF!`) 读成空. 不支持 JSON 和 Parquet.
 
 ### 人决定之后接着跑
 
-拿不准时 (状态 `needs_review`), 报告里写明每个问题和数据里的证据, 命令行会打印一条待填的命令. 把 `COLUMN` 换成列名再运行, 就从上次的方案接着跑, 不再调用模型:
+拿不准时 (状态 `needs_review`), 报告里写明每个问题和数据里的证据, 命令行会打印一条待填的命令. 把每个 `COLUMN` 换成列名再运行, 就从上次的方案接着跑, 不再调用模型:
 
 ```bash
-.venv/bin/python -m onboarding_arbiter confirm runs/<运行>/04-ambiguous-<时间>.plan.json --set "order_date=Date 1"
+.venv/bin/python -m onboarding_arbiter confirm runs/<运行>/04-ambiguous-onboarded-<时间>.plan.json --set "order_date=Date 1"
 ```
 
 | 选项 | 说明 |
@@ -69,7 +69,7 @@ python3 -m venv .venv
 | `--set 字段=列名` | 这个字段来自这一列. `--set 字段=` 表示文件里没有 |
 | `--accept 字段` | 方案里已有的那一列是对的 |
 
-人可以推翻代码的怀疑: 两列分不清, 坏值太多, 有的行违反字段之间的关系 (涉及的字段都要确认过). 推翻了什么会写进报告. 主键重复, 必填字段没有列, 一列给了两个字段, 这些怎么回答都不会载入. 源文件改过之后, 旧方案不能再用.
+人可以打消怀疑: 两列分不清, 坏值太多, 有的行违反字段之间的关系. 打消了哪些会打印出来, 也写进报告. 回答本身违反了某个关系时 (例如把两个日期填反了), 会再问一次, 看过之后仍然 `--accept` 才载入. 主键重复, 必填字段没有列, 一列给了两个字段, 这些怎么回答都不会载入. 源文件或设置改过之后, 旧方案不能再用.
 
 退出码: 0 已载入, 3 需要人决定, 1 数据未通过, 4 运行出错没有结果 (加 `--debug` 看堆栈).
 
@@ -82,6 +82,13 @@ python3 -m venv .venv
 | `distributor_sales` | 普通: 列名改写, 脏数据, 分不清的两个日期 |
 | `shipment_ledger` | 多个字段抢同一列: 三个日期和三个金额, 只能靠列与列的关系分辨 |
 | `repair_requests` | 8 个必填字段里有 2 个是手写长文本. 文件里还混着几列不该选的手写内容 (怎么进门, 租客评价, 调度备注), 只有读了才分得清. 另有一张 49 列的宽表 |
+| `tool_rentals` | 接近真实任务的规模: 22 个字段 (8 个必填, 其中 2 个长文本), 6 个文件, 每个 30 到 80 列, 6000 行. 列名有清楚的, 缩写的, 含糊的, 还有名不副实的; 也有缺列, 坏值, 和无法分辨的两个日期. 还没有用模型测过 |
+
+`tool_rentals` 的文件共 90 MB, 不放在仓库里, 要先生成. `--use-case all` 不包括它:
+
+```bash
+.venv/bin/python -m onboarding_arbiter.use_cases.tool_rentals.make_data
+```
 
 用标准答案打分, 比较不同的做法:
 
@@ -130,7 +137,7 @@ FieldSpec(
 | --- | --- |
 | `currency_symbols=("$", "EUR")` | `EUR 5` 是 5 |
 | `allow_parentheses=True` | `(500)` 是 -500 |
-| `decimal_comma=True` | `1.234,56` 是 1234.56. 打开后 `1,234.56` 不再能读 |
+| `decimal_comma=True` | `1.234,56` 是 1234.56. 打开后 `1,234.56` 不再能读. 只用于文本文件: Excel 的数字单元格一律是小数点, 这样的 schema 读 Excel 会报错 |
 | `units={"K": 1000, "M": 1000000}` | `1.2K` 是 1200. 重量, 时长等单位也这样换算 |
 | `allow_percent=True` | `12.5%` 是 0.125 |
 
@@ -185,6 +192,7 @@ runs/<时间>-<文件名>-<随机后缀>/
 ├── groups/<组>/        notes/*.md  tool_calls.jsonl  run.json    (一起研究的字段, 过程记在这里)
 ├── arbitration/        briefing.md  decision.json  decision.md  tool_calls.jsonl  run.json  final_plan.json
 ├── context/            schema.md  mapping_context.json
+├── <文件名>-onboarded-<时间>    .report.md (报告)  .plan.json (给 confirm 用)  .tsv (结果, 载入后才有)
 └── manifest.json
 ```
 

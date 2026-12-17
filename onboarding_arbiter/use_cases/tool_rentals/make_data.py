@@ -71,11 +71,12 @@ def _machines(dice: Dice, count: int) -> list[Row]:
     machines = []
     for index in range(count):
         category = dice.pick(list(MACHINES))
-        weight = dice.number(90, 9000) / 10
+        machine = dice.pick(list(MACHINES[category][0]))
+        weight = round(MACHINES[category][0][machine] * dice.number(85, 115) / 100, 1)
         machines.append(
             {
                 "category": category,
-                "machine": dice.pick(MACHINES[category][0]),
+                "machine": machine,
                 "model": f"{category[0]}X-{dice.number(100, 130)}",
                 "serial": f"{dice.number(10, 99)}K{dice.number(100000, 999999)}",
                 "tag": f"A{3000 + index}",
@@ -108,12 +109,17 @@ def _customers(dice: Dice, count: int) -> list[Row]:
 
 
 def _rentals(
-    name: str, n_rows: int, sentences: dict[str, tuple[int, int]]
+    name: str,
+    n_rows: int,
+    sentences: dict[str, tuple[int, int]],
+    two_days_back: bool = False,
 ) -> list[Row]:
     """
     Rentals with everything any of the files shows.
 
     :param name: the seed.
+    :param two_days_back: make the day agreed on and the day of return alike in
+        every way: drawn the same, and with a rent that depends on neither.
     """
     dice = Dice(name)
     sentences = {**SENTENCES, **sentences}
@@ -126,10 +132,17 @@ def _rentals(
         booked = pickup - _days(dice.number(0, 30))
         due = pickup + _days(dice.number(0, 20))
         back = max(pickup, due + _days(dice.pick([0, 0, 0, -3, -2, -1, 1, 2, 3, 5])))
+        if two_days_back:
+            # The same day in four of ten, else any two in any order.
+            back = (
+                due if dice.number(1, 10) <= 4 else pickup + _days(dice.number(0, 20))
+            )
         invoiced = back + _days(dice.number(0, 9))
         days = (back - pickup).days + 1
         store = dice.pick(STORES)
         rent = round(machine["rate"] * days, 2)
+        if two_days_back:
+            rent = dice.number(40_00, 900_00) / 100
         fuel = dice.pick([0.0, 0.0, dice.number(400, 6000) / 100])
         delivery = dice.pick([0.0, 0.0, 45.0, 65.0, 90.0])
         damaged = dice.number(1, 4) == 1
@@ -552,8 +565,8 @@ def _missing_and_bad() -> dict[str, Column]:
 
 
 def _undecidable_dates() -> dict[str, Column]:
-    # No days, no rent, and no invoice date: those would tell which of the two
-    # days back is the agreed one.
+    # No days, no rate, and no invoice date: those would tell which of the two
+    # days back is the agreed one. Nor do the amounts; see two_days_back.
     return {
         "Contract No": _number("id", "C"),
         "Pickup Store": _get("store"),
@@ -597,10 +610,11 @@ class SampleFile(T.NamedTuple):
     seed: str
     # Which text is the longest differs, or length alone would tell them apart.
     sentences: dict[str, tuple[int, int]] = {}
+    two_days_back: bool = False
 
     def rows(self, n_rows: int = N_ROWS) -> list[Row]:
         """The rentals in it, which are the truth about its columns."""
-        return _rentals(self.seed, n_rows, self.sentences)
+        return _rentals(self.seed, n_rows, self.sentences, self.two_days_back)
 
 
 #: Every sample file by its name.
@@ -618,7 +632,9 @@ FILES: dict[str, SampleFile] = {
         sentences={"condition": (0, 3), "statement": (1, 4), "workshop": (12, 14)},
     ),
     "05-missing-and-bad.tsv": SampleFile(_missing_and_bad, "missing"),
-    "06-undecidable-dates.tsv": SampleFile(_undecidable_dates, "undecidable"),
+    "06-undecidable-dates.tsv": SampleFile(
+        _undecidable_dates, "undecidable", two_days_back=True
+    ),
 }
 
 

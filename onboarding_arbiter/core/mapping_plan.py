@@ -58,7 +58,7 @@ class ColumnMapping(BaseModel):
     source_column: str | None = Field()  #: The source column; None means an optional field has no column.
     confidence: float = Field(ge=0.0, le=1.0)  #: How sure the mapping step is; below the review threshold, validation turns it into an issue.
     rationale: str = Field()  #: The evidence behind the choice: name tier, parse rate, sample values.
-    confirmed: bool = Field(default=False)  #: A person chose it, so doubts of the code about it are overruled. Never set for an agent's answer.
+    confirmed: bool = Field(default=False)  #: A person chose it, which settles doubts about it. Never set for an agent's answer.
     # fmt: on
 
 
@@ -89,7 +89,7 @@ class MappingPlan(BaseModel):
     # fmt: off
     mappings: list[ColumnMapping] = Field(default_factory=list)  #: Decided mappings, kept even when there are issues.
     issues: list[MappingIssue] = Field(default_factory=list)  #: Open issues; empty means the plan can be executed.
-    overruled: list[MappingIssue] = Field(default_factory=list)  #: Doubts of the code that a person decided against; they stop nothing.
+    settled: list[MappingIssue] = Field(default_factory=list)  #: Doubts of the code or an agent that a person's decision settled; they stop nothing.
     # fmt: on
 
     @property
