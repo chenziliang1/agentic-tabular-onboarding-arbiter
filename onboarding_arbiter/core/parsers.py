@@ -101,6 +101,15 @@ def _reads_iso(formats: tuple[str, ...]) -> bool:
     return not any(fmt.startswith("%Y-%d") for fmt in formats)
 
 
+#: A date that reads the same way however day and month are ordered.
+_EXAMPLE_DATE = datetime.datetime(2026, 10, 25, 14, 30)
+
+
+def _example_dates(formats: tuple[str, ...]) -> str:
+    examples = [_EXAMPLE_DATE.strftime(fmt) for fmt in formats]
+    return " or ".join(dict.fromkeys(examples))
+
+
 class ParseResult(BaseModel):
     """
     The outcome of parsing one raw cell. Parsers never raise; they return this.
@@ -176,6 +185,12 @@ class BaseParser(BaseModel):
         """
         raise NotImplementedError
 
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        return self.describe()
+
     def dtype(self) -> pl.DataType:
         """
         The polars type of this field in the Typed Table.
@@ -228,6 +243,14 @@ class StrParser(BaseParser):
             return "text"
         return f"text matching the regex {self.regex!r}"
 
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        if self.regex is None:
+            return "text"
+        return f"text of the form {self.regex}"
+
     def dtype(self) -> pl.DataType:
         """
         Always ``pl.String``.
@@ -265,6 +288,12 @@ class IntParser(BaseParser):
         if self.allow_thousands_sep:
             return "whole number, thousands separators allowed (1,200)"
         return "whole number"
+
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        return "a whole number, such as 1200"
 
     def dtype(self) -> pl.DataType:
         """
@@ -404,6 +433,22 @@ class FloatParser(BaseParser):
             parts.append(f"units allowed ({units}; without one it counts as {plain})")
         return ", ".join(parts)
 
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        example = "1234,50" if self.decimal_comma else "1234.50"
+        text = f"a number, such as {example}"
+        if self.currency_symbols and "currency_symbols" in self.model_fields_set:
+            text += f", in {' or '.join(self.currency_symbols)}"
+        own = [unit for unit, worth in self.units.items() if worth == 1]
+        others = [unit for unit, worth in self.units.items() if worth != 1]
+        if own:
+            text += f", in {own[0]}"
+        if others:
+            text += f"; with the unit behind it when it is in {' or '.join(others)}"
+        return text
+
     def dtype(self) -> pl.DataType:
         """
         Always ``pl.Float64``.
@@ -452,6 +497,12 @@ class BoolParser(BaseParser):
         true_text = ", ".join(self.true_tokens)
         false_text = ", ".join(self.false_tokens)
         return f"boolean, true: {true_text}; false: {false_text}"
+
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        return f"{self.true_tokens[0]} or {self.false_tokens[0]}"
 
     def dtype(self) -> pl.DataType:
         """
@@ -512,6 +563,12 @@ class DateParser(BaseParser):
         if "%Y-%m-%d" not in self.formats and _reads_iso(self.formats):
             text = f"{text}, then 2026-10-05"
         return text
+
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        return f"a date, such as {_example_dates(self.formats)}"
 
     def dtype(self) -> pl.DataType:
         """
@@ -596,6 +653,13 @@ class DatetimeParser(BaseParser):
         if self.timezone is not None:
             text = f"{text}; timezone {self.timezone}"
         return text
+
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        text = f"a date with its time, such as {_example_dates(self.formats)}"
+        return text if self.timezone is None else f"{text}, in {self.timezone} time"
 
     def dtype(self) -> pl.DataType:
         """
@@ -688,6 +752,12 @@ class EnumParser(BaseParser):
         """
         values = ", ".join(self.values)
         return f"one of: {values}; common spellings and phrases are mapped to these"
+
+    def in_words(self) -> str:
+        """
+        How to write a value, for the people who fill in the file.
+        """
+        return f"one of {', '.join(self.values)}"
 
     def dtype(self) -> pl.DataType:
         """

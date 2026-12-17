@@ -1,0 +1,115 @@
+{#-
+Note for the people who sent a file; see sender_note.py.
+
+Variables: source_name, status, note (SenderNote), errors (messages of a failed
+run), n_loaded, n_rejected, rejected_name (file with the rejected rows, or None).
+Filters: those of the onboarding report. Everything from the file or an agent
+must go through plain, prose, or code.
+-#}
+{%- macro about(field, optional=true) -%}
+{% if field.description %}
+- What it is: {{ field.description | prose }}
+{% endif %}
+{% if field.how %}
+- How to write it: {{ field.how | prose }}
+{% endif %}
+{% if field.examples %}
+- Examples: {{ field.examples | map("code") | join(", ") }}
+{% endif %}
+{% if field.description %}
+- Required: {{ "yes" if field.required else "no" }}
+{% endif %}
+{%- endmacro -%}
+
+{%- macro rows(item) -%}
+{% if item.row_nos %}
+- Rows: {{ item.row_nos | join(", ") }}{% if item.n_rows > item.row_nos | length %} and {{ item.n_rows - item.row_nos | length }} more{% endif %}
+
+{% endif %}
+{% if item.examples %}
+- Values found: {{ item.examples | map("code") | join(", ") }}
+{% endif %}
+{%- endmacro -%}
+
+{%- macro heading(item) -%}
+### {{ (item.field.label | plain) if item.field else (item.columns | map("code") | join(", ")) }}{% if item.field and item.columns | length == 1 %}, column {{ item.columns[0] | code }}{% endif %}
+{%- endmacro -%}
+
+# About your file {{ source_name | code }}
+
+{% if status == "rejected" %}
+We cannot use this file, because information that we need is missing. Please add it and send the file again.
+{% elif status == "needs_review" %}
+We have not loaded this file yet. Please look at the points below.
+{% elif status == "failed" %}
+We could not load this file.{% for error in errors %} {{ error | prose }}.{% endfor %}
+
+{% else %}
+We loaded {{ n_loaded }} of {{ n_loaded + n_rejected }} rows. Please look at the points below.
+{% endif %}
+
+Row 1 is the first row below the header.
+
+{% if note.missing %}
+## What is missing
+
+{% for item in note.missing %}
+{{ heading(item) }}
+
+{% if item.columns | length == 1 %}
+The column is there, but it is empty.
+
+{% endif %}
+{{ about(item.field) if item.field }}
+
+{% endfor %}
+{% endif %}
+{% if note.questions %}
+## What we need to know
+
+{% for item in note.questions %}
+{{ heading(item) }}
+
+{% if item.columns | length > 1 %}
+Which of these columns holds it: {{ item.columns | map("code") | join(", ") }}? If none of them does, please say so.
+{% elif item.columns %}
+Does this column hold it? If not, please tell us which one does, or that the file does not have it.
+{% else %}
+Which column holds it? If none does, please say so.
+{% endif %}
+
+{{ about(item.field) if item.field }}
+
+{% endfor %}
+{% endif %}
+{% if note["values"] %}
+## What has to be corrected
+
+{% for item in note["values"] %}
+{{ heading(item) }}
+
+{{ item.problem | prose | capitalize_first }}.{% if item.advice %} {{ item.advice | prose | capitalize_first }}{% endif %}
+
+
+{{ rows(item) }}
+{{ about(item.field) if item.field }}
+
+{% endfor %}
+{% endif %}
+{% if note.rows %}
+## Rows and values we could not use
+
+{% if rejected_name and n_rejected %}
+All {{ n_rejected }} rows that were not loaded are in {{ rejected_name | code }}, each with the reason in its last column.
+
+{% endif %}
+{% for item in note.rows %}
+{{ heading(item) }}
+
+{{ item.problem | prose | capitalize_first }}.
+
+{{ rows(item) }}
+{{ about(item.field) if item.field }}
+
+{% endfor %}
+{% endif %}

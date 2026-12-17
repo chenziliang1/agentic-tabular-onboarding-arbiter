@@ -319,6 +319,7 @@ def onboard(
         )
         result = needs_review_result(raw_table, plan)
     result.read_options = read_options
+    result.fields = list(iter_field_specs(field_def_enum))
     result.source_sha256 = source_sha256
     result.settings = settings_of(onboarding_config)
     result.context = context

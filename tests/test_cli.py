@@ -256,6 +256,12 @@ def test_confirm(monkeypatch, tmp_path, capsys):
     assert "order_date <- Date 1" in out
     assert "To decide" not in out
     assert len(list(tmp_path.glob("*.plan.json"))) == 2
+    # Without a required column there is nothing left to ask, only to send back.
+    assert cli.main([*command[3:-1], "order_date="]) == 1
+    out = capsys.readouterr().out
+    assert "cannot be loaded without order_date" in out
+    assert "for-sender.md" in out
+    assert "To decide" not in out
 
 
 @pytest.mark.parametrize(

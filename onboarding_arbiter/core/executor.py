@@ -36,7 +36,8 @@ FindingKind = T.Literal[
     "parse_failure", "null_value", "duplicate_value", "duplicate_column_name", "other"
 ]
 #: Final status of an onboarding run.
-Status = T.Literal["success", "partial", "needs_review", "failed"]
+#: rejected: a person confirmed that a required field is missing.
+Status = T.Literal["success", "partial", "needs_review", "rejected", "failed"]
 
 _SEVERITY: dict[Policy, Severity] = {
     Policy.ERROR: "error",
@@ -81,6 +82,7 @@ class OnboardingResult(BaseModel):
     read_options: dict[str, str] = Field(default_factory=dict)  #: How it was read: file_format, and sheet, encoding, and separator as far as given to onboard.
     source_sha256: str = Field(default="")  #: What the source file held when it was read, set by onboard.
     settings: dict[str, T.Any] = Field(default_factory=dict)  #: The ranking and validation settings as JSON, set by onboard.
+    fields: list[FieldSpec] = Field(default_factory=list)  #: The fields of the target schema, set by onboard.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.
     proposed_plan: MappingPlan | None = Field(default=None)  #: The plan as the last agent answered it, before the gate and plan validation; set by onboard.
     mapped_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, raw strings.
@@ -393,10 +395,12 @@ def execute(
 
 def needs_review_result(raw_table: RawTable, plan: MappingPlan) -> OnboardingResult:
     """
-    The result for a plan that still has issues: nothing is executed.
+    The result for a plan that still has issues: nothing is executed. When one
+    of them is a required field that a person confirmed to be missing, there is
+    nothing left to decide, and the file is rejected.
     """
     return OnboardingResult(
-        status="needs_review",
+        status="rejected" if plan.missing_for_good else "needs_review",
         source_path=raw_table.source_path,
         plan=plan,
         findings=renamed_column_findings(raw_table),

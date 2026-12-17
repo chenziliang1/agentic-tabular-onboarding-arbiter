@@ -46,6 +46,7 @@ class IssueEvidence(BaseModel):
     sample_columns: list[str] = Field(default_factory=list)  #: Header of sample_rows: the row number column, then source columns.
     sample_rows: list[list[str | int | None]] = Field(default_factory=list)  #: Raw rows showing the problem.
     duplicate_values: dict[str, list[int]] = Field(default_factory=dict)  #: Repeated identifier value to its row numbers.
+    failed_rows: list[int] = Field(default_factory=list)  #: Every row whose value in the column in question does not parse.
     # fmt: on
 
 
@@ -99,6 +100,19 @@ class MappingPlan(BaseModel):
         True when there are no issues.
         """
         return not self.issues
+
+    @property
+    def missing_for_good(self) -> list[str]:
+        """
+        Required fields that the file does not have, as a person confirmed. No
+        further answer can help; the sender has to add them.
+        """
+        confirmed = {m.field_name for m in self.mappings if m.confirmed}
+        return [
+            issue.field_name
+            for issue in self.issues
+            if issue.kind == "no_candidate" and issue.field_name in confirmed
+        ]
 
     def settled_lines(self) -> list[tuple[MappingIssue, str]]:
         """

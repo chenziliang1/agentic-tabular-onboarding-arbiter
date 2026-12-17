@@ -931,5 +931,5 @@ class TestSuggestions:
         ]
         values, other = validate(FIELDS, table, plan).issues
         assert "only 50% of its values parse" in values.message
-        assert "accepted format" in values.suggestion
+        assert "as a whole number, such as 1200" in values.suggestion
         assert other.message == "the agent reported other without a reason"

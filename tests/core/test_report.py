@@ -472,7 +472,12 @@ class TestWriteReport:
         result = onboard(FIELDS, path, mapping_step=fixed_plan_step(PLAN))
         paths = make_report_paths(path, slug="t", output_dir=tmp_path / "out")
         written = write_report(result, paths, profile_samples=1)
-        assert written == [paths.report, paths.normalized]
+        assert written == [
+            paths.report,
+            paths.normalized,
+            paths.rejected,
+            paths.sender_note,
+        ]
         assert paths.report.read_text(encoding="utf-8").startswith(
             "# `sales.tsv`: partial"
         )
@@ -480,13 +485,15 @@ class TestWriteReport:
         assert tsv.height == 4
         assert tsv.columns == ["_row_no", "order_id", "order_date", "quantity", "note"]
 
-    def test_needs_review_writes_only_report(self, tmp_path):
+    def test_needs_review_writes_no_table(self, tmp_path):
         path = write_file(tmp_path, DIRTY, "sales.tsv")
         plan = plan_of(order_id="ID", order_date="Order Date", quantity=None, note=None)
         result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
         paths = make_report_paths(path, slug="t", output_dir=tmp_path)
-        assert write_report(result, paths) == [paths.report]
+        assert write_report(result, paths) == [paths.report, paths.sender_note]
         assert not paths.normalized.exists()
+        paths = ReportPaths(report=paths.report, normalized=paths.normalized)
+        assert write_report(result, paths) == [paths.report]
 
 
 def test_default_template_exists():

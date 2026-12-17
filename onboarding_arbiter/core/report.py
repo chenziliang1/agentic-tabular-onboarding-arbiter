@@ -20,8 +20,9 @@ from pathlib import Path
 import polars as pl
 from pydantic import BaseModel, Field
 
-from .executor import OnboardingResult
+from .executor import REASON_COLUMN, OnboardingResult
 from .read_table import clip_value
+from .sender_note import render_sender_note, words_for_reasons
 from .templating import TEMPLATES_DIR, render_template
 
 #: The report template shipped with the framework.
@@ -34,6 +35,9 @@ DEFAULT_PROFILE_SAMPLES = 5
 DEFAULT_REPORT_NAME = "{stem}-{slug}.report.md"
 #: Default Normalized Table file name, with the same placeholders.
 DEFAULT_NORMALIZED_NAME = "{stem}-{slug}.tsv"
+#: Default file names for the sender: the note, and the rejected rows.
+DEFAULT_SENDER_NOTE_NAME = "{stem}-{slug}.for-sender.md"
+DEFAULT_REJECTED_NAME = "{stem}-{slug}.rejected.tsv"
 #: Prefix of :func:`default_slug`; generated files can be git-ignored by it.
 SLUG_PREFIX = "onboarded"
 
@@ -66,6 +70,8 @@ class ReportPaths(BaseModel):
     # fmt: off
     report: Path = Field()  #: The Markdown report.
     normalized: Path = Field()  #: The Normalized Table, written only for success or partial.
+    sender_note: Path | None = Field(default=None)  #: What the sender has to correct, written when there is something; None for never.
+    rejected: Path | None = Field(default=None)  #: Every rejected row with its reasons, written when there are any; None for never.
     # fmt: on
 
 
@@ -104,6 +110,8 @@ def make_report_paths(
     output_dir: str | Path | None = None,
     report_name: str = DEFAULT_REPORT_NAME,
     normalized_name: str = DEFAULT_NORMALIZED_NAME,
+    sender_note_name: str = DEFAULT_SENDER_NOTE_NAME,
+    rejected_name: str = DEFAULT_REJECTED_NAME,
 ) -> ReportPaths:
     """
     Output paths for one run. Names are format strings with ``{stem}`` (the
@@ -126,6 +134,8 @@ def make_report_paths(
     return ReportPaths(
         report=output_dir / report_name.format(**values),
         normalized=output_dir / normalized_name.format(**values),
+        sender_note=output_dir / sender_note_name.format(**values),
+        rejected=output_dir / rejected_name.format(**values),
     )
 
 
@@ -212,6 +222,22 @@ def _two_decimals(value: float) -> str:
     return f"{value:.2f}"
 
 
+def _capitalize_first(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+_FILTERS: dict[str, T.Callable[..., T.Any]] = {
+    "cell": markdown_cell,
+    "text": markdown_text,
+    "plain": markdown_plain,
+    "prose": markdown_prose,
+    "code": markdown_code,
+    "num": _two_decimals,
+    "pct": _percent,
+    "capitalize_first": _capitalize_first,
+}
+
+
 def render_report(
     result: OnboardingResult,
     *,
@@ -246,18 +272,9 @@ def render_report(
     model_id = None
     if result.agent_run is not None:
         model_id = result.agent_run.model_id
-    filters = {
-        "cell": markdown_cell,
-        "text": markdown_text,
-        "plain": markdown_plain,
-        "prose": markdown_prose,
-        "code": markdown_code,
-        "num": _two_decimals,
-        "pct": _percent,
-    }
     return render_template(
         template_path,
-        filters=filters,
+        filters=_FILTERS,
         source_name=source_path.name,
         source_path=str(source_path),
         model_id=model_id,
@@ -280,7 +297,9 @@ def write_report(
 ) -> list[Path]:
     """
     Write the report, and the Normalized Table as TSV when the run produced it
-    (empty cells for nulls). Parameters as in :func:`render_report`.
+    (empty cells for nulls). For the sender of the file, write what has to be
+    corrected, and the rejected rows in full. Parameters as in
+    :func:`render_report`.
 
     :returns: the paths written, the report first.
     """
@@ -296,4 +315,25 @@ def write_report(
     if result.normalized_df is not None:
         result.normalized_df.write_csv(paths.normalized, separator="\t", null_value="")
         written.append(paths.normalized)
+    rejected = None
+    if paths.rejected is not None and result.quarantine_df is not None:
+        if result.quarantine_df.height:
+            labels = {spec.field_name: spec.display_name for spec in result.fields}
+            reasons = [
+                words_for_reasons(reason, labels)
+                for reason in result.quarantine_df[REASON_COLUMN]
+            ]
+            rows = result.quarantine_df.with_columns(pl.Series(REASON_COLUMN, reasons))
+            rows.write_csv(paths.rejected, separator="\t", null_value="")
+            rejected = paths.rejected
+            written.append(rejected)
+    if paths.sender_note is not None:
+        note = render_sender_note(
+            result,
+            filters=_FILTERS,
+            rejected_name=None if rejected is None else rejected.name,
+        )
+        if note is not None:
+            paths.sender_note.write_text(note, encoding="utf-8")
+            written.append(paths.sender_note)
     return written

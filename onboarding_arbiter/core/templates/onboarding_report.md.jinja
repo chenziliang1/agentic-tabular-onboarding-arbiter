@@ -1,6 +1,6 @@
 {#-
 Onboarding report. The opening depends on the status: needs_review starts with
-the decisions a person must make, partial with what was set aside, failed with
+the decisions a person must make, rejected with what the file lacks, partial with what was set aside, failed with
 why it failed. Every report then lists the findings that set nothing aside,
 then shows the mappings, how the subagents and the arbiter reached them (when
 an arbiter decided), what code saw before any agent ran, the result tables,
@@ -77,6 +77,8 @@ All {{ view.total_rows }} rows.
 
 {% if result.status == "needs_review" %}
 {{ n_issues }} {{ "question needs" if n_issues == 1 else "questions need" }} your decision before this file can be loaded. Nothing was loaded yet.
+{% elif result.status == "rejected" %}
+This file cannot be loaded: a person confirmed that it does not have {{ result.plan.missing_for_good | map("code") | join(", ") }}, which every file needs. The note for its sender says what to add.
 {% elif result.status == "partial" and result.quarantine_df.height %}
 {{ result.typed_df.height }} of {{ result.typed_df.height + result.quarantine_df.height }} rows were loaded; {{ result.quarantine_df.height }} were set aside. {{ n_mapped }} of {{ n_fields }} fields have a column.
 {% elif result.status == "partial" %}
@@ -94,8 +96,8 @@ The run failed; nothing was loaded.
 {% endif %}
 {{ table(["", ""], meta) }}
 
-{% if result.status == "needs_review" %}
-## What needs your decision
+{% if result.status in ("needs_review", "rejected") %}
+## {{ "What needs your decision" if result.status == "needs_review" else "What is wrong with the file" }}
 
 {% for issue in result.plan.issues %}
 ### {{ loop.index }}. {{ (issue.field_name | code) if issue.field_name else "The plan" }}: {{ issue_titles[issue.kind] }}

@@ -658,6 +658,8 @@ def _check_rejected_columns(
     source = mapping.source_column
     if source is not None and source not in raw_table.columns:
         return None  # reported as invalid_plan
+    if not raw_table.n_rows:
+        return None  # no values, so no bad ones; the run fails for that
     min_parse_rate = ranking_config.min_parse_rate_for(spec)
     fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
     chosen = None
@@ -677,7 +679,7 @@ def _check_rejected_columns(
                 f"`{mapping.source_column}` looks like {spec.field_name}, but only {chosen.parse_rate:.0%} of its "
                 f"values parse, below the {min_parse_rate:.0%} this field requires. Values that fail: {examples}."
             ),
-            suggestion=f"Write every {spec.display_name} value in one accepted format: {spec.parser.describe()}.",
+            suggestion=f"Write every {spec.display_name} value as {spec.parser.in_words()}.",
         )
     for column in raw_table.columns:
         header = raw_table.renamed_columns.get(column, column)
@@ -710,7 +712,7 @@ def _suggest_for_exact_name(spec: FieldSpec, column: str, source: str | None) ->
     With another column in its place, it is more likely misnamed than broken.
     """
     name = spec.display_name
-    values = f"write every value in it in one accepted format: {spec.parser.describe()}"
+    values = f"write every value in it as {spec.parser.in_words()}"
     if source is not None:
         return (
             f"If `{source}` holds {name}, confirm it, and from now on name it {name!r} and `{column}` "
@@ -824,7 +826,7 @@ def _check_header(
         candidates=[column],
         message=(
             f"the header `{column}` says its numbers are {conflict}, which is not how {spec.field_name} "
-            f"is read ({spec.parser.describe()}); they would be loaded as they stand"
+            f"is read ({spec.parser.in_words()}); they would be loaded as they stand"
         ),
         suggestion=f"Convert the values of {column!r} to what {spec.display_name} is kept in, and name the column accordingly.",
     )
@@ -1170,6 +1172,16 @@ def _evidence_for_missing(
     return IssueEvidence(columns=evidence)
 
 
+def _failed_rows(spec: FieldSpec, raw_table: RawTable, column: str) -> list[int]:
+    row_nos = raw_table.df[ROW_NO_COLUMN].to_list()
+    values = raw_table.df[column].to_list()
+    return [
+        row_no
+        for row_no, raw in zip(row_nos, values, strict=True)
+        if not spec.parser.parse(raw).ok
+    ]
+
+
 def _evidence_for_duplicates(
     spec: FieldSpec, raw_table: RawTable, column: str
 ) -> IssueEvidence:
@@ -1229,6 +1241,8 @@ def attach_issue_evidence(
                 )
             elif issue.kind in ("no_candidate", "bad_values"):
                 evidence = _evidence_for_missing(spec, raw_table, ranking_config)
+                if issue.kind == "bad_values" and columns:
+                    evidence.failed_rows = _failed_rows(spec, raw_table, columns[0])
             elif issue.kind == "duplicate_identifier" and columns:
                 evidence = _evidence_for_duplicates(spec, raw_table, columns[0])
         issues.append(issue.model_copy(update={"evidence": evidence}))

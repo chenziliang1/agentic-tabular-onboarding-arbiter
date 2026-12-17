@@ -58,7 +58,13 @@ CREDENTIALS_HINT = (
 )
 
 #: Exit code per final status; argparse itself uses 2.
-EXIT_CODES = {"success": 0, "partial": 0, "failed": 1, "needs_review": 3}
+EXIT_CODES = {
+    "success": 0,
+    "partial": 0,
+    "failed": 1,
+    "rejected": 1,
+    "needs_review": 3,
+}
 #: Exit code when the run itself broke off, so there is no result to report.
 EXIT_ERROR = 4
 
@@ -394,6 +400,9 @@ def show_result(
         print(f"agent files: {result.run_dir}")
     for path in written:
         print(f"wrote: {path}")
+    if result.status == "rejected":
+        missing = ", ".join(result.plan.missing_for_good)
+        print(f"\nThe file cannot be loaded without {missing}: ask its sender for it.")
     if result.status == "needs_review":
         print("\nTo decide, put the right name for every COLUMN and run:")
         print(f"  {confirm_command(arguments, result, plan_path)}")
