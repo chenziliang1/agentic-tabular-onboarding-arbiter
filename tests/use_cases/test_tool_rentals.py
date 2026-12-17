@@ -9,6 +9,7 @@ import statistics
 import pytest
 
 from onboarding_arbiter.api import (
+    build_mapping_context,
     confirm,
     fixed_plan_step,
     get_golden_case,
@@ -151,6 +152,20 @@ def test_the_golden_plan_gives_the_expected_result(case):
     score = score_case(RentalFields, case, result)
     assert score.correct_fields == 22
     assert score.silent_errors == []
+
+
+@each_file
+def test_the_right_column_is_a_candidate(case):
+    context = build_mapping_context(RentalFields, read_table(case.path))
+    for field in context.fields:
+        listed = {candidate.column for candidate in field.candidates}
+        right = {case.sources.get(field.field_name)} - {None}
+        right |= set(case.issue_fields.get(field.field_name, []))
+        assert right <= listed | set(field.further)
+        # Any of the many short texts of a wide file could be a serial number;
+        # no measurement tells them apart.
+        if field.field_name != "serial_no":
+            assert right <= listed
 
 
 def test_rows_without_a_pickup_date_are_set_aside(folder):

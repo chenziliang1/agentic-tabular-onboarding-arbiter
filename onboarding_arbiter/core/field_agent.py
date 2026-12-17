@@ -42,7 +42,7 @@ from .dossier import (
 from .field_spec import FieldSpec, iter_field_specs
 from .mapping_plan import AgentRun
 from .plan_validation import ValidationConfig
-from .read_table import ROW_NO_COLUMN
+from .read_table import ROW_NO_COLUMN, clip_value
 from .templating import TEMPLATES_DIR, describe_model, render_template
 from .workspace import TABLE_NAME
 
@@ -136,6 +136,30 @@ def assign_fields(
     return assignments
 
 
+#: Values shown of a column that is on none of a subagent's shortlists.
+GLIMPSE_SAMPLES = 3
+#: Characters shown of each of them.
+GLIMPSE_CHARS = 60
+
+
+class ColumnGlimpse(BaseModel):
+    """
+    What a subagent sees of a column that is on none of its shortlists.
+    """
+
+    # fmt: off
+    column: str = Field(description="Exact source column name.")
+    samples: list[str] = Field(description="Up to three different values, cut when long; none when the column is empty.")
+    # fmt: on
+
+
+def _glimpse(profile: ColumnProfile) -> ColumnGlimpse:
+    values = [v for v in profile.samples if v is not None and v.strip()]
+    values += [value for value, _ in profile.top_values]
+    samples = list(dict.fromkeys(clip_value(v, GLIMPSE_CHARS) for v in values))
+    return ColumnGlimpse(column=profile.column, samples=samples[:GLIMPSE_SAMPLES])
+
+
 class FieldBrief(BaseModel):
     """
     What one subagent starts from: the part of the Mapping Context about its
@@ -146,7 +170,7 @@ class FieldBrief(BaseModel):
     n_rows: int = Field(description="Number of data rows in the file, header excluded.")
     fields: list[FieldContext] = Field(description="The shortlist of each field you study.")
     columns: list[ColumnProfile] = Field(description="A profile of every column on these shortlists, in file order.")
-    other_columns: list[str] = Field(description="Names of the source columns on none of them, in file order. Their values do not fit, or fit no better than those of many listed ones; look at one with a tool when its name suggests that it matters.")
+    other_columns: list[ColumnGlimpse] = Field(description="The source columns on none of them, in file order, with a few values. One that is named under further could still be the right one; the values of the others do not fit. Look closer with a tool when a name or the values suggest that it matters.")
     # fmt: on
 
 
@@ -209,7 +233,7 @@ def build_field_user_prompt(
         n_rows=context.n_rows,
         fields=fields,
         columns=[p for p in context.columns if p.column in listed],
-        other_columns=[p.column for p in context.columns if p.column not in listed],
+        other_columns=[_glimpse(p) for p in context.columns if p.column not in listed],
     )
     return render_template(
         field_agent_config.user_prompt_template or FIELD_USER_PROMPT_TEMPLATE,

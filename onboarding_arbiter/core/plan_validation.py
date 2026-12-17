@@ -582,7 +582,7 @@ def _check_tie(
     if field_context is None or mapping.source_column is None:
         return None
     candidates = list(field_context.candidates)
-    if field_context.left_out:
+    if field_context.further:
         listed = {candidate.column for candidate in candidates}
         fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
         for column in raw_table.columns:

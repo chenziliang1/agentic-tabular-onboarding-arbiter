@@ -86,6 +86,8 @@ def describe_model(model: type[BaseModel], depth: int = 0) -> str:
     indent = "  " * depth
     lines = []
     for name, info in model.model_fields.items():
+        if info.exclude:
+            continue  # it is not in the JSON either
         lines.append(f"{indent}- `{name}`: {info.description}")
         nested = _nested_model(info.annotation)
         if nested is not None:

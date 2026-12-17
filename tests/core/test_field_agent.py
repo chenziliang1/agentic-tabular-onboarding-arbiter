@@ -317,7 +317,7 @@ class TestGroups:
 
 
 def test_a_subagent_sees_only_its_own_candidates(run):
-    """Every other column is a name in a list; a tool shows the rest."""
+    """Every other column is a name with a few values; a tool shows the rest."""
     run(study)
     briefs = {
         field_of(t): json.loads(t.user_text.split("```json")[1].split("```")[0])
@@ -326,7 +326,7 @@ def test_a_subagent_sees_only_its_own_candidates(run):
     dates = briefs["order_date"]
     assert [f["field_name"] for f in dates["fields"]] == ["order_date"]
     assert [c["column"] for c in dates["columns"]] == ["Order Date"]
-    assert dates["other_columns"] == ["ID"]
+    assert dates["other_columns"] == [{"column": "ID", "samples": ["A1", "A2"]}]
 
 
 def test_all_answering_badly_is_for_a_person(run):

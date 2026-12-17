@@ -36,6 +36,11 @@ MAX_PARSED_EXAMPLES = 5
 MAX_NULL_SAMPLES = 2
 #: Example rows kept per outcome by :func:`compare_columns`.
 MAX_COMPARE_EXAMPLES = 3
+#: Share of a column's values written like an amount, such as 12.50 or $12, from
+#: which a decimal field prefers it to whole numbers, which may be anything.
+MIN_AMOUNT_RATE = 0.1
+#: A text of more characters than this is no code or name.
+MAX_SHORT_TEXT = 100
 #: Parser kinds whose values have a meaningful order.
 ORDERED_KINDS = ("int", "float", "date", "datetime")
 
@@ -51,7 +56,7 @@ class RankingConfig(BaseModel):
     partial_parse_rate: float = Field(default=0.2, ge=0.0, le=1.0)  #: A column parsing less than this is no candidate at all; from here up to min_parse_rate it is a partial one.
     fuzzy_threshold: float = Field(default=0.75, ge=0.0, le=1.0)  #: Lowest name similarity for tier 3.
     max_candidates: int = Field(default=7, ge=1)  #: Compatible candidates kept per field.
-    max_tied: int = Field(default=8, ge=0)  #: Compatible candidates kept beyond that when they rank exactly as high as the last one kept: cutting between them would go by their place in the file.
+    max_tied: int = Field(default=8, ge=0)  #: Compatible candidates kept beyond that when they rank exactly as high as the last one kept: cutting between them would go by their place in the file. For long text, every further column that is long.
     max_partial: int = Field(default=3, ge=0)  #: Partial candidates kept per field, in addition; 0 leaves them out.
     sample_size: int = Field(default=20, ge=1)  #: Sample values kept per column.
     long_text_chars: int = Field(default=200, ge=1)  #: A column whose median value has at least this many characters counts as long text.
@@ -111,6 +116,7 @@ class CandidateEvidence(BaseModel):
     largest: str | None = Field(default=None, description="Largest value after parsing. Only set for numbers and dates; null otherwise.")
     parsed_examples: list[ParsedExample] = Field(default_factory=list, description="Up to five distinct values spread over the file that the field's parser accepted, and what it read. Empty for text, which is kept as it is.")
     failed_examples: list[str] = Field(default_factory=list, description="Up to five distinct raw values the field's parser rejected.")
+    looks_typical: bool = Field(default=True, exclude=True)  #: Whether the values are written as this kind of field usually is. Only ranks columns whose names say nothing; agents are not shown it.
     # fmt: on
 
 
@@ -132,7 +138,7 @@ class FieldContext(BaseModel):
     # fmt: off
     field_name: str = Field(description="The target field, described under Target fields in the system prompt.")
     candidates: list[Candidate] = Field(default_factory=list, description="Shortlist of source columns that could hold the field: compatible ones, best first, then partial ones. A column is left out when it is entirely empty or hardly any of its values parse as the field's type. An empty list means no column fits.")
-    left_out: int = Field(default=0, description="How many more compatible columns fit as well but are not listed, because the shortlist is full. When it is not 0, look beyond the shortlist.")
+    further: list[str] = Field(default_factory=list, description="Columns that could hold the field as well but did not fit on the shortlist, best first. Nothing but their rank speaks against them: when no candidate convinces you, the right one is among these.")
     # fmt: on
 
 
@@ -324,6 +330,23 @@ def match_name(
     return 4, 0.0
 
 
+def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
+    """
+    Whether a column's values are written as a field of this kind usually is:
+    amounts with a decimal point, a currency, or a unit, and codes and names in
+    few characters. Contract numbers parse as amounts too, and any text does as
+    a name, so without this they would fill a shortlist in the order of the file.
+    """
+    total = sum(counts.values())
+    if spec.parser.kind == "float":
+        amounts = sum(n for text, n in counts.items() if not text.isdecimal())
+        return amounts >= MIN_AMOUNT_RATE * total
+    if spec.parser.kind == "str" and not spec.is_long_text:
+        short = sum(n for text, n in counts.items() if len(text) <= MAX_SHORT_TEXT)
+        return short >= total / 2
+    return True
+
+
 def compute_evidence(
     spec: FieldSpec,
     raw_table: RawTable,
@@ -340,7 +363,7 @@ def compute_evidence(
     accepted: list[tuple[str, T.Any]] = []
     failed: list[str] = []
     lengths: Counter[int] = Counter()
-    distinct_values: set[str] = set()
+    texts: Counter[str] = Counter()
     # Values repeat a lot, so parse each one once.
     for raw, count in Counter(values).items():
         result = spec.parser.parse(raw)
@@ -349,7 +372,7 @@ def compute_evidence(
             continue
         non_null_count += count
         text = raw.strip()
-        distinct_values.add(text)
+        texts[text] += count
         lengths[len(text)] += count
         if result.ok:
             ok_count += count
@@ -364,7 +387,7 @@ def compute_evidence(
         null_rate = null_count / len(values)
     distinct_rate = None
     if spec.is_distinct and non_null_count:
-        distinct_rate = len(distinct_values) / non_null_count
+        distinct_rate = len(texts) / non_null_count
     median_length = None
     if spec.is_long_text and non_null_count:
         median_length = statistics.median_low(lengths.elements())
@@ -397,6 +420,7 @@ def compute_evidence(
         largest=largest,
         parsed_examples=parsed_examples,
         failed_examples=[clip_value(raw) for raw in failed],
+        looks_typical=_looks_typical(spec, texts),
     )
 
 
@@ -437,6 +461,7 @@ def _sort_key(
     return (
         evidence.name_tier,
         -evidence.name_score,
+        not evidence.looks_typical,
         -evidence.parse_rate,
         -distinct_rate,
     )
@@ -453,11 +478,13 @@ def rank_candidates(
     Compatible columns come first, up to ``max_candidates`` and those that tie
     with the last of them (``max_tied``). Partial ones, below
     the field's ``min_parse_rate`` but not below ``partial_parse_rate``, follow
-    with a limit of their own, so they never push a compatible one out. Others
-    are dropped. Both parts are sorted by name tier, name score,
-    parse rate, and, for distinct fields, distinct rate; ties keep source order.
-    For long text, an exact name comes first, then columns that are long or have
-    a matching name, the longest first.
+    with a limit of their own, so they never push a compatible one out. What
+    does not fit on the list is named in ``further``, so that no column that
+    could be the right one goes missing; only incompatible ones are dropped.
+    Both parts are sorted by name tier, name score, whether the values look
+    typical, parse rate, and, for distinct fields, distinct rate; ties keep
+    source order. For long text, an exact name comes first, then columns that
+    are long or have a matching name, the longest first.
     """
     found: dict[Compatibility, list[Candidate]] = {
         "compatible": [],
@@ -471,16 +498,24 @@ def rank_candidates(
         candidates.sort(key=lambda c: _sort_key(c, ranking_config))
     compatible = found["compatible"]
     kept = compatible[: ranking_config.max_candidates]
-    # Past the long columns, the list of a long text field is padding anyway.
-    max_tied = 0 if spec.is_long_text else ranking_config.max_tied
-    for candidate in compatible[len(kept) :][:max_tied]:
-        if _sort_key(candidate, ranking_config) != _sort_key(kept[-1], ranking_config):
+    for candidate in compatible[len(kept) :][: ranking_config.max_tied]:
+        if spec.is_long_text:
+            # Length says which texts are long, not which one is meant.
+            stays = candidate.median_length >= ranking_config.long_text_chars
+        else:
+            last, this = (_sort_key(c, ranking_config) for c in (kept[-1], candidate))
+            stays = last == this
+        if not stays:
             break
         kept.append(candidate)
+    partial = found["partial"]
+    beyond = compatible[len(kept) :]
+    if ranking_config.max_partial:
+        beyond += partial[ranking_config.max_partial :]
     return FieldContext(
         field_name=spec.field_name,
-        candidates=kept + found["partial"][: ranking_config.max_partial],
-        left_out=len(compatible) - len(kept),
+        candidates=kept + partial[: ranking_config.max_partial],
+        further=[candidate.column for candidate in beyond],
     )
 
 

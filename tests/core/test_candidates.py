@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from onboarding_arbiter.core.candidates import (
     CandidateEvidence,
     ColumnComparison,
+    FieldContext,
     MappingContext,
     RankingConfig,
     build_mapping_context,
@@ -20,10 +21,12 @@ from onboarding_arbiter.core.field_spec import FieldSpec
 from onboarding_arbiter.core.parsers import (
     DateParser,
     DatetimeParser,
+    FloatParser,
     IntParser,
     StrParser,
 )
 from onboarding_arbiter.core.read_table import RawTable
+from onboarding_arbiter.core.templating import describe_model
 from tests.fixtures import order_date_spec, write_table
 
 ORDER_ID = FieldSpec(
@@ -216,18 +219,54 @@ class TestTies:
 
     def test_ties_with_the_last_one_are_kept(self, tmp_path):
         field = self.fields(tmp_path, 11)
-        assert (len(field.candidates), field.left_out) == (12, 0)
+        assert (len(field.candidates), len(field.further)) == (12, 0)
 
     def test_up_to_a_limit(self, tmp_path):
         field = self.fields(tmp_path, 30)
-        assert (len(field.candidates), field.left_out) == (15, 16)
+        assert (len(field.candidates), len(field.further)) == (15, 16)
         field = self.fields(tmp_path, 30, max_tied=0)
-        assert (len(field.candidates), field.left_out) == (7, 24)
+        assert (len(field.candidates), len(field.further)) == (7, 24)
 
     def test_a_lower_rank_is_still_cut(self, tmp_path):
         field = self.fields(tmp_path, 5, max_candidates=1)
         assert [c.column for c in field.candidates] == ["Qty"]
-        assert field.left_out == 5
+        assert field.further == [f"N{i}" for i in range(5)]
+
+
+class TestHowValuesAreWritten:
+    """When the names say nothing, the values decide who is on the shortlist."""
+
+    def table(self, tmp_path):
+        numbers = [f"No {i}" for i in range(20)]
+        rows = [
+            [*(str(1000 + r + i) for i in range(20)), f"{r}.50", "x" * 101]
+            for r in range(10)
+        ]
+        lines = ["\t".join(cells) for cells in [[*numbers, "Sum 1", "Memo"], *rows]]
+        return write_table(tmp_path, "\n".join(lines) + "\n")
+
+    def test_amounts_come_before_whole_numbers(self, tmp_path):
+        spec = FieldSpec(
+            field_name="amount",
+            display_name="Amount",
+            description="Order total.",
+            parser=FloatParser(),
+            required=True,
+        )
+        field = rank_candidates(spec, self.table(tmp_path), RankingConfig())
+        assert field.candidates[0].column == "Sum 1"
+        # The others may still hold amounts: none goes missing.
+        assert len(field.candidates) + len(field.further) == 21
+
+    def test_sentences_are_the_last_to_be_codes(self, tmp_path):
+        spec = ORDER_ID.model_copy(update={"is_distinct": False})
+        field = rank_candidates(spec, self.table(tmp_path), RankingConfig())
+        assert field.further[-1] == "Memo"
+
+    def test_agents_are_not_shown_it(self, tmp_path):
+        field = rank_candidates(ORDER_ID, self.table(tmp_path), RankingConfig())
+        assert "looks_typical" not in field.model_dump_json()
+        assert "looks_typical" not in describe_model(FieldContext)
 
 
 class TestPartialCandidates:
@@ -350,8 +389,17 @@ class TestLongText:
         # The two long ones, then the one whose name matches, then the rest.
         assert columns[:3] == ["Essay", "Remarks", "Problem type"]
         assert len(columns) == 7
-        assert field.left_out == 8
+        assert len(field.further) == 8
         assert field.candidates[2].median_length == len("leak")
+
+    def test_no_long_column_is_cut(self, tmp_path):
+        """Not the longest text need be the right one."""
+        header = [f"Text {i}" for i in range(10)]
+        row = [LONG * (i + 1) for i in range(10)]
+        table = write_table(tmp_path, "\t".join(header) + "\n" + "\t".join(row) + "\n")
+        field = rank_candidates(self.SPEC, table, RankingConfig())
+        assert field.candidates[-1].column == "Text 0"
+        assert field.further == []
 
     def test_an_exact_name_still_comes_first(self, tmp_path):
         spec = self.SPEC.model_copy(update={"candidate_columns": ("code 3",)})

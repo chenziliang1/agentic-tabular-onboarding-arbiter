@@ -8,7 +8,12 @@ import re
 import pytest
 import xlsxwriter
 
-from onboarding_arbiter.api import fixed_plan_step, onboard, read_table
+from onboarding_arbiter.api import (
+    build_mapping_context,
+    fixed_plan_step,
+    onboard,
+    read_table,
+)
 from onboarding_arbiter.cli import LARGE_USE_CASES, USE_CASES, load_use_case
 
 CASES = [
@@ -33,6 +38,17 @@ def test_issue_kinds_name_every_issue_of_a_right_column(suite, case):
     on_top = {name: kind for name, kind in found.items() if name in case.sources}
     named = {n: kind for n, kind in case.issue_kinds.items() if n in case.sources}
     assert on_top == named
+
+
+@pytest.mark.parametrize("suite, case", CASES, ids=[case.filename for _, case in CASES])
+def test_the_right_column_is_on_the_shortlist(suite, case):
+    context = build_mapping_context(
+        suite.schema, read_table(case.path), ranking_config=suite.config.ranking
+    )
+    for field in context.fields:
+        listed = {candidate.column for candidate in field.candidates}
+        right = {case.sources.get(field.field_name)} - {None}
+        assert right | set(case.issue_fields.get(field.field_name, [])) <= listed
 
 
 @pytest.mark.parametrize("suite, case", CASES, ids=[case.filename for _, case in CASES])
