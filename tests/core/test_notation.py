@@ -458,10 +458,10 @@ class TestNumbersWithTwoReadings:
 
     def test_the_values_that_would_be_loaded(self, tmp_path):
         (found,) = second_readings(tmp_path, [spec_of(WEIGHT)], "1.101 t", "950 kg")
-        assert (found.read_as, found.could_be) == ("1101", "1101000")
+        assert (found.read_as, found.could_be) == ("1.101 t", "1101 t")
         parser = FloatParser(allow_parentheses=True)
         (found,) = second_readings(tmp_path, [spec_of(parser)], "(1.101)")
-        assert (found.read_as, found.could_be) == ("-1.101", "-1101")
+        assert (found.read_as, found.could_be) == ("(1.101)", "(1101)")
 
 
 class TestUnusedColumnsAreEvidence:
@@ -512,3 +512,122 @@ def test_one_question_for_all_dates(tmp_path):
     result = confirm(fields, saved, {}, ["sent", "back"])
     assert result.status == "success"
     assert "can be read in two ways" in render_report(result)
+
+
+class TestFoundOnASecondLook:
+    """Cases of a second review, each read the wrong way at first."""
+
+    @pytest.mark.parametrize(
+        "parser, header, expected",
+        [
+            (WEIGHT, "Weight (MT Plant)", None),
+            (WEIGHT, "Weight (Mt. Vernon)", None),
+            (WEIGHT, "Weight (St Louis DC)", None),
+            (WEIGHT, "Weight (Gr. 2)", None),
+            (WEIGHT, "Weight (1 Ton)", None),
+            (WEIGHT, "Weight (S/M/T)", None),
+            (FloatParser(units={"day": 1, "week": 7}), "Days (Week 1)", None),
+            (
+                FloatParser(units={"h": 1, "min": 1 / 60}),
+                "Duration (h/min)",
+                "in h or min",
+            ),
+            (FloatParser(units={"h": 1, "min": 1 / 60}), "工时/天", None),
+            (FloatParser(units={"l": 1, "gal": 3.785}), "Volume (m3)", "in 'm3'"),
+            (
+                FloatParser(units={"l": 1, "gal": 3.785}),
+                "Volume (Imperial gallons)",
+                "in 'imperial gallons'",
+            ),
+            (FloatParser(units={"sqm": 1}), "Area (sq yd)", "in 'sq yd'"),
+            (MONEY, "Amount (TRY)", "in TRY"),
+            (MONEY, "Amount in TRY", "in TRY"),
+            (MONEY, "Try Count", None),
+            (MONEY, "Amount (CDN$)", "in CAD"),
+            (MONEY, "欧元金额", "in EUR"),
+            (MONEY, "港币金额", "in HKD"),
+        ],
+    )
+    def test_headers(self, tmp_path, parser, header, expected):
+        table = table_of(tmp_path, header, "100", "200")
+        spec = spec_of(parser)
+        assert header_conflict(spec, table, table.columns[0]) == expected
+        # Nothing is converted on the strength of such a header.
+        unit = spec_for_column(spec, table, table.columns[0]).parser.default_unit
+        assert unit is None or header.lower().startswith(unit)
+
+    @pytest.mark.parametrize("header", ["Net ($)", "Net (USD/EUR)", "Net (Dollars)"])
+    def test_a_dollar_is_not_proof_beside_another_dollar(self, tmp_path, header):
+        result, _ = run(
+            tmp_path,
+            f"ID,{header},Tax,WT,Currency",
+            "A,10.50,1,1,CAD",
+            "B,20.25,1,1,EUR" if "EUR" in header else "B,20.25,1,1,CAD",
+            net=header,
+        )
+        assert result.status == "needs_review"
+        assert "`Currency` says" in result.plan.issues[0].message
+
+    def test_each_amount_is_asked_for_in_its_own_currency(self, tmp_path):
+        cad = FloatParser(currency_symbols=("C$", "CAD"))
+        fields = make_fields(
+            order_id_spec(), spec_of(MONEY, "net"), spec_of(cad, "fee")
+        )
+        path = write_file(tmp_path, "ID\tNet\tFee\tCur\nA\t1\t2\tEUR\n")
+        plan = plan_of(order_id="ID", net="Net", fee="Fee")
+        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+        texts = sorted(issue.sender_text for issue in result.plan.issues)
+        assert len(texts) == 2
+        assert "`Fee` in C$ or CAD" in texts[0] and "`Net` in $ or USD" in texts[1]
+
+    def test_long_cells_are_no_currency(self, tmp_path):
+        import time
+
+        memo = "A customer asked us to deliver on Sunday, which we did. " * 4
+        rows = "".join(f"A{i}\t{i}.50\t1\t1\t{memo}{i}\n" for i in range(3000))
+        path = write_file(tmp_path, "ID\tNet\tTax\tWT\tMemo\n" + rows)
+        start = time.perf_counter()
+        onboard(FIELDS, path, mapping_step=fixed_plan_step(plan_of(**PLAN)))
+        assert time.perf_counter() - start < 10
+
+    @pytest.mark.parametrize("cells", [(0.125, 0.3, 1.5), (0.125, 0.3, 0.5)])
+    def test_percent_cells_of_excel(self, tmp_path, cells):
+        import xlsxwriter
+
+        path = tmp_path / "markup.xlsx"
+        book = xlsxwriter.Workbook(path)
+        sheet, percent = book.add_worksheet(), book.add_format({"num_format": "0.0%"})
+        sheet.write_row(0, 0, ["ID", "Markup (%)"])
+        for row, cell in enumerate(cells, start=1):
+            sheet.write(row, 0, f"A{row}")
+            sheet.write_number(row, 1, cell, percent)
+        book.close()
+        markup = spec_of(FloatParser(allow_percent=True), "markup")
+        fields = make_fields(order_id_spec(), markup)
+        plan = plan_of(order_id="ID", markup="Markup (%)")
+        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+        assert result.status == "success"
+        assert result.typed_df["markup"].to_list() == list(cells)
+
+    @pytest.mark.parametrize("first_row", [0, 2])
+    def test_number_cells_below_blank_rows(self, tmp_path, first_row):
+        import xlsxwriter
+
+        path = tmp_path / "numbers.xlsx"
+        book = xlsxwriter.Workbook(path)
+        sheet = book.add_worksheet()
+        sheet.write_row(first_row, 0, ["ID", "Net", "Text"])
+        for row, (net, text) in enumerate([(1.125, "1.125"), (2.375, "2.375")]):
+            sheet.write_row(first_row + 1 + row, 0, [f"a{row}", net, text])
+        book.close()
+        assert read_table(path).number_columns == ["Net"]
+
+    def test_unused_columns_count_whatever_the_order(self, tmp_path):
+        rows = "ID\tQty\tNet\tPrice\nA\t17\t314.500\t18.50\nB\t42\t1.898\t45.20\n"
+        table = write_table(tmp_path, rows)
+        qty = spec_of(IntParser(), "qty")
+        for order in (
+            [("Qty", qty), ("Net", spec_of(MONEY))],
+            [("Net", spec_of(MONEY)), ("Qty", qty)],
+        ):
+            assert find_second_readings(order, table, ["Price"]) == []

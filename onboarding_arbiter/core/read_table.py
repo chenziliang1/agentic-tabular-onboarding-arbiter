@@ -165,8 +165,9 @@ def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
 
 def _number_columns(path: Path, sheet: str | None) -> list[int]:
     """The positions of the columns that hold nothing but number cells."""
+    # The first row with cells is the header, as for the grid that is read.
     loaded = fastexcel.read_excel(path).load_sheet(
-        _find_sheet(path, sheet), header_row=None, skip_rows=1, schema_sample_rows=None
+        _find_sheet(path, sheet), header_row=0, schema_sample_rows=None
     )
     columns = loaded.to_polars().schema.dtypes()
     return [index for index, dtype in enumerate(columns) if dtype.is_numeric()]
@@ -383,7 +384,9 @@ def read_table(
     body.columns = columns
     numbers = []
     if file_format == "excel" and body.height:
-        numbers = [columns[index] for index in _number_columns(path, sheet)]
+        found = _number_columns(path, sheet)
+        if max(found, default=-1) < len(columns):
+            numbers = [columns[index] for index in found]
     df = body.with_row_index(ROW_NO_COLUMN, offset=1).with_columns(
         pl.col(ROW_NO_COLUMN).cast(pl.Int64)
     )

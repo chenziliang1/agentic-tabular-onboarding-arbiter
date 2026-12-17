@@ -22,7 +22,6 @@ import functools
 import re
 import typing as T
 import unicodedata
-from decimal import Decimal
 
 from .field_spec import CAMEL_TOKEN_PATTERN, FieldSpec
 from .parsers import PERCENT, DateParser, DatetimeParser, FloatParser, IntParser
@@ -56,6 +55,9 @@ _UNITS: dict[str, dict[str, str]] = {
     "area": {
         "sqm": "sqm, sq m, m2, square metres, square meters, 平方米",
         "sqft": "sqft, sq ft, ft2, square feet, 平方英尺",
+        "sqyd": "sq yd, yd2, square yards",
+        "km2": "km2, sq km, square kilometres, square kilometers, 平方公里",
+        "cm2": "cm2, sq cm, square centimetres, square centimeters, 平方厘米",
         "ha": "ha, hectare, hectares, 公顷",
         "acre": "acre, acres, 英亩",
     },
@@ -63,7 +65,11 @@ _UNITS: dict[str, dict[str, str]] = {
         "ml": "ml, millilitre, millilitres, milliliter, milliliters, 毫升",
         "cl": "cl",
         "l": "l, litre, litres, liter, liters, 升",
-        "gal": "gal, gallon, gallons, us gal, 加仑",
+        "gal": "gal, gallon, gallons, us gal, us gallon, us gallons, 加仑",
+        "imp gal": "imp gal, imperial gallon, imperial gallons",
+        "m3": "m3, cbm, cu m, cubic metre, cubic metres, cubic meter, cubic meters, 立方米, 方",
+        "cm3": "cm3, cc, cu cm, cubic centimetre, cubic centimetres, cubic centimeter, cubic centimeters",
+        "ft3": "ft3, cu ft, cubic foot, cubic feet, 立方英尺",
         "fl oz": "fl oz, fluid ounce, fluid ounces",
     },
     "time": {
@@ -117,7 +123,7 @@ _DOLLARS = frozenset("USD CAD AUD NZD HKD SGD".split())
 _CURRENCY_SIGNS: dict[str, str] = {
     "$, dollar, dollars": "USD CAD AUD NZD HKD SGD",
     "us$, us dollar, us dollars, 美元, 美金": "USD",
-    "c$, ca$, canadian dollar, canadian dollars, 加元": "CAD",
+    "c$, ca$, cdn$, can$, cdn, canadian dollar, canadian dollars, 加元": "CAD",
     "a$, au$, australian dollar, australian dollars, 澳元": "AUD",
     "nz$": "NZD",
     "hk$, 港元, 港币": "HKD",
@@ -138,7 +144,7 @@ _CURRENCY_SIGNS: dict[str, str] = {
 _BRACKETS = re.compile(r"[(\[{【〔]([^)\]}】〕]*)[)\]}】〕]")
 _CJK = re.compile(r"[\u3400-\u9fff]+")
 _TOKENS = re.compile(
-    r"(?<![A-Za-z])(?:us|ca|c|au|a|nz|hk|sg|s|r|mx|nt)\$|[$€£¥₹₩%/&]"
+    r"(?<![A-Za-z])(?:us|cdn|can|ca|c|au|a|nz|hk|sg|s|r|mx|nt)\$|[$€£¥₹₩%/&]"
     r"|(?P<thousands>(?<![\d.,])['’]?000(?:['’]?s)?(?!\d)"
     r"|(?<![^\W_])[x×]\s?1,?000(?!\d)|(?<![\d.,])1,?000['’]?s\b)"
     r"|(?P<thousand>(?<![\d.,])1,?000(?![\d.,]*\d))"
@@ -184,6 +190,8 @@ def _split_chinese(text: str) -> list[str]:
     if match is None:
         match = _CHINESE_END.fullmatch(text)
     if match is None:
+        match = _CHINESE_START.fullmatch(text)
+    if match is None:
         return [text]
     return [part for part in match.groups() if part]
 
@@ -211,9 +219,23 @@ def _read_header(header: str) -> tuple[_Token, ...]:
     return tuple(tokens)
 
 
+#: What follows a "/" when it means "per": ``Hours/Day``, ``工时/天``.
+_PER_WHAT = frozenset(
+    "day days week weeks month months year years wk yr unit units item items "
+    "piece pieces person head 天 日 周 月 年 次 台 件 人 个 套".split()
+)
+
+
 def _without_per(words: list[str]) -> list[str]:
     kept, index = [], 0
     while index < len(words):
+        if (
+            words[index] == "/"
+            and words[index + 1 : index + 2]
+            and (words[index + 1] in _PER_WHAT)
+        ):
+            index += 2
+            continue
         if words[index] != "per":
             kept.append(words[index])
             index += 1
@@ -269,6 +291,11 @@ _CHINESE_END = re.compile(
     rf"(.*?)(?:({_any_of(_CHINESE_SCALES)})?"
     rf"({_any_of(unit for unit in _CHINESE_UNITS if len(unit) > 1)})"
     rf"|({_any_of(_CHINESE_SCALES)})(元))"
+)
+
+
+_CHINESE_START = re.compile(
+    rf"({_any_of(words[0] for words in _CURRENCIES if _CJK.fullmatch(words[0]) and len(words[0]) > 1)})(.+)"
 )
 
 
@@ -351,7 +378,7 @@ def _find_stated(parser: FloatParser | IntParser, header: str) -> _Stated:
                 tokens, index, length, kind == "scale", unit is not None, by_currency
             ):
                 (foreign if unit is None else stated).setdefault(
-                    unit or " ".join(words), kind
+                    unit or re.sub(r" (\d)$", r"\1", " ".join(words)), kind
                 )
             break
         else:
@@ -382,11 +409,22 @@ def _counts(
         if all(tokens[i].text in _FILLERS for i in beside):
             return True
     before = tokens[index - 1] if index > around[0] else None
+    after = tokens[index + length] if index + length - 1 < around[-1] else None
     if words != ["in"] and before is not None and before.text == "in":
         return True
+    if before is not None and before.text.isdigit() and not is_scale:
+        return False  # "(1 Ton)" names a class of things, not the unit
     if is_scale and by_currency:
-        after = tokens[index + 1] if index < around[-1] else None
         return after is None or after.text != "&"
+    if is_declared:
+        # "(h/min)": two units side by side, but not "(S/M/T)", which are sizes.
+        across = None
+        if after is not None and after.text == "/" and index + length + 1 < len(tokens):
+            across = tokens[index + length + 1]
+        elif before is not None and before.text == "/" and index >= 2:
+            across = tokens[index - 2]
+        if across is not None and across.group == group and len(across.text) > 1:
+            return across.text not in _FILLERS
     word = words[0]
     if length > 1:
         return True
@@ -394,11 +432,11 @@ def _counts(
         return False
     if is_scale and word in _SHORT_SCALES:
         return is_declared and not word.isdigit()
-    if group == 0:
-        if word in _PERIODS:
-            return False
-        if word in _ALSO_WORDS:
-            return index == around[-1] and before is not None
+    # Outside brackets, or in brackets that say more: "(Week 1)", "(Mt. Vernon)".
+    if word in _PERIODS:
+        return False
+    if word in _ALSO_WORDS:
+        return index == around[-1] and before is not None
     return True
 
 
@@ -412,6 +450,8 @@ def _find_currencies(
             run = tokens[index : index + length]
             words = tuple(token.text for token in run)
             codes = _CURRENCIES.get(words)
+            if codes is None and length == 1 and _names_a_code(tokens, index):
+                codes = frozenset([words[0].upper()])
             if codes is None or len({token.group for token in run}) > 1:
                 continue
             if words[0].startswith("pound") and length == 1 and not pounds_are_money:
@@ -422,6 +462,20 @@ def _find_currencies(
         else:
             index += 1
     return found
+
+
+def _names_a_code(tokens: T.Sequence[_Token], index: int) -> bool:
+    """
+    Whether a code that is also a short word, such as TRY, stands where only
+    a currency would: alone in its brackets, or after "in".
+    """
+    token = tokens[index]
+    if token.text.upper() not in _OTHER_CODES:
+        return False
+    if index and tokens[index - 1].text == "in":
+        return True
+    group = [t for t in tokens if t.group == token.group and t is not token]
+    return token.group > 0 and all(t.text in _FILLERS for t in group)
 
 
 def _settle(currencies: T.Iterable[frozenset[str]]) -> set[str]:
@@ -455,13 +509,20 @@ def _foreign(currencies: list[frozenset[str]], accepted: set[str]) -> set[str]:
     return _settle(meant)
 
 
-def names_its_currency(parser: FloatParser, raw_table: RawTable, column: str) -> bool:
-    """Whether the header itself says that the amounts are in a currency that fits."""
+def header_rules_out(
+    parser: FloatParser, raw_table: RawTable, column: str, codes: T.Iterable[str]
+) -> bool:
+    """
+    Whether the header itself says that the amounts are in a currency that
+    fits and that is none of these: "Tax ($)" beside EUR, but not beside CAD,
+    which has dollars too. "USD/EUR" says nothing for sure.
+    """
     header = raw_table.renamed_columns.get(column, column)
     currencies = _find_stated(parser, header).currencies
     accepted = _accepted_currencies(parser)
-    return any(codes & accepted for codes in currencies) and not _foreign(
-        currencies, accepted
+    codes = set(codes)
+    return bool(currencies) and all(
+        found & accepted and not found & codes for found in currencies
     )
 
 
@@ -489,7 +550,12 @@ def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldS
     unit = None
     if len({parser.units[unit] for unit in stated.units}) == 1:
         unit = stated.units[0]
-    elif stated.percent and parser.allow_percent and not stated.units:
+    elif (
+        stated.percent
+        and parser.allow_percent
+        and not stated.units
+        and column not in raw_table.number_columns  # a cell of 12.5% holds 0.125
+    ):
         # 12.5 under "Discount (%)" is 12.5%. With nothing above 1 the numbers
         # may be shares already: header_conflict reports that.
         plain = _plain_numbers(parser, raw_table.df[column].to_list())
@@ -520,11 +586,16 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
         conflict = f"in {stated.foreign[0]!r}"
     plain: list[float] = []
     percent = isinstance(parser, FloatParser) and parser.allow_percent
+    percent = percent and column not in raw_table.number_columns
     if conflict is not None or (percent and stated.percent):
         plain = _plain_numbers(parser, raw_table.df[column].to_list())
     if conflict is None and any(plain) and max(map(abs, plain)) <= 1:
-        conflict = "in '%'"
+        conflict = SHARES
     return conflict if plain else None  # else every value says its own unit
+
+
+#: The conflict of numbers that may be shares or percentages: 0.5 under "(%)".
+SHARES = "in '%'"
 
 
 class ForeignCurrency(T.NamedTuple):
@@ -537,6 +608,8 @@ class ForeignCurrency(T.NamedTuple):
 
 #: Share of the values that must be currencies in a column of currencies.
 MIN_CURRENCY_RATE = 0.8
+#: Longer cells are no names of currencies.
+MAX_CURRENCY_CHARS = 30
 
 
 def find_foreign_currency(
@@ -550,7 +623,8 @@ def find_foreign_currency(
     found = []
     for column in columns if accepted else ():
         values = [raw for raw in raw_table.df[column].to_list() if raw]
-        values = [raw for raw in values if not parser.parse(raw).is_null]
+        empty = {raw for raw in set(values) if parser.parse(raw).is_null}
+        values = [raw for raw in values if raw not in empty]
         meant = {raw: _currency_of(raw) for raw in dict.fromkeys(values)}
         known = [codes for raw in values if (codes := meant[raw])]
         if not known or len(known) < MIN_CURRENCY_RATE * len(values):
@@ -566,6 +640,8 @@ def find_foreign_currency(
 
 def _currency_of(value: str) -> frozenset[str] | None:
     """The currency that a cell names and nothing else."""
+    if len(value) > MAX_CURRENCY_CHARS:
+        return None
     code = value.strip().upper()
     if code in _OTHER_CODES:
         return frozenset([code])
@@ -656,10 +732,6 @@ def _preferred_order(parser: DateParser | DatetimeParser) -> str:
     return "month"
 
 
-def _in_digits(value: float) -> str:
-    return f"{Decimal(str(value)).normalize():f}"
-
-
 def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading:
     n_for, against, either = 0, [], None
     whole = isinstance(parser, IntParser)
@@ -681,11 +753,12 @@ def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading
         elif not _THREE_DIGITS.fullmatch(number):
             n_for += 1
         elif either is None:
-            # What would be loaded, in the field's own unit, and what the other way.
-            other = parser.parse(text.replace(number, number.replace(point, "")))
-            if other.ok:
-                value = parser.parse(text).value
-                either = (text, _in_digits(value), _in_digits(other.value))
+            # As the file writes it, with its unit or sign: the other way round,
+            # the point separates thousands.
+            digits = number.replace(point, "")
+            if parser.parse(text.replace(number, digits)).ok:
+                read_as = text.replace(number, number.replace(point, "."))
+                either = (text, read_as, text.replace(number, digits))
     return Reading(n_for, against, either)
 
 
@@ -741,13 +814,13 @@ def find_second_readings(
     if all(reading.either is None for reading in readings.values()):
         return []
     evidence = list(readings.values())
-    spec = next(iter(specs.values()))
-    evidence += [
-        _read_column(spec, raw_table, column)
-        for column in unused
-        if column not in raw_table.number_columns
-        and _is_telling(spec, raw_table, column)
-    ]
+    for column in unused:
+        if column in raw_table.number_columns:
+            continue
+        for spec in specs.values():
+            if _is_telling(spec, raw_table, column):
+                evidence.append(_read_column(spec, raw_table, column))
+                break
     anywhere = sum(reading.n_for for reading in evidence)
     against_anywhere = [text for reading in evidence for text in reading.against]
     found = []

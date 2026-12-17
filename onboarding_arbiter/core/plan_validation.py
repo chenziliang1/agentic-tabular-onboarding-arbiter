@@ -42,7 +42,7 @@ from .notation import (
     find_foreign_currency,
     find_second_readings,
     header_conflict,
-    names_its_currency,
+    header_rules_out,
     spec_for_column,
 )
 from .parsers import FloatParser, IntParser
@@ -899,20 +899,22 @@ def _check_currency_columns(
     """
     mapped = {m.source_column: m.field_name for m in plan.mappings}
     free = [column for column in raw_table.columns if column not in mapped]
-    amounts: dict[ForeignCurrency, list[str]] = {}
+    # Amounts kept in the same currencies are one question for each column of codes.
+    amounts: dict[tuple[ForeignCurrency, tuple[str, ...]], list[str]] = {}
+    found: dict[tuple[str, ...], list[ForeignCurrency]] = {}
     for column, name in mapped.items():
         parser = specs[name].parser if name in specs else None
-        if (
-            column in raw_table.columns
-            and isinstance(parser, FloatParser)
-            and not names_its_currency(parser, raw_table, column)
-        ):
-            for foreign in find_foreign_currency(parser, raw_table, free):
-                amounts.setdefault(foreign, []).append(column)
+        if column not in raw_table.columns or not isinstance(parser, FloatParser):
+            continue
+        symbols = tuple(parser.currency_symbols)
+        if symbols not in found:
+            found[symbols] = find_foreign_currency(parser, raw_table, free)
+        for foreign in found[symbols]:
+            if not header_rules_out(parser, raw_table, column, foreign.currencies):
+                amounts.setdefault((foreign, symbols), []).append(column)
     issues = []
-    for foreign, columns in amounts.items():
+    for (foreign, symbols), columns in amounts.items():
         names = ", ".join(f"{mapped[column]} (`{column}`)" for column in columns)
-        symbols = specs[mapped[columns[0]]].parser.currency_symbols
         expected = " or ".join(symbols)
         codes = ", ".join(foreign.currencies)
         amounts_in_words = " and ".join(map(raw_table.in_words, columns))
