@@ -108,6 +108,86 @@ class TestIntParser:
     def test_failed(self, raw):
         assert_failed(IntParser().parse(raw))
 
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("(500)", -500.0),
+            ("($1,200.50)", -1200.5),
+            ("$ (3)", -3.0),
+            ("(0)", 0.0),
+            ("500", 500.0),
+            ("-5", -5.0),
+        ],
+    )
+    def test_parentheses(self, raw, value):
+        parser = FloatParser(allow_parentheses=True)
+        assert_ok(parser.parse(raw), value)
+        assert parser.to_canonical(parser.parse(raw).value) == repr(value)
+        assert "(500) means -500" in parser.describe()
+
+    @pytest.mark.parametrize("raw", ["(-5)", "-(5)", "(5", "()", "((5))", "(a)"])
+    def test_bad_parentheses(self, raw):
+        assert_failed(FloatParser(allow_parentheses=True).parse(raw))
+
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("1.234,56", 1234.56),
+            ("12,5", 12.5),
+            ("1.234", 1234.0),
+            ("1.234.567 EUR", 1234567.0),
+            ("-0,5", -0.5),
+        ],
+    )
+    def test_decimal_comma(self, raw, value):
+        parser = FloatParser(decimal_comma=True, currency_symbols=("EUR",))
+        assert_ok(parser.parse(raw), value)
+
+    @pytest.mark.parametrize("raw", ["1,234.56", "12.5", "1.23,4.5"])
+    def test_decimal_comma_does_not_guess(self, raw):
+        assert_failed(FloatParser(decimal_comma=True).parse(raw))
+
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("12 kg", 12.0),
+            ("1,250 g", 1.25),
+            ("1250G", 1.25),
+            ("3", 3.0),
+            ("1.1 t", 1100.0),
+            ("0.07t", 70.0),
+            ("-2 kg", -2.0),
+        ],
+    )
+    def test_units(self, raw, value):
+        parser = FloatParser(units={"kg": 1, "g": 0.001, "t": 1000})
+        assert_ok(parser.parse(raw), value)
+        assert "kg = 1, g = 0.001, t = 1000" in parser.describe()
+
+    @pytest.mark.parametrize(
+        "raw", ["12 mg", "kg", "12 kg kg", "1e999999999999999999g"]
+    )
+    def test_unknown_unit(self, raw):
+        assert_failed(FloatParser(units={"kg": 1, "g": 0.001}).parse(raw))
+
+    def test_units_with_money(self):
+        parser = FloatParser(
+            units={"K": 1000, "M": 1e6}, allow_parentheses=True, decimal_comma=True
+        )
+        assert_ok(parser.parse("$1,2k"), 1200.0)
+        assert_ok(parser.parse("(1,2 M $)"), -1200000.0)
+
+    @pytest.mark.parametrize(
+        "units", [{"": 1}, {"m2": 1}, {"g": 0}, {"g": float("inf")}, {"m": 1, "M": 1e6}]
+    )
+    def test_bad_units(self, units):
+        with pytest.raises(ValidationError):
+            FloatParser(units=units)
+
+    def test_nothing_more_is_read_unless_declared(self):
+        for raw in ("(500)", "1.2K", "12 kg", "1.234,56", "12,5"):
+            assert_failed(FloatParser().parse(raw))
+
     def test_no_thousands_sep(self):
         parser = IntParser(allow_thousands_sep=False)
         assert_failed(parser.parse("1,200"))
@@ -151,6 +231,86 @@ class TestFloatParser:
         assert_ok(parser.parse("1,000 %"), 10.0)
         assert_failed(FloatParser().parse("12.5%"))
         assert "percent" in parser.describe()
+
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("(500)", -500.0),
+            ("($1,200.50)", -1200.5),
+            ("$ (3)", -3.0),
+            ("(0)", 0.0),
+            ("500", 500.0),
+            ("-5", -5.0),
+        ],
+    )
+    def test_parentheses(self, raw, value):
+        parser = FloatParser(allow_parentheses=True)
+        assert_ok(parser.parse(raw), value)
+        assert parser.to_canonical(parser.parse(raw).value) == repr(value)
+        assert "(500) means -500" in parser.describe()
+
+    @pytest.mark.parametrize("raw", ["(-5)", "-(5)", "(5", "()", "((5))", "(a)"])
+    def test_bad_parentheses(self, raw):
+        assert_failed(FloatParser(allow_parentheses=True).parse(raw))
+
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("1.234,56", 1234.56),
+            ("12,5", 12.5),
+            ("1.234", 1234.0),
+            ("1.234.567 EUR", 1234567.0),
+            ("-0,5", -0.5),
+        ],
+    )
+    def test_decimal_comma(self, raw, value):
+        parser = FloatParser(decimal_comma=True, currency_symbols=("EUR",))
+        assert_ok(parser.parse(raw), value)
+
+    @pytest.mark.parametrize("raw", ["1,234.56", "12.5", "1.23,4.5"])
+    def test_decimal_comma_does_not_guess(self, raw):
+        assert_failed(FloatParser(decimal_comma=True).parse(raw))
+
+    @pytest.mark.parametrize(
+        "raw, value",
+        [
+            ("12 kg", 12.0),
+            ("1,250 g", 1.25),
+            ("1250G", 1.25),
+            ("3", 3.0),
+            ("1.1 t", 1100.0),
+            ("0.07t", 70.0),
+            ("-2 kg", -2.0),
+        ],
+    )
+    def test_units(self, raw, value):
+        parser = FloatParser(units={"kg": 1, "g": 0.001, "t": 1000})
+        assert_ok(parser.parse(raw), value)
+        assert "kg = 1, g = 0.001, t = 1000" in parser.describe()
+
+    @pytest.mark.parametrize(
+        "raw", ["12 mg", "kg", "12 kg kg", "1e999999999999999999g"]
+    )
+    def test_unknown_unit(self, raw):
+        assert_failed(FloatParser(units={"kg": 1, "g": 0.001}).parse(raw))
+
+    def test_units_with_money(self):
+        parser = FloatParser(
+            units={"K": 1000, "M": 1e6}, allow_parentheses=True, decimal_comma=True
+        )
+        assert_ok(parser.parse("$1,2k"), 1200.0)
+        assert_ok(parser.parse("(1,2 M $)"), -1200000.0)
+
+    @pytest.mark.parametrize(
+        "units", [{"": 1}, {"m2": 1}, {"g": 0}, {"g": float("inf")}, {"m": 1, "M": 1e6}]
+    )
+    def test_bad_units(self, units):
+        with pytest.raises(ValidationError):
+            FloatParser(units=units)
+
+    def test_nothing_more_is_read_unless_declared(self):
+        for raw in ("(500)", "1.2K", "12 kg", "1.234,56", "12,5"):
+            assert_failed(FloatParser().parse(raw))
 
     def test_no_thousands_sep(self):
         parser = FloatParser(allow_thousands_sep=False, currency_symbols=())

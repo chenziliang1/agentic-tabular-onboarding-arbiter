@@ -108,6 +108,36 @@ OnboardingConfig(
 )
 ```
 
+## 说清楚一个字段
+
+文字说不清的, 给例子. `examples` 是属于这个字段的值, `counter_examples` 是看着像, 其实不是的值, 并写明它是什么:
+
+```python
+FieldSpec(
+    field_name="weight",
+    display_name="Weight",
+    description="Weight of the parcel in kilograms.",
+    parser=FloatParser(units={"kg": 1, "g": 0.001}),
+    required=False,
+    examples=("12.5 kg", "800 g"),
+    counter_examples={"12 m3": "volume"},
+)
+```
+
+数字的写法在 `FloatParser` 上声明. 默认认 `1,234.50` 和 `$`; 下面几种要打开才认, 因为同样的文字可以是两个数, 猜错了不会有任何提示:
+
+| 设置 | 读成 |
+| --- | --- |
+| `currency_symbols=("$", "EUR")` | `EUR 5` 是 5 |
+| `allow_parentheses=True` | `(500)` 是 -500 |
+| `decimal_comma=True` | `1.234,56` 是 1234.56. 打开后 `1,234.56` 不再能读 |
+| `units={"K": 1000, "M": 1000000}` | `1.2K` 是 1200. 重量, 时长等单位也这样换算 |
+| `allow_percent=True` | `12.5%` 是 0.125 |
+
+日期的写法在 `DateParser` 的 `formats` 里列出. `2026-10-05`, 以及 Excel 和数据库导出的 `2026-10-05 00:00:00`, 不列也能读.
+
+## 字段之间的关系
+
 字段之间有固定关系时 (例如下单不晚于发货, 净额加税额等于总额), 在设置里声明, 代码会逐行检查: 见 [字段之间的关系](docs/03-arbitration.md#字段之间的关系).
 
 ## 在代码里使用

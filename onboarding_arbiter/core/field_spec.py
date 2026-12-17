@@ -93,6 +93,8 @@ class FieldSpec(BaseModel):
     is_long_text: bool = Field(default=False)  #: Free text written by people, sentences rather than words. Its columns are ranked by length, because any column parses as text.
     candidate_columns: tuple[str, ...] = Field(default=())  #: Column names that match exactly after normalization (tier 1).
     keywords: tuple[str, ...] = Field(default=())  #: Words that make a column name a likely match (tier 2).
+    examples: tuple[str, ...] = Field(default=())  #: Values that belong to this field, as a file may write them; for long text one or two passages. They show what a description can only describe.
+    counter_examples: dict[str, str] = Field(default_factory=dict)  #: Values that look like this field but belong elsewhere, each with what it is instead.
     on_parse_error: Policy = Field(default=Policy.DROP_ROW)  #: A non-empty cell fails to parse.
     on_null: Policy = Field(default=Policy.DROP_ROW)  #: A non-nullable field has an empty cell.
     on_duplicate: Policy = Field(default=Policy.ERROR)  #: A distinct field has a repeated value.
@@ -131,7 +133,20 @@ class FieldSpec(BaseModel):
             )
         if self.keywords:
             lines.append(f"column name keywords: {', '.join(self.keywords)}")
+        if self.examples:
+            lines.append("example values, made up, not from this file:")
+            lines += [f"- {_one_line(value)}" for value in self.examples]
+        if self.counter_examples:
+            lines.append("not this field, though it may look like it:")
+            lines += [
+                f"- {_one_line(value)} ({_one_line(reason)})"
+                for value, reason in self.counter_examples.items()
+            ]
         return "\n".join(lines)
+
+
+def _one_line(text: str) -> str:
+    return " ".join(text.split())
 
 
 def _yes_no(flag: bool) -> str:
@@ -164,6 +179,16 @@ def _check_one_field(name: str, spec: FieldSpec) -> list[str]:
             errors.append(f"{name}: long text needs a StrParser without a regex")
         if spec.is_distinct:
             errors.append(f"{name}: long text cannot be distinct")
+    for example in spec.examples:
+        parsed = spec.parser.parse(example)
+        if not parsed.ok or parsed.is_null:
+            errors.append(
+                f"{name}: example {example!r} is no value of this field: "
+                f"{parsed.error or 'it reads as empty'}"
+            )
+    both = set(spec.examples) & set(spec.counter_examples)
+    if both:
+        errors.append(f"{name}: both an example and a counter example: {sorted(both)}")
     if spec.on_null in (Policy.SET_NULL, Policy.KEEP_FIRST):
         errors.append(f"{name}: on_null cannot be {spec.on_null.value}")
     if spec.on_parse_error == Policy.KEEP_FIRST:

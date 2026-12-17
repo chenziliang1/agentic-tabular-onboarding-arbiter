@@ -17,9 +17,11 @@ union a :class:`~.field_spec.FieldSpec` holds.
 from __future__ import annotations
 
 import datetime
+import math
 import re
 import typing as T
 import zoneinfo
+from decimal import Decimal
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -38,6 +40,8 @@ _INT_PLAIN_PATTERN = re.compile(r"^[+-]?\d+$")
 _INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?\d{1,3}(,\d{3})+$")
 _FLOAT_PLAIN_PATTERN = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 _FLOAT_THOUSANDS_PATTERN = re.compile(r"^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$")
+#: Turns 1.234,56 into 1,234.56.
+_SWAP_MARKS = str.maketrans(".,", ",.")
 
 
 def _normalize_text(text: str) -> str:
@@ -261,6 +265,9 @@ class FloatParser(BaseParser):
     """
     A decimal number, optionally with thousands separators, a currency symbol,
     or a trailing percent sign (divided by 100).
+
+    The rest must be declared, because the same text can mean two numbers:
+    ``1.234`` is a thousand times more in a file with decimal commas.
     """
 
     # fmt: off
@@ -268,7 +275,37 @@ class FloatParser(BaseParser):
     allow_thousands_sep: bool = Field(default=True)  #: Accept ``1,234.50``.
     currency_symbols: tuple[str, ...] = Field(default=("$",))  #: Stripped from either end, case-insensitive.
     allow_percent: bool = Field(default=False)  #: Accept ``12.5%`` as 0.125.
+    allow_parentheses: bool = Field(default=False)  #: Accept ``(500)`` as -500, as accountants write it.
+    decimal_comma: bool = Field(default=False)  #: The comma is the decimal mark and the point separates thousands: ``1.234,56``.
+    units: dict[str, float] = Field(default_factory=dict)  #: Units that may follow the number, each with its worth in the field's own unit, such as ``{"kg": 1, "g": 0.001}`` or ``{"K": 1000, "M": 1000000}``. A number without one is in the field's own unit.
     # fmt: on
+
+    @model_validator(mode="after")
+    def _check_units(self) -> FloatParser:
+        seen: dict[str, float] = {}
+        for unit, worth in self.units.items():
+            if not unit.strip() or re.search(r"[\d.,()%+-]", unit):
+                raise ValueError(f"{unit!r} cannot be a unit: it reads as a number")
+            if not (math.isfinite(worth) and worth > 0):
+                raise ValueError(f"the worth of unit {unit!r} must be above zero")
+            if seen.setdefault(unit.lower(), worth) != worth:
+                raise ValueError(
+                    f"unit {unit!r} has another worth in other letters; upper and "
+                    "lower case are read alike"
+                )
+        return self
+
+    def _split_unit(self, body: str) -> tuple[str, float | None]:
+        """
+        The number before a unit, and the unit's worth; None without a unit.
+        """
+        match = re.fullmatch(r"(.*[\d.,])\s*([^\d.,\s].*)", body)
+        if match is None:
+            return body, None
+        for unit, worth in self.units.items():
+            if unit.strip().lower() == match[2].lower():
+                return match[1], worth
+        return body, None
 
     def _strip_currency(self, text: str) -> str:
         sign = ""
@@ -288,21 +325,45 @@ class FloatParser(BaseParser):
 
     def _parse_text(self, text: str) -> ParseResult:
         body = self._strip_currency(text)
+        negative = False
+        if self.allow_parentheses:
+            # The currency may stand on either side: $(500) and ($500).
+            inside = re.fullmatch(r"\((.*)\)", body)
+            if inside is not None:
+                body = self._strip_currency(inside[1].strip())
+                if body.startswith(("+", "-")):
+                    return ParseResult.failure(f"{text!r} has two signs")
+                negative = True
         scale = 1.0
+        worth = None
         if self.allow_percent and body.endswith("%"):
             body = body[:-1].strip()
             scale = 0.01
-        if _FLOAT_PLAIN_PATTERN.match(body):
-            return ParseResult.success(float(body) * scale)
-        if self.allow_thousands_sep and _FLOAT_THOUSANDS_PATTERN.match(body):
-            return ParseResult.success(float(body.replace(",", "")) * scale)
-        return ParseResult.failure(f"{text!r} is not a number")
+        elif self.units:
+            body, worth = self._split_unit(body)
+        if self.decimal_comma:
+            body = body.translate(_SWAP_MARKS)
+        if not _FLOAT_PLAIN_PATTERN.match(body):
+            if not (self.allow_thousands_sep and _FLOAT_THOUSANDS_PATTERN.match(body)):
+                return ParseResult.failure(f"{text!r} is not a number")
+            body = body.replace(",", "")
+        if worth is None:
+            value = float(body) * scale
+        else:
+            try:
+                # Exactly, so that 1.1 K is 1100 and not 1100.0000000000002.
+                value = float(Decimal(body) * Decimal(str(worth)))
+            except ArithmeticError:
+                return ParseResult.failure(f"{text!r} is too large")
+        return ParseResult.success(-value if negative and value else value)
 
     def describe(self) -> str:
         """
         One line describing what this parser accepts.
         """
         parts = ["decimal number"]
+        if self.decimal_comma:
+            parts.append("with a decimal comma (1.234,56)")
         if self.allow_thousands_sep:
             parts.append("thousands separators allowed")
         if self.currency_symbols:
@@ -310,6 +371,13 @@ class FloatParser(BaseParser):
             parts.append(f"currency symbols allowed ({symbols})")
         if self.allow_percent:
             parts.append("percent allowed")
+        if self.allow_parentheses:
+            parts.append("(500) means -500")
+        if self.units:
+            units = ", ".join(
+                f"{unit} = {worth:g}" for unit, worth in self.units.items()
+            )
+            parts.append(f"units allowed ({units}; without one it counts as 1)")
         return ", ".join(parts)
 
     def dtype(self) -> pl.DataType:

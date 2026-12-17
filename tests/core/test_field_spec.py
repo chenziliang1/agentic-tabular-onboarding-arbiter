@@ -108,6 +108,15 @@ class TestFieldSpec:
         essay = make_qty(parser=StrParser(), is_long_text=True)
         assert "long text: yes" in essay.render_for_agent()
 
+    def test_render_examples(self):
+        spec = make_qty(
+            examples=("1,200", "7"), counter_examples={"12 boxes": "what a box\nholds"}
+        )
+        assert spec.render_for_agent().endswith(
+            "example values, made up, not from this file:\n- 1,200\n- 7\n"
+            "not this field, though it may look like it:\n- 12 boxes (what a box holds)"
+        )
+
 
 class TestCheckFieldDefEnum:
     def test_valid(self):
@@ -213,3 +222,23 @@ class TestCheckFieldDefEnum:
             ),
             "tier 1 name 'Order-No' of quantity collides with order_id",
         )
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        (
+            dict(examples=("many",)),
+            "quantity: example 'many' is no value of this field",
+        ),
+        (dict(examples=("n/a",)), "reads as empty"),
+        (
+            dict(examples=("7",), counter_examples={"7": "x"}),
+            "both an example and a counter example",
+        ),
+    ],
+)
+def test_examples_must_be_true(changes, message):
+    fields = make_enum(order_id=make_id(), quantity=make_qty(**changes))
+    with pytest.raises(FieldDefEnumError, match=message):
+        check_field_def_enum(fields)
