@@ -224,8 +224,8 @@ source column for a target field. Tier: 1 exact name, 2 keyword in the name, 3
 similar name, 4 no name match. Parse rate: share of non-empty values that fit
 the field's type. **Bold** marks the field's top candidate, and "partial" one
 that is doubtful because many values do not parse. A dash means the column is
-no candidate: it is empty, or hardly any value parses. "fits" means it could
-hold the field, but ranked below the shortlist.
+no candidate: it is empty, or hardly any value parses. "below" means there was
+no room for it on the shortlist: others fit better, or just as well.
 
 {% set columns = context.columns | map(attribute="column") | list %}
 {% set header = ["field"] %}
@@ -233,7 +233,7 @@ hold the field, but ranked below the shortlist.
 {% set rows = [] %}
 {% for field in context.fields %}
 {% set cells = {} %}
-{% for column in field.further %}{% set _ = cells.update({column: "fits"}) %}{% endfor %}
+{% for column in field.further %}{% set _ = cells.update({column: "below"}) %}{% endfor %}
 {% for c in field.candidates %}
 {% set evidence = "t" ~ c.name_tier ~ " · " ~ (c.parse_rate | pct) ~ (" · partial" if c.compatibility == "partial" else "") %}
 {% set _ = cells.update({c.column: ("**" ~ evidence ~ "**") if loop.first else evidence}) %}

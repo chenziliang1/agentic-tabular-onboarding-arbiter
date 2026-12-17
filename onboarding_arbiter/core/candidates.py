@@ -139,7 +139,7 @@ class FieldContext(BaseModel):
     # fmt: off
     field_name: str = Field(description="The target field, described under Target fields in the system prompt.")
     candidates: list[Candidate] = Field(default_factory=list, description="Shortlist of source columns that could hold the field: compatible ones, best first, then partial ones. A column is left out when it is entirely empty or hardly any of its values parse as the field's type. An empty list means no column fits.")
-    further: list[str] = Field(default_factory=list, description="Columns that could hold the field as well but did not fit on the shortlist, best first. Nothing but their rank speaks against them: when no candidate convinces you, the right one is among these.")
+    further: list[str] = Field(default_factory=list, description="Columns that could hold the field as well but did not fit on the shortlist, best first; of the last ones only a part of the values may parse. When no candidate convinces you, look at these before you conclude that the file has no column for the field.")
     # fmt: on
 
 
@@ -480,7 +480,7 @@ def rank_candidates(
     The shortlist of one field, best first.
 
     Compatible columns come first, up to ``max_candidates`` and those that tie
-    with the last of them (``max_tied``). Partial ones, below
+    with the last of them (``max_tied``), apart from how typical their values look. Partial ones, below
     the field's ``min_parse_rate`` but not below ``partial_parse_rate``, follow
     with a limit of their own, so they never push a compatible one out. What
     does not fit on the list is named in ``further``, so that no column that
@@ -507,8 +507,12 @@ def rank_candidates(
             # Length says which texts are long, not which one is meant.
             stays = candidate.median_length >= ranking_config.long_text_chars
         else:
-            last, this = (_sort_key(c, ranking_config) for c in (kept[-1], candidate))
-            stays = last == this
+            # Typical values come first, but do not push the others off the list.
+            last, this = (
+                _sort_key(c.model_copy(update={"looks_typical": True}), ranking_config)
+                for c in (kept[-1], candidate)
+            )
+            stays = this <= last
         if not stays:
             break
         kept.append(candidate)

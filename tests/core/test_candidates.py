@@ -258,6 +258,24 @@ class TestHowValuesAreWritten:
         # The others may still hold amounts: none goes missing.
         assert len(field.candidates) + len(field.further) == 21
 
+    def test_whole_amounts_keep_their_place_while_there_is_room(self, tmp_path):
+        """Typical values go first, but they do not shorten the list."""
+        lines = [
+            "Held\tSum 1\tSum 2",
+            *(f"{150 + r}\t{r}.50\t{r}.25" for r in range(10)),
+        ]
+        table = write_table(tmp_path, "\n".join(lines) + "\n")
+        spec = FieldSpec(
+            field_name="deposit",
+            display_name="Deposit",
+            description="Deposit held.",
+            parser=FloatParser(),
+            required=False,
+        )
+        field = rank_candidates(spec, table, RankingConfig())
+        assert [c.column for c in field.candidates] == ["Sum 1", "Sum 2", "Held"]
+        assert field.further == []
+
     def test_sentences_are_the_last_to_be_codes(self, tmp_path):
         spec = ORDER_ID.model_copy(update={"is_distinct": False})
         field = rank_candidates(spec, self.table(tmp_path), RankingConfig())
