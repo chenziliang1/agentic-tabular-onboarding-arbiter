@@ -121,6 +121,8 @@ class CaseScore(BaseModel):
     status: Status = Field()  #: Final status of the run.
     expected_status: Status = Field()  #: Final status of a correct run.
     total_tokens: int = Field(default=0)  #: Tokens of the agent run; 0 without one.
+    cache_read_tokens: int = Field(default=0)  #: Those of them read from the provider's cache, which cost much less.
+    output_tokens: int = Field(default=0)  #: Those of them the model wrote, which cost more.
     seconds: float = Field(default=0.0)  #: Wall time of the agent run; 0 without one.
     # fmt: on
 
@@ -192,6 +194,8 @@ def score_case(
         status=result.status,
         expected_status=case.expected_status,
         total_tokens=0 if run is None else run.total_tokens,
+        cache_read_tokens=0 if run is None else run.cache_read_tokens,
+        output_tokens=0 if run is None else run.output_tokens,
         seconds=0.0 if run is None else run.seconds,
     )
 

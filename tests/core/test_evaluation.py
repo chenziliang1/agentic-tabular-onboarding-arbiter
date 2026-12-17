@@ -71,14 +71,16 @@ class TestGoldenCase:
 
 class TestScoreCase:
     def test_correct_run(self):
-        run = AgentRun(total_tokens=1000, seconds=2.0)
+        tokens = dict(total_tokens=1000, cache_read_tokens=700, output_tokens=50)
+        run = AgentRun(**tokens, seconds=2.0)
         score = score_case(FIELDS, CLEAN, result_of(CLEAN.plan(), agent_run=run))
         assert isinstance(score, CaseScore)
         assert (score.fields, score.correct_fields) == (3, 3)
         assert (score.required_fields, score.correct_required_fields) == (2, 2)
         assert score.silent_errors == []
         assert score.status_ok is True
-        assert (score.total_tokens, score.seconds) == (1000, 2.0)
+        assert tokens.items() <= score.model_dump().items()
+        assert score.seconds == 2.0
 
     def test_issue_on_a_correct_mapping_still_counts(self):
         plan = CLEAN.plan()
