@@ -602,3 +602,31 @@ def test_no_column_in_play_is_not_an_ambiguity(table):
     reports = {"note": said(None, "other")}
     checked, _ = gate(table, reports)
     assert (checked.issues[0].kind, checked.issues[0].candidates) == ("other", [])
+
+
+class TestSuggestions:
+    """What a person reads must fit what is asked."""
+
+    def ask(self, table, name, report, column):
+        checked, _ = gate(table, {name: report}, {name: column})
+        (issue,) = [i for i in checked.issues if i.field_name == name]
+        return issue.suggestion
+
+    def test_two_columns(self, table):
+        text = self.ask(table, "quantity", said("Packs", "ambiguous"), "Broken")
+        assert "Say which of them holds Quantity: `Broken` or `Packs`" in text
+
+    def test_one_column(self, table):
+        text = self.ask(table, "quantity", said("Packs", "ambiguous"), "Packs")
+        assert text.startswith("Confirm that `Packs` holds Quantity.")
+
+    def test_no_column_for_an_optional_field(self, table):
+        text = self.ask(
+            table, "note", said(None, confidence=0.4, rivals=["Remark"]), None
+        )
+        assert "If `Remark` holds Note, say so" in text
+        assert "nothing has to change" in text
+
+    def test_no_column_at_all(self, table):
+        text = self.ask(table, "note", said(None, confidence=0.4), None)
+        assert text.startswith("If the file has no Note, confirm that")

@@ -102,7 +102,7 @@ class ValidationConfig(BaseModel):
     # fmt: off
     review_threshold: float = Field(default=0.7, ge=0.0, le=1.0)  #: A mapping below this confidence needs review; FieldSpec.review_threshold overrides it.
     allow_column_reuse: bool = Field(default=False)  #: Whether one source column may feed several fields.
-    review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another column has the same name tier (1 to 3) and parse rate.
+    review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another column has the same name tier (1 to 3) and parse rate, or when an optional field has no column although an unused one has its exact name.
     field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
     field_sums: list[FieldSum] = Field(default_factory=list)  #: Fields that add up to another field. One row that does not add up needs review.
     field_sizes: list[FieldSizes] = Field(default_factory=list)  #: Number fields whose sizes never decrease along a row, ignoring the sign. One row that breaks this needs review.
@@ -699,9 +699,73 @@ def _check_rejected_columns(
                     f"values parse, below the {min_parse_rate:.0%} this field requires. "
                     f"{who}Values that fail: {examples}."
                 ),
-                suggestion=f"Write every {spec.display_name} value in one accepted format: {spec.parser.describe()}.",
+                suggestion=_suggest_for_exact_name(spec, column, source),
             )
     return None
+
+
+def _suggest_for_exact_name(spec: FieldSpec, column: str, source: str | None) -> str:
+    """
+    What to do about a column that has a field's exact name but not its values.
+    With another column in its place, it is more likely misnamed than broken.
+    """
+    name = spec.display_name
+    values = f"write every value in it in one accepted format: {spec.parser.describe()}"
+    if source is not None:
+        return (
+            f"If `{source}` holds {name}, confirm it, and from now on name it {name!r} and `{column}` "
+            f"after what it holds. Only if `{column}` is the right one, {values}."
+        )
+    if spec.required:
+        return f"If `{column}` holds {name}, {values}. Otherwise give it another name, and add a column for {name}."
+    return f"If `{column}` holds {name}, {values}. Otherwise give it another name; {name} is optional."
+
+
+def _check_left_out(
+    mapping: ColumnMapping,
+    spec: FieldSpec,
+    raw_table: RawTable,
+    used_columns: set[str],
+    threshold: float,
+    ranking_config: RankingConfig,
+) -> MappingIssue | None:
+    """
+    An ambiguous issue when an optional field is left without a column although
+    an unused one fits: one with its exact name, or, when the agent was not
+    sure, one with a similar name. Nobody would notice the missing values.
+    """
+    if mapping.source_column is not None or spec.required:
+        return None
+    sure = mapping.confidence >= threshold
+    fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
+    fitting = []
+    for column in raw_table.columns:
+        header = raw_table.renamed_columns.get(column, column)
+        tier = match_name(spec, header, fuzzy_threshold)[0]
+        if column in used_columns or tier > (1 if sure else 3):
+            continue
+        candidate = assess_column(spec, raw_table, column, ranking_config)
+        if candidate.compatibility == "compatible":
+            fitting.append(column)
+    if not fitting:
+        return None
+    names = " and ".join(f"`{column}`" for column in fitting)
+    plural = len(fitting) > 1
+    reason = mapping.rationale.strip() or "no reason given"
+    return MappingIssue(
+        field_name=spec.field_name,
+        kind="ambiguous",
+        candidates=fitting,
+        message=(
+            f"{spec.field_name} would stay empty, although {names} {'have' if plural else 'has'} a name and values "
+            f"that fit it and {'are' if plural else 'is'} not used. The agent found no column for it "
+            f"({mapping.confidence:.2f}): {reason}"
+        ),
+        suggestion=(
+            f"Say whether {names} {'hold' if plural else 'holds'} {spec.display_name}. If not, the file can stay "
+            "as it is: the field is optional."
+        ),
+    )
 
 
 def _check_empty_column(
@@ -855,6 +919,34 @@ def _check_second_readings(
     return issues
 
 
+def _with_reasons(
+    issues: list[MappingIssue], found: list[MappingIssue]
+) -> list[MappingIssue]:
+    """
+    The issues of a plan, where an agent that gave no reason is helped out by
+    what code found about the same field, or at least does not stay silent.
+    """
+    result = []
+    for issue in issues:
+        if not issue.message.strip():
+            same = [
+                other
+                for other in found
+                if (other.field_name, other.kind) == (issue.field_name, issue.kind)
+            ]
+            update = {"message": f"the agent reported {issue.kind} without a reason"}
+            if same:
+                candidates = list(
+                    dict.fromkeys([*issue.candidates, *same[0].candidates])
+                )
+                update = {"message": same[0].message, "candidates": candidates}
+                if not issue.suggestion.strip():
+                    update["suggestion"] = same[0].suggestion
+            issue = issue.model_copy(update=update)
+        result.append(issue)
+    return result
+
+
 def rechecked(issue: MappingIssue) -> bool:
     """
     Whether validation itself finds an issue again, word for word, if it still
@@ -884,14 +976,15 @@ def validate_plan(
     - column reuse, unless ``allow_column_reuse``;
     - per mapping: a required field without a column, or with an empty one;
       confidence below the field's review threshold; then a rejected column (``review_rejected_columns``),
-      or else a tie with another column (``review_ties``);
+      or else a tie with another column, or an unused column that fits an
+      optional field without one (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
     - a header or a column that gives amounts another unit or currency, and
       dates and numbers that could be read in two ways;
     - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
 
     What code only doubts goes to ``settled`` instead when a person confirmed
-    the mapping: a column that is mostly empty, a rejected column, or a tie. So do broken rules between fields
+    the mapping: a column that is mostly empty, a rejected column, a tie, or an unused one. So do broken rules between fields
     and unclear values, when all fields concerned were confirmed and the person
     has seen the problem: then the plan comes with it in ``settled``. The other problems stay issues.
 
@@ -909,6 +1002,7 @@ def validate_plan(
     specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
     new_issues = _check_structure(plan, list(specs), raw_table.columns)
     settled: list[MappingIssue] = []
+    asked = {issue.field_name for issue in plan.issues}
     if not validation_config.allow_column_reuse:
         new_issues.extend(_check_reused_columns(plan))
     for mapping in plan.mappings:
@@ -940,7 +1034,7 @@ def validate_plan(
                         f"confidence {mapping.confidence:.2f} of {spec.field_name} <- {mapping.source_column!r} "
                         f"is below the review threshold {threshold:.2f}: {mapping.rationale}"
                     ),
-                    suggestion=f"confirm which column holds {spec.display_name}, or rename it to {spec.display_name!r}",
+                    suggestion=f"Confirm that `{mapping.source_column}` holds {spec.display_name}, or say which column does, and name that column {spec.display_name!r}.",
                 )
             )
             continue
@@ -956,6 +1050,10 @@ def validate_plan(
                 if m.field_name != mapping.field_name and m.source_column
             }
             tie = _check_tie(mapping, spec, raw_table, context, used, ranking_config)
+            if mapping.field_name not in asked:
+                tie = tie or _check_left_out(
+                    mapping, spec, raw_table, used, threshold, ranking_config
+                )
             if tie is not None:
                 doubts.append(tie)
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))
@@ -980,7 +1078,7 @@ def validate_plan(
             decided = not unconfirmed & set(conflict.candidates)
             known = (conflict.kind, conflict.message) in seen
             (settled if decided and known else new_issues).append(conflict)
-    issues = list(plan.issues)
+    issues = _with_reasons(plan.issues, new_issues)
     reported = {(issue.field_name, issue.kind) for issue in plan.issues}
     for issue in new_issues:
         if issue.field_name is not None and (issue.field_name, issue.kind) in reported:

@@ -213,7 +213,7 @@ class TestRenderReport:
             in lines
         )
         assert "| 2 | 2026-10-05 | 2026-10-04 |" in lines
-        assert any(line.startswith("**What to change in the file:**") for line in lines)
+        assert any(line.startswith("**What to do:**") for line in lines)
         assert "### 2. `order_id`: values repeat" in lines
         assert "| `A1` | 1, 2 |" in lines
         assert "## Result tables" not in text
@@ -263,7 +263,7 @@ class TestRenderReport:
         )
         text = render_report(result)
         assert "### 1. The plan: something else needs a decision" in text
-        assert "**What to change" not in text
+        assert "**What to do" not in text
 
     def test_agent_run(self, tmp_path):
         run = AgentRun(

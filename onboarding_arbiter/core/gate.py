@@ -361,7 +361,7 @@ class _Gate:
             decided = f"`{mapping.source_column}`"
         parts = [f"{name} needs a person: {ruling.reason}."]
         kind = "ambiguous"
-        suggestion = f"Confirm which column holds {self.specs[name].display_name}, or rename it to {self.specs[name].display_name!r}."
+        suggestion = self._suggest(name, candidates, mapping.source_column)
         if stance.kind == "missing":
             kind = "other"
             parts.append(f"The arbiter chose {decided}: {mapping.rationale}")
@@ -388,6 +388,27 @@ class _Gate:
             candidates=candidates,
             message=" ".join(parts),
             suggestion=suggestion,
+        )
+
+    def _suggest(self, name: str, candidates: list[str], decided: str | None) -> str:
+        """
+        What to do about a field that agents disagree on or are not sure of.
+        """
+        spec = self.specs[name]
+        label = spec.display_name
+        listed = " or ".join(f"`{column}`" for column in candidates)
+        if decided is not None:
+            question = f"Confirm that {listed} holds {label}"
+            if len(candidates) > 1:
+                question = f"Say which of them holds {label}: {listed}"
+            return f"{question}. From now on, name that column {label!r}."
+        if spec.required:
+            return f"Say which column holds {label}, or add one named {label!r}."
+        if not candidates:
+            return f"If the file has no {label}, confirm that; nothing has to change, the field is optional."
+        return (
+            f"If {listed} holds {label}, say so, and name that column {label!r}. If the file has no "
+            f"{label}, confirm that; nothing has to change, the field is optional."
         )
 
 

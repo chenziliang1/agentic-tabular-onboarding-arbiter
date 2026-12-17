@@ -873,3 +873,63 @@ class TestEmptyRequiredColumn:
         table = write_table(tmp_path, "ID\tQty\tMemo\nA1\t1\t\nA2\t2\t\n")
         plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
         assert validate(FIELDS, table, plan).is_resolved
+
+
+class TestLeftOut:
+    """An optional field without a column, though one is there for it."""
+
+    FIELDS = make_fields(order_id_spec(), quantity_spec(), note_spec())
+    ROWS = "ID\tQty\tNote\tNotes\nA1\t1\tx\ty\nA2\t2\tx\tz\n"
+
+    def check(self, tmp_path, rows=ROWS, confidence=0.95, rationale="r", **sources):
+        plan = plan_of(**{"order_id": "ID", "quantity": "Qty", "note": None} | sources)
+        plan.mappings[-1] = mapping("note", None, confidence, rationale)
+        return validate(self.FIELDS, write_table(tmp_path, rows), plan)
+
+    def test_an_exact_name(self, tmp_path):
+        (issue,) = self.check(tmp_path).issues
+        assert (issue.field_name, issue.kind) == ("note", "ambiguous")
+        assert issue.candidates == ["Note"]
+        assert "would stay empty, although `Note` has a name" in issue.message
+        assert "the field is optional" in issue.suggestion
+
+    def test_a_similar_name_only_when_the_agent_was_not_sure(self, tmp_path):
+        rows = self.ROWS.replace("Note\t", "Extra\t")
+        assert self.check(tmp_path, rows).is_resolved
+        (issue,) = self.check(tmp_path, rows, 0.3, "").issues
+        assert issue.candidates == ["Notes"]
+        assert "(0.30): no reason given" in issue.message
+
+    def test_nothing_is_missed(self, tmp_path):
+        rows = self.ROWS.replace("Note\tNotes", "Extra\tMore")
+        assert self.check(tmp_path, rows, 0.3).is_resolved
+        rows = self.ROWS.replace("\tx\t", "\t\t")  # it is there, but empty
+        assert self.check(tmp_path, rows).is_resolved
+
+    def test_a_person_may_leave_it_empty(self, tmp_path):
+        table = write_table(tmp_path, self.ROWS)
+        plan = plan_of(order_id="ID", quantity="Qty", note=None)
+        plan.mappings[-1].confirmed = True
+        checked = validate(self.FIELDS, table, plan)
+        assert checked.is_resolved
+        assert [issue.kind for issue in checked.settled] == ["ambiguous"]
+
+
+class TestSuggestions:
+    def test_a_misnamed_column_is_not_a_broken_one(self, tmp_path):
+        rows = "ID\tQuantity\tPacks\nA1\tred\t1\nA2\tblue\t2\n"
+        plan = plan_of(order_id="ID", quantity="Packs", note=None)
+        (issue,) = validate(FIELDS, write_table(tmp_path, rows), plan).issues
+        assert issue.suggestion.startswith("If `Packs` holds Quantity, confirm it")
+
+    def test_an_agent_without_a_reason(self, tmp_path):
+        table = write_table(tmp_path, "ID\tQty\nA1\t1\nA2\tx\n")
+        plan = plan_of(order_id="ID", quantity="Qty", note=None)
+        plan.issues = [
+            MappingIssue(field_name="quantity", kind="bad_values", message=" "),
+            MappingIssue(field_name="note", kind="other", message=""),
+        ]
+        values, other = validate(FIELDS, table, plan).issues
+        assert "only 50% of its values parse" in values.message
+        assert "accepted format" in values.suggestion
+        assert other.message == "the agent reported other without a reason"
