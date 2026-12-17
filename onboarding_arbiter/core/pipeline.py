@@ -38,7 +38,12 @@ from .executor import OnboardingResult, execute, needs_review_result
 from .field_agent import FieldAgentConfig, run_field_agents
 from .field_spec import check_field_def_enum
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
-from .plan_validation import ValidationConfig, attach_issue_evidence, validate_plan
+from .plan_validation import (
+    ValidationConfig,
+    attach_issue_evidence,
+    check_field_orders,
+    validate_plan,
+)
 from .read_table import FileFormat, read_table
 from .workspace import Workspace
 
@@ -205,7 +210,8 @@ def onboard(
     :param mapping_step: a replacement for the agents, returning a plan.
     :param extra_tools: Strands tools added to every agent's tools; they must be
         safe to call from several threads at once.
-    :raises ValueError: if the arguments contradict each other.
+    :raises ValueError: if the arguments contradict each other, or a field
+        order in the settings does not fit the schema.
     :raises SubagentsFailedError: if every subagent failed, which means the
         model cannot be used at all.
     :raises FieldDefEnumError: if the Field Def Enum is invalid.
@@ -234,6 +240,7 @@ def onboard(
             )
     ranking_config = onboarding_config.ranking
     check_field_def_enum(field_def_enum)
+    check_field_orders(field_def_enum, onboarding_config.validation)
     raw_table = read_table(path, file_format=file_format)
     context = build_mapping_context(
         field_def_enum, raw_table, ranking_config=ranking_config

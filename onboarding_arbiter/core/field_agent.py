@@ -21,6 +21,7 @@ from .agent import (
     ModelSource,
     OnboardingSession,
     ToolCallLog,
+    cross_field_facts,
     new_agent,
     start,
     sum_attempts,
@@ -101,7 +102,9 @@ def build_field_system_prompt(
         row_no_column=ROW_NO_COLUMN,
         context_fields=describe_model(FieldBrief),
         review_threshold=validation_config.review_threshold_for(spec),
-        cross_field_notes=agent_config.cross_field_notes,
+        cross_field_notes=cross_field_facts(
+            [spec, *other_specs], agent_config, validation_config
+        ),
         extra_instructions=agent_config.extra_instructions,
     )
 

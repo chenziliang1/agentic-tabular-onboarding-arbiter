@@ -37,7 +37,7 @@ from strands.types.exceptions import (
 
 from .candidates import MappingContext, RankingConfig, compute_evidence
 from .candidates import compare_columns as _compare_columns
-from .field_spec import iter_field_specs
+from .field_spec import FieldSpec, iter_field_specs
 from .mapping_plan import (
     AgentRun,
     ColumnMapping,
@@ -46,7 +46,7 @@ from .mapping_plan import (
     MappingPlan,
     ToolUsage,
 )
-from .plan_validation import ValidationConfig
+from .plan_validation import ValidationConfig, describe_field_order
 from .read_table import ROW_NO_COLUMN, RawTable, clip_value
 from .templating import (
     TEMPLATES_DIR,
@@ -97,7 +97,7 @@ class AgentConfig(BaseModel):
 
     # fmt: off
     max_turns: int = Field(default=DEFAULT_MAX_TURNS, ge=1)  #: Most model turns before the agent must answer.
-    cross_field_notes: list[str] = Field(default_factory=list)  #: Facts relating fields, such as "order_date is never later than ship_date".
+    cross_field_notes: list[str] = Field(default_factory=list)  #: Facts relating fields, such as "net_amount plus tax_amount equals gross_amount". Put orders in ValidationConfig.field_orders instead: agents are told those too, and code checks them.
     extra_instructions: list[str] = Field(default_factory=list)  #: Anything else the agent must follow, in plain language.
     system_prompt_template: Path | None = Field(default=None)  #: Replaces the default system prompt template.
     user_prompt_template: Path | None = Field(default=None)  #: Replaces the default user message template.
@@ -105,8 +105,8 @@ class AgentConfig(BaseModel):
 
 
 #: An issue the agent can raise, or "none" when the field is decided: every
-#: :data:`~.mapping_plan.IssueKind` except invalid_plan, which only plan
-#: validation raises. A test keeps the two lists in step.
+#: :data:`~.mapping_plan.IssueKind` except order_conflict and invalid_plan,
+#: which only plan validation raises. A test keeps the two lists in step.
 DecisionIssueKind = T.Literal[
     "none", "no_candidate", "ambiguous", "bad_values", "duplicate_identifier", "other"
 ]
@@ -216,6 +216,22 @@ def tool_summary(agent_tool: T.Any) -> dict[str, str]:
     }
 
 
+def cross_field_facts(
+    specs: T.Iterable[FieldSpec],
+    agent_config: AgentConfig,
+    validation_config: ValidationConfig,
+) -> list[str]:
+    """
+    What every agent is told about how fields relate: the field orders that
+    plan validation checks, then the notes.
+    """
+    by_name = {spec.field_name: spec for spec in specs}
+    orders = [
+        describe_field_order(order, by_name) for order in validation_config.field_orders
+    ]
+    return [*orders, *agent_config.cross_field_notes]
+
+
 def build_system_prompt(
     field_def_enum: type[enum.Enum],
     tools: list[T.Any],
@@ -239,9 +255,10 @@ def build_system_prompt(
     template_path = (
         agent_config.system_prompt_template or DEFAULT_SYSTEM_PROMPT_TEMPLATE
     )
+    specs = list(iter_field_specs(field_def_enum))
     return render_template(
         template_path,
-        specs=list(iter_field_specs(field_def_enum)),
+        specs=specs,
         tools=[tool_summary(agent_tool) for agent_tool in tools],
         table_name=TABLE_NAME,
         row_no_column=ROW_NO_COLUMN,
@@ -250,7 +267,7 @@ def build_system_prompt(
         context_fields=describe_model(MappingContext),
         review_threshold=validation_config.review_threshold,
         allow_column_reuse=validation_config.allow_column_reuse,
-        cross_field_notes=agent_config.cross_field_notes,
+        cross_field_notes=cross_field_facts(specs, agent_config, validation_config),
         extra_instructions=agent_config.extra_instructions,
     )
 

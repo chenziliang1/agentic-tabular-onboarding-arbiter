@@ -22,6 +22,7 @@ from .agent import (
     ModelSource,
     OnboardingSession,
     ToolCallLog,
+    cross_field_facts,
     new_agent,
     new_model,
     no_plan_returned,
@@ -239,7 +240,9 @@ def _ask_arbiter(
             row_no_column=ROW_NO_COLUMN,
             review_threshold=validation_config.review_threshold,
             allow_column_reuse=validation_config.allow_column_reuse,
-            cross_field_notes=agent_config.cross_field_notes,
+            cross_field_notes=cross_field_facts(
+                session.specs.values(), agent_config, validation_config
+            ),
             extra_instructions=agent_config.extra_instructions,
         )
         agent = new_agent(model, system_prompt, tools)

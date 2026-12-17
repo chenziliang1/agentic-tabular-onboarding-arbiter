@@ -11,12 +11,14 @@ plan that is not resolved.
 from __future__ import annotations
 
 import enum
+import itertools
 import typing as T
 from collections import Counter
 
 from pydantic import BaseModel, Field
 
 from .candidates import (
+    ORDERED_KINDS,
     MappingContext,
     RankingConfig,
     compare_columns,
@@ -47,6 +49,7 @@ class ValidationConfig(BaseModel):
     review_threshold: float = Field(default=0.7, ge=0.0, le=1.0)  #: A mapping below this confidence needs review; FieldSpec.review_threshold overrides it.
     allow_column_reuse: bool = Field(default=False)  #: Whether one source column may feed several fields.
     review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another shortlisted column has the same name tier (1 to 3) and parse rate.
+    field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
     review_rejected_columns: bool = Field(default=True)  #: Turn a mapping into an issue when it uses a column below the field's minimum parse rate, or ignores such a column that has the field's exact name.
     # fmt: on
 
@@ -57,6 +60,46 @@ class ValidationConfig(BaseModel):
         if spec.review_threshold is not None:
             return spec.review_threshold
         return self.review_threshold
+
+
+def _is_time(spec: FieldSpec) -> bool:
+    return spec.parser.kind in ("date", "datetime")
+
+
+def describe_field_order(order: tuple[str, ...], specs: dict[str, FieldSpec]) -> str:
+    """
+    One of ``field_orders`` as a sentence for agents and people, such as
+    "order_date is never later than ship_date."
+    """
+    more = "later" if _is_time(specs[order[0]]) else "larger"
+    steps = zip(order, order[1:], strict=False)
+    return ", and ".join(f"{a} is never {more} than {b}" for a, b in steps) + "."
+
+
+def check_field_orders(
+    field_def_enum: type[enum.Enum], validation_config: ValidationConfig
+) -> None:
+    """
+    Check that every field order can be checked with this schema.
+
+    :raises ValueError: if an order names fewer than two fields, a field twice,
+        an unknown field, or fields whose values cannot be compared.
+    """
+    specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
+    for order in validation_config.field_orders:
+        if len(order) < 2 or len(set(order)) < len(order):
+            raise ValueError(f"field order {order} needs two or more different fields")
+        unknown = [name for name in order if name not in specs]
+        if unknown:
+            raise ValueError(f"field order {order} names unknown fields: {unknown}")
+        parsers = [specs[name].parser for name in order]
+        # A datetime with a timezone cannot be compared with one without.
+        types = {(p.kind, getattr(p, "timezone", None) is None) for p in parsers}
+        if len(types) > 1 or parsers[0].kind not in ORDERED_KINDS:
+            raise ValueError(
+                f"field order {order} needs fields of one type that has an order "
+                f"({', '.join(ORDERED_KINDS)}), all with a timezone or all without"
+            )
 
 
 def _check_structure(
@@ -175,6 +218,71 @@ def _check_identifier(
             )
         ]
     return []
+
+
+def _check_field_order(
+    plan: MappingPlan,
+    order: tuple[str, ...],
+    specs: dict[str, FieldSpec],
+    raw_table: RawTable,
+) -> MappingIssue | None:
+    """
+    An order_conflict issue when the mapped columns break one of
+    ``field_orders`` in any row. Every pair of mapped fields is compared, so an
+    unmapped field or an empty value in the middle hides nothing. Which field
+    has the wrong column cannot be known, so the issue names no field. Empty
+    values and values that fail to parse are left to the executor.
+    """
+    row_nos = raw_table.df[ROW_NO_COLUMN].to_list()
+    columns: dict[str, str] = {}
+    values: dict[str, list[T.Any]] = {}
+    for field_name in order:
+        mapping = plan.get_mapping(field_name)
+        if mapping is not None and mapping.source_column in raw_table.columns:
+            parse = specs[field_name].parser.parse
+            raws = raw_table.df[mapping.source_column].to_list()
+            columns[field_name] = mapping.source_column
+            values[field_name] = [parse(raw).value for raw in raws]
+    more = "later" if _is_time(specs[order[0]]) else "larger"
+    conflicts = []
+    involved: set[str] = set()
+    bad_row_nos: set[int] = set()
+    for a, b in itertools.combinations(columns, 2):
+        compared = [
+            (row_no, value_a > value_b)
+            for row_no, value_a, value_b in zip(
+                row_nos, values[a], values[b], strict=True
+            )
+            if value_a is not None and value_b is not None
+        ]
+        broken = [row_no for row_no, is_broken in compared if is_broken]
+        if broken:
+            involved |= {a, b}
+            bad_row_nos.update(broken)
+            conflicts.append(
+                f"{a} (`{columns[a]}`) is {more} than {b} (`{columns[b]}`) "
+                f"in {len(broken)} of {len(compared)} rows"
+            )
+    if not conflicts:
+        return None
+    candidates = list(dict.fromkeys(columns[f] for f in order if f in involved))
+    header, rows = _sample_rows(
+        raw_table, candidates, sorted(bad_row_nos)[:MAX_EVIDENCE_ROWS]
+    )
+    return MappingIssue(
+        field_name=None,
+        kind="order_conflict",
+        candidates=candidates,
+        message=(
+            f"In correct data, {describe_field_order(order, specs)} "
+            f"With the chosen columns, {'; '.join(conflicts)}."
+        ),
+        suggestion=(
+            "Check which column holds which field, and name the columns after what they mean. "
+            "If the columns are right, correct the rows that break the order."
+        ),
+        evidence=IssueEvidence(sample_columns=header, sample_rows=rows),
+    )
 
 
 def _check_tie(
@@ -306,7 +414,9 @@ def validate_plan(
     - per mapping: a required field without a column; confidence below the
       field's review threshold; then a rejected column (``review_rejected_columns``),
       or else a tie with another shortlisted column (``review_ties``);
-    - repeated identifier values, when the identifier's duplicate policy is ERROR.
+    - repeated identifier values, when the identifier's duplicate policy is ERROR;
+    - rows that break one of ``field_orders``, which must have passed
+      :func:`check_field_orders`.
 
     :param context: the Mapping Context the plan was made from; the tie check
         reads its shortlists.
@@ -364,6 +474,10 @@ def validate_plan(
             if tie is not None:
                 new_issues.append(tie)
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))
+    for order in validation_config.field_orders:
+        conflict = _check_field_order(plan, order, specs, raw_table)
+        if conflict is not None:
+            new_issues.append(conflict)
     issues = list(plan.issues)
     reported = {(issue.field_name, issue.kind) for issue in plan.issues}
     for issue in new_issues:
@@ -487,7 +601,8 @@ def attach_issue_evidence(
     - no_candidate and bad_values: how every column fares for the field;
     - duplicate_identifier: the repeated values and their rows.
 
-    Issues without a known field, or of other kinds, are left as they are.
+    Issues without a known field, or of other kinds, are left as they are. So is
+    the evidence of an order_conflict, which the check itself attaches.
     """
     if ranking_config is None:
         ranking_config = RankingConfig()
@@ -496,7 +611,7 @@ def attach_issue_evidence(
     for issue in plan.issues:
         spec = specs.get(issue.field_name or "")
         columns = [column for column in issue.candidates if column in raw_table.columns]
-        evidence = None
+        evidence = issue.evidence
         if spec is not None:
             if issue.kind == "ambiguous" and columns:
                 evidence = _evidence_for_columns(

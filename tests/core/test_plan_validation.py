@@ -1,4 +1,5 @@
 import enum
+import re
 
 import pytest
 
@@ -8,12 +9,15 @@ from onboarding_arbiter.core.candidates import (
 )
 from onboarding_arbiter.core.field_spec import Policy
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
+from onboarding_arbiter.core.parsers import DatetimeParser
 from onboarding_arbiter.core.plan_validation import (
     ValidationConfig,
     attach_issue_evidence,
+    check_field_orders,
+    describe_field_order,
     validate_plan,
 )
-from onboarding_arbiter.core.read_table import RawTable
+from onboarding_arbiter.core.read_table import ROW_NO_COLUMN, RawTable
 from tests.fixtures import (
     make_fields,
     mapping,
@@ -401,3 +405,112 @@ class TestAttachIssueEvidence:
         )
         issues = attach_issue_evidence(FIELDS, table, plan).issues
         assert [issue.evidence for issue in issues] == [None, None]
+
+
+def date_spec(field_name: str, **overrides):
+    return order_date_spec(
+        field_name=field_name,
+        display_name=field_name,
+        **{"required": False, "keywords": (), **overrides},
+    )
+
+
+class TestFieldOrders:
+    FIELDS = make_fields(
+        order_id_spec(),
+        date_spec("ordered"),
+        date_spec("shipped"),
+        date_spec("arrived"),
+    )
+    ORDER = ("ordered", "shipped", "arrived")
+    CONFIG = ValidationConfig(field_orders=[ORDER])
+
+    def check(self, tmp_path, rows, **sources):
+        table = write_table(tmp_path, "ID\tA\tB\tC\n" + rows)
+        sources = {"ordered": "A", "shipped": "B", "arrived": "C", **sources}
+        plan = plan_of(order_id="ID", **sources)
+        plan = validate(self.FIELDS, table, plan, self.CONFIG)
+        return attach_issue_evidence(self.FIELDS, table, plan).issues
+
+    def test_equal_values_are_in_order(self, tmp_path):
+        rows = "1\t2026-01-01\t2026-01-01\t2026-01-02\n"
+        assert self.check(tmp_path, rows) == []
+
+    def test_swapped_columns(self, tmp_path):
+        rows = (
+            "1\t2026-01-01\t2026-01-02\t2026-01-03\n"
+            "2\t2026-02-01\t2026-02-02\t2026-02-03\n"
+        )
+        [issue] = self.check(tmp_path, rows, ordered="B", shipped="A")
+        assert (issue.field_name, issue.kind) == (None, "order_conflict")
+        assert issue.candidates == ["B", "A"]  # arrived is in order with both
+        assert "ordered is never later than shipped" in issue.message
+        assert (
+            "ordered (`B`) is later than shipped (`A`) in 2 of 2 rows" in issue.message
+        )
+        assert issue.evidence.sample_columns == [ROW_NO_COLUMN, "B", "A"]
+        assert len(issue.evidence.sample_rows) == 2
+
+    def test_one_row_is_enough_and_is_shown(self, tmp_path):
+        good = "".join(f"{i}\t2026-01-01\t2026-01-02\t2026-01-03\n" for i in range(20))
+        rows = good + "20\t2026-05-05\t2026-01-02\t2026-06-03\n"
+        [issue] = self.check(tmp_path, rows)
+        assert "in 1 of 21 rows" in issue.message
+        assert [r[1:] for r in issue.evidence.sample_rows] == [
+            ["2026-05-05", "2026-01-02"]
+        ]
+
+    @pytest.mark.parametrize("middle", ["", "someday"])
+    def test_a_gap_in_the_middle_hides_nothing(self, tmp_path, middle):
+        rows = f"1\t2026-01-09\t{middle}\t2026-01-03\n"
+        assert "ordered (`A`) is later than arrived (`C`)" in str(
+            [i.message for i in self.check(tmp_path, rows)]
+        )
+        [issue] = self.check(tmp_path, rows, shipped=None)
+        assert issue.candidates == ["A", "C"]
+
+    def test_unreadable_values_and_missing_columns_are_left_to_others(self, tmp_path):
+        rows = "1\tsoon\t\t2026-01-03\n"
+        kinds = [i.kind for i in self.check(tmp_path, rows, arrived="Nope")]
+        assert "order_conflict" not in kinds
+
+    def test_numbers(self, tmp_path):
+        fields = make_fields(
+            order_id_spec(),
+            quantity_spec(),
+            quantity_spec(field_name="limit", candidate_columns=()),
+        )
+        table = write_table(tmp_path, "ID\tQty\tLimit\n1\t10\t9\n")
+        plan = plan_of(order_id="ID", quantity="Qty", limit="Limit")
+        config = ValidationConfig(field_orders=[("quantity", "limit")])
+        [issue] = validate(fields, table, plan, config).issues
+        assert "quantity is never larger than limit." in issue.message
+
+    def test_description(self):
+        specs = {f.value.field_name: f.value for f in self.FIELDS}
+        assert describe_field_order(self.ORDER, specs) == (
+            "ordered is never later than shipped, and shipped is never later than arrived."
+        )
+
+    @pytest.mark.parametrize(
+        "order, error",
+        [
+            (("ordered",), "two or more"),
+            (("ordered", "ordered"), "two or more"),
+            (("ordered", "nope"), "unknown fields: ['nope']"),
+            (("order_id", "text"), "has an order"),
+            (("ordered", "at"), "one type"),
+            (("at", "at_utc"), "timezone"),
+        ],
+    )
+    def test_orders_that_cannot_be_checked(self, order, error):
+        formats = ("%Y-%m-%d %H:%M",)
+        fields = make_fields(
+            order_id_spec(),
+            note_spec(field_name="text"),
+            date_spec("ordered"),
+            date_spec("at", parser=DatetimeParser(formats=formats)),
+            date_spec("at_utc", parser=DatetimeParser(formats=formats, timezone="UTC")),
+        )
+        with pytest.raises(ValueError, match=re.escape(error)):
+            check_field_orders(fields, ValidationConfig(field_orders=[order]))

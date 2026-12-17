@@ -3,13 +3,17 @@ The hard cases: the data really says what the golden answers claim, and the
 deterministic part of the flow reaches the golden outcome with correct agents.
 """
 
+import itertools
+
 import pytest
 
 from onboarding_arbiter.api import (
+    GoldenCase,
     fixed_plan_step,
     iter_field_specs,
     onboard,
     read_table,
+    render_report,
     score_case,
 )
 from onboarding_arbiter.use_cases.shipment_ledger import (
@@ -66,4 +70,45 @@ def test_golden_plan_end_to_end(case):
     )
     assert result.status == case.expected_status
     score = score_case(ShipmentFields, case, result)
+    assert score.correct_fields == score.fields
+
+
+def onboard_with(case, **dates):
+    """One agent that gets everything right but the given dates, or leaves out others."""
+    plan = case.plan()
+    sources = {m.field_name: m.source_column for m in plan.mappings} | dates
+    step = fixed_plan_step(
+        GoldenCase(path=case.path, sources=sources, expected_status="success").plan()
+    )
+    return onboard(
+        ShipmentFields,
+        case.path,
+        mapping_step=step,
+        onboarding_config=ONBOARDING_CONFIG,
+    )
+
+
+@pytest.mark.parametrize("case", GOLDEN_CASES[:3], ids=lambda case: case.filename)
+def test_every_mix_up_of_the_dates_is_caught(case):
+    """Case 3 is the file where an agent once swapped two dates and nothing noticed."""
+    dates = {f: c for f, c in case.sources.items() if f.endswith("_date") and c}
+    for columns in itertools.permutations(dates.values()):
+        mixed = dict(zip(dates, columns, strict=True))
+        result = onboard_with(case, **mixed)
+        if mixed == dates:
+            assert result.status == "success"
+            continue
+        assert [i.kind for i in result.plan.issues] == ["order_conflict"]
+        assert score_case(ShipmentFields, case, result).silent_errors == []
+        report = render_report(result)
+        assert "rows contradict the order of its fields" in report
+        assert "**Rows from the file**" in report
+
+
+@pytest.mark.parametrize("dates", [("Date 1", "Date 2"), ("Date 2", "Date 1")])
+def test_a_guess_about_undecidable_dates_is_caught(dates):
+    case = GOLDEN_CASES[3]
+    result = onboard_with(case, order_date=dates[0], ship_date=dates[1])
+    score = score_case(ShipmentFields, case, result)
+    assert (result.status, score.silent_errors) == ("needs_review", [])
     assert score.correct_fields == score.fields
