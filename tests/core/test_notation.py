@@ -1,3 +1,4 @@
+import polars as pl
 import pytest
 
 from onboarding_arbiter.core.candidates import (
@@ -22,10 +23,15 @@ from onboarding_arbiter.core.parsers import (
 )
 from onboarding_arbiter.core.pipeline import fixed_plan_step, onboard
 from onboarding_arbiter.core.plan_validation import validate_plan
+from onboarding_arbiter.core.read_table import read_table
 from onboarding_arbiter.core.report import render_report
 from tests.fixtures import make_fields, order_id_spec, plan_of, write_file, write_table
 
 MONEY = FloatParser(currency_symbols=("$", "USD"))
+YUAN = FloatParser(currency_symbols=("¥", "元"))
+THOUSANDS = FloatParser(currency_symbols=("$", "USD"), units={"K": 1000, "M": 1000000})
+HOURS = FloatParser(currency_symbols=(), units={"h": 1, "min": 1 / 60})
+AREA = FloatParser(currency_symbols=(), units={"sqm": 1, "sq ft": 0.0929})
 WEIGHT = FloatParser(units={"kg": 1, "t": 1000, "lb": 0.45359237})
 
 
@@ -54,6 +60,21 @@ class TestUnitOfTheHeader:
             ("Weight [t]", "t"),
             ("Weight (kg)", "kg"),
             ("Weight in lb per machine", "lb"),
+            ("weight_per_machine_lb", "lb"),
+            ("Weight (per machine, lb)", "lb"),
+            ("Weight (lbs)", "lb"),
+            ("LBS", "lb"),
+            ("Pounds", "lb"),
+            ("Weight lbs net", "lb"),
+            ("Weight (kgs)", "kg"),
+            ("weight_kilograms", "kg"),
+            ("Weight (net, t)", "t"),
+            ("Weight in t", "t"),
+            ("Weight（t）", "t"),
+            ("Weight (吨)", "t"),
+            ("重量公斤", "kg"),
+            ("重量（单位：千克）", "kg"),
+            ("Weight (S/M/T)", None),
             ("Weight", None),
             ("Weight t", None),  # one letter may stand for anything
             ("Weight (kg/lb)", None),
@@ -102,14 +123,79 @@ class TestConflict:
             (MONEY, "TOT (USD k)", "in 'k'"),
             (MONEY, "Total in cents", "in 'cents'"),
             (MONEY, "Total ('000)", "in '000'"),
-            (MONEY, "Total (000's)", "in '000s'"),
+            (MONEY, "Total (000's)", "in '000'"),
             (MONEY, "Total K", None),
             (MONEY, "Percent of total", None),
             (FloatParser(units={"k": 1000}), "Total (k)", None),
             (IntParser(), "Qty (thousands)", "in 'thousands'"),
             (IntParser(), "Qty (dozen)", "in 'dozen'"),
             (IntParser(), "Qty 2", None),
-            (WEIGHT, "Weight (lbs)", "in 'lbs'"),
+            (MONEY, "Net ($CAD)", "in CAD"),
+            (MONEY, "Total (CAD $)", "in CAD"),
+            (MONEY, "Amount $ AUD", "in AUD"),
+            (MONEY, "Total (MX$)", "in MXN"),
+            (MONEY, "Total (NT$)", "in TWD"),
+            (MONEY, "Total (Canadian dollars)", "in CAD"),
+            (MONEY, "Total (US dollars)", None),
+            (MONEY, "price_per_day_eur", "in EUR"),
+            (MONEY, "Rate (per day, EUR)", "in EUR"),
+            (MONEY, "Cost $K", "in 'k'"),
+            (MONEY, "Cost (USDk)", "in 'k'"),
+            (MONEY, "Total KUSD", "in 'k'"),
+            (MONEY, "Amount in K USD", "in 'k'"),
+            (MONEY, "Total USD mn", "in 'mn'"),
+            (MONEY, "Amount (thsd. USD)", "in 'thsd'"),
+            (MONEY, "Amount (x1000)", "in '000'"),
+            (MONEY, "Amount (in 1,000)", "in '1000'"),
+            (MONEY, "Revenue (M)", "in 'm'"),
+            (MONEY, "金额(千元)", "in CNY"),
+            (MONEY, "金额（千）", "in '千'"),
+            (MONEY, "金额(分)", "in '分'"),
+            (MONEY, "金额(欧元)", "in EUR"),
+            (MONEY, "金额(万美元)", "in '万'"),
+            (MONEY, "金额(美元)", None),
+            (MONEY, "公元日期", None),
+            (YUAN, "金额(千元)", "in '千'"),
+            (YUAN, "金额万元", "in '万'"),
+            (YUAN, "Total (¥)", None),
+            (YUAN, "Total (CNY)", None),
+            (YUAN, "Total (JPY)", "in JPY"),
+            (FloatParser(currency_symbols=("CNY", "RMB")), "金额(¥)", None),
+            (FloatParser(currency_symbols=("CAD",)), "Total ($)", None),
+            (FloatParser(currency_symbols=("CAD", "$")), "Total (USD)", "in USD"),
+            # Brackets that say something else.
+            (MONEY, "Total Cost (T&M)", None),
+            (MONEY, "Cost $ (M&A)", None),
+            (MONEY, "Cost (GL 6000)", None),
+            (MONEY, "Total (2000)", None),
+            (MONEY, "Price ($/m)", None),
+            (IntParser(), "Qty (Plant 1000)", None),
+            (IntParser(), "Qty (S/M/L)", None),
+            (FloatParser(), "Labor Hours (M-F)", None),
+            (FloatParser(), "Length (mm)", None),
+            (IntParser(), "Distance (m)", None),
+            (FloatParser(), "Temp (K)", None),
+            (FloatParser(), "Weight (pounds)", None),
+            (FloatParser(), "Hours (CAD)", None),
+            # Periods and units of another kind than the field's.
+            (THOUSANDS, "Revenue This Year", None),
+            (THOUSANDS, "Sales last month", None),
+            (THOUSANDS, "Sales (Year to Date)", None),
+            (THOUSANDS, "Spend last 12 months", None),
+            (THOUSANDS, "Revenue $K", None),
+            (THOUSANDS, "Revenue (thousands)", None),
+            (THOUSANDS, "Revenue (bn)", "in 'bn'"),
+            (HOURS, "Labor Hours", None),
+            (HOURS, "Hours this week", None),
+            (HOURS, "Duration (hrs)", None),
+            (HOURS, "Min Duration", None),
+            (HOURS, "duration_days", "in 'days'"),
+            (HOURS, "Duration (day)", "in 'day'"),
+            (AREA, "Area (sq ft)", None),
+            (AREA, "area_sq_ft", None),
+            (AREA, "Area (ha)", "in 'ha'"),
+            (WEIGHT, "Weight (000 lb)", "in '000'"),
+            (WEIGHT, "Weight (lbs)", None),
             (WEIGHT, "Weight ounces", "in 'ounces'"),
             (WEIGHT, "Weight (kg/lb)", "in kg or lb"),
             (WEIGHT, "Weight (kg)", None),
@@ -122,8 +208,46 @@ class TestConflict:
         assert header_conflict(spec_of(parser), table, header) == conflict
 
     def test_cells_that_say_their_unit(self, tmp_path):
-        table = table_of(tmp_path, "Weight (lbs)", "100 kg", "3 t")
-        assert header_conflict(spec_of(WEIGHT), table, "Weight (lbs)") is None
+        table = table_of(tmp_path, "Weight (oz)", "100 kg", "3 t")
+        assert header_conflict(spec_of(WEIGHT), table, "Weight (oz)") is None
+
+    @pytest.mark.parametrize(
+        "parser, header, unit",
+        [
+            (THOUSANDS, "Revenue ($K)", "K"),
+            (THOUSANDS, "Revenue USD mn", "M"),
+            (HOURS, "Minutes", "min"),
+            (AREA, "Area sq ft", "sq ft"),
+            (FloatParser(units={"m": 1, "km": 1000}), "Distance (m)", "m"),
+        ],
+    )
+    def test_applied_instead(self, tmp_path, parser, header, unit):
+        table = table_of(tmp_path, header, 100)
+        assert (
+            spec_for_column(spec_of(parser), table, header).parser.default_unit == unit
+        )
+
+
+class TestPercent:
+    PARSER = FloatParser(allow_percent=True)
+
+    @pytest.mark.parametrize("header", ["Discount (%)", "Tax rate percent"])
+    def test_the_header_gives_the_sign(self, tmp_path, header):
+        table = table_of(tmp_path, header, "12.5", "8", "5%", "0.5")
+        parser = spec_for_column(spec_of(self.PARSER), table, header).parser
+        values = [parser.parse(raw).value for raw in ("12.5", "8", "5%", "0.5")]
+        assert values == pytest.approx([0.125, 0.08, 0.05, 0.005])
+        assert header_conflict(spec_of(self.PARSER), table, header) is None
+        assert parser.in_words() == "a percentage, such as 12.5"
+
+    def test_shares_or_percentages(self, tmp_path):
+        """0.5 is half a percent here, or half of everything."""
+        table = table_of(tmp_path, "Discount (%)", "0.5", "1")
+        assert header_conflict(spec_of(self.PARSER), table, "Discount (%)") == "in '%'"
+
+    def test_signs_in_the_cells(self, tmp_path):
+        table = table_of(tmp_path, "Discount (%)", "12.5%", "8%")
+        assert header_conflict(spec_of(self.PARSER), table, "Discount (%)") is None
 
 
 FIELDS = make_fields(
@@ -186,10 +310,41 @@ class TestWholeRun:
         assert len(result.plan.settled) == 1
 
     @pytest.mark.parametrize(
-        "rows", [("A,1,1,1,USD", "B,1,1,1,$"), ("A,1,1,1,EUR", "B,1,1,1,Berlin")]
+        "rows",
+        [
+            ("A,1,1,1,USD", "B,1,1,1,$"),
+            ("A,1,1,1,EUR", "B,1,1,1,Berlin"),
+            ("A,1,1,1,ALL", "B,1,1,1,TOP"),
+        ],
     )
     def test_no_foreign_currency(self, tmp_path, rows):
         result, _ = run(tmp_path, "ID,Net,Tax,WT,Cur", *rows)
+        assert result.status == "success"
+
+    @pytest.mark.parametrize(
+        "cells", ["EUR EUR N/A", "EUR USD RON", "Euro Euro -", "EUR RSD XOF"]
+    )
+    def test_cells_of_a_currency_column(self, tmp_path, cells):
+        rows = [f"{i},1,1,1,{cell}" for i, cell in enumerate(cells.split())]
+        result, _ = run(tmp_path, "ID,Net,Tax,WT,Cur", *rows)
+        assert [i.kind for i in result.plan.issues] == ["unclear_values"]
+
+    def test_the_header_of_the_amounts_settles_it(self, tmp_path):
+        """EUR is the currency of another column, which is not used."""
+        result, _ = run(
+            tmp_path,
+            "ID,Net (USD),Tax ($),WT,Local Amount,Local Currency",
+            "A,1,1,1,2,EUR",
+            net="Net (USD)",
+            tax="Tax ($)",
+        )
+        assert result.status == "success"
+
+    def test_yuan(self, tmp_path):
+        fields = make_fields(order_id_spec(), spec_of(YUAN, "net"))
+        path = write_file(tmp_path, "ID\tNet\tCur\nA\t1\tCNY\n")
+        plan = plan_of(order_id="ID", net="Net")
+        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
         assert result.status == "success"
 
     def test_a_schema_that_keeps_the_currency(self, tmp_path):
@@ -300,6 +455,45 @@ class TestNumbersWithTwoReadings:
         rows = ["1.101"] * 9 + ["1.234.567", "12,50"]
         (found,) = second_readings(tmp_path, [spec_of(MONEY)], *rows)
         assert found.against == "1.234.567"
+
+    def test_the_values_that_would_be_loaded(self, tmp_path):
+        (found,) = second_readings(tmp_path, [spec_of(WEIGHT)], "1.101 t", "950 kg")
+        assert (found.read_as, found.could_be) == ("1101", "1101000")
+        parser = FloatParser(allow_parentheses=True)
+        (found,) = second_readings(tmp_path, [spec_of(parser)], "(1.101)")
+        assert (found.read_as, found.could_be) == ("-1.101", "-1101")
+
+
+class TestUnusedColumnsAreEvidence:
+    def find(self, tmp_path, spec, *rows):
+        table = write_table(tmp_path, "\n".join(["Used\tUnused", *rows]) + "\n")
+        return find_second_readings([("Used", spec)], table, ["Unused"])
+
+    @pytest.mark.parametrize(
+        "spec, used, unused, n_found",
+        [
+            (date_spec("sent"), "10/02/2026", "10/13/2026", 0),
+            (date_spec("sent"), "10/02/2026", "13/10/2026", 1),
+            (date_spec("sent"), "10/02/2026", "soon", 1),
+            (spec_of(MONEY), "1.101", "18.50", 0),
+            (spec_of(MONEY), "1.101", "v18.50", 1),
+        ],
+    )
+    def test_clear_values(self, tmp_path, spec, used, unused, n_found):
+        found = self.find(tmp_path, spec, f"{used}\t{unused}")
+        assert len(found) == n_found
+
+
+def test_number_cells_have_one_reading(tmp_path):
+    rows = {"ID": ["a", "b"], "Net": [1.125, 2.375], "Text": ["1.125", "2.375"]}
+    path = tmp_path / "numbers.xlsx"
+    pl.DataFrame(rows).write_excel(path)
+    table = read_table(path)
+    assert table.number_columns == ["Net"]
+    found = find_second_readings(
+        [("Net", spec_of(MONEY)), ("Text", spec_of(MONEY))], table
+    )
+    assert [reading.column for reading in found] == ["Text"]
 
 
 def test_one_question_for_all_dates(tmp_path):

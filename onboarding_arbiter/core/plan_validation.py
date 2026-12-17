@@ -42,6 +42,7 @@ from .notation import (
     find_foreign_currency,
     find_second_readings,
     header_conflict,
+    names_its_currency,
     spec_for_column,
 )
 from .parsers import FloatParser, IntParser
@@ -838,7 +839,8 @@ def _check_currency_columns(
     """
     An unclear_values issue for every column that names another currency than
     the mapped amounts are kept in. Not for one that feeds a field: such a
-    schema keeps the currency. Only fields that state their currency count.
+    schema keeps the currency. Only fields that state their currency count, and
+    only columns whose header does not already say that it is the right one.
     """
     mapped = {m.source_column: m.field_name for m in plan.mappings}
     free = [column for column in raw_table.columns if column not in mapped]
@@ -848,7 +850,7 @@ def _check_currency_columns(
         if (
             column in raw_table.columns
             and isinstance(parser, FloatParser)
-            and "currency_symbols" in parser.model_fields_set
+            and not names_its_currency(parser, raw_table, column)
         ):
             for foreign in find_foreign_currency(parser, raw_table, free):
                 amounts.setdefault(foreign, []).append(column)
@@ -891,8 +893,9 @@ def _check_second_readings(
         elif isinstance(spec.parser, (FloatParser, IntParser)):
             kinds["numbers"].append((column, spec))
     issues = []
+    unused = [column for column in raw_table.columns if column not in names]
     for kind, mapped in kinds.items():
-        found = find_second_readings(mapped, raw_table)
+        found = find_second_readings(mapped, raw_table, unused)
         if not found:
             continue
         first = next((reading for reading in found if reading.against), found[0])

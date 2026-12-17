@@ -29,6 +29,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 #: Strings treated as an empty cell, compared after stripping and lowercasing.
 DEFAULT_NULL_TOKENS: tuple[str, ...] = ("", "n/a", "na", "null", "none", "-")
 
+#: The unit of a number written as a percentage.
+PERCENT = "%"
+
 #: Range of the Typed Table's integer type.
 INT64_MIN = -(2**63)
 INT64_MAX = 2**63 - 1
@@ -338,7 +341,8 @@ class FloatParser(BaseParser):
                     f"unit {unit!r} has another worth in other letters; upper and "
                     "lower case are read alike"
                 )
-        if self.default_unit is not None and self.default_unit not in self.units:
+        known = [*self.units, PERCENT] if self.allow_percent else [*self.units]
+        if self.default_unit is not None and self.default_unit not in known:
             raise ValueError(f"{self.default_unit!r} is not one of the units")
         return self
 
@@ -386,8 +390,11 @@ class FloatParser(BaseParser):
                 negative = True
         scale = 1.0
         worth = None
-        if self.allow_percent and body.endswith("%"):
-            body = body[:-1].strip()
+        if self.allow_percent and (
+            body.endswith(PERCENT)
+            or (self.default_unit == PERCENT and self._split_unit(body)[1] is None)
+        ):
+            body = body.removesuffix(PERCENT).strip()
             scale = 0.01
         elif self.units:
             body, worth = self._split_unit(body)
@@ -422,7 +429,10 @@ class FloatParser(BaseParser):
             symbols = ", ".join(self.currency_symbols)
             parts.append(f"currency symbols allowed ({symbols})")
         if self.allow_percent:
-            parts.append("percent allowed")
+            plain = ""
+            if self.default_unit == PERCENT:
+                plain = "; a number without the sign is one too"
+            parts.append(f"percent allowed{plain}")
         if self.allow_parentheses:
             parts.append("(500) means -500")
         if self.units:
@@ -441,8 +451,14 @@ class FloatParser(BaseParser):
         text = f"a number, such as {example}"
         if self.currency_symbols and "currency_symbols" in self.model_fields_set:
             text += f", in {' or '.join(self.currency_symbols)}"
+        if self.default_unit == PERCENT:
+            return f"a percentage, such as {'12,5' if self.decimal_comma else '12.5'}"
+        if self.allow_percent:
+            text += f"; a percentage with its sign, such as {'12,5' if self.decimal_comma else '12.5'}%"
         own = [unit for unit, worth in self.units.items() if worth == 1]
-        others = [unit for unit, worth in self.units.items() if worth != 1]
+        if self.default_unit is not None:
+            own = [self.default_unit]
+        others = [unit for unit in self.units if unit not in own[:1]]
         if own:
             text += f", in {own[0]}"
         if others:

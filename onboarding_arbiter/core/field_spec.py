@@ -23,7 +23,7 @@ from .parsers import AnyParser, StrParser
 
 _SNAKE_CASE_PATTERN = re.compile(r"^[a-z][a-z0-9]*(_[a-z0-9]+)*$")
 _CHUNK_SPLIT_PATTERN = re.compile(r"[\W_]+")
-_CAMEL_TOKEN_PATTERN = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
+CAMEL_TOKEN_PATTERN = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+")
 
 
 def tokenize_name(name: str) -> list[str]:
@@ -42,7 +42,7 @@ def tokenize_name(name: str) -> list[str]:
         if not chunk:
             continue
         if chunk.isascii():
-            tokens.extend(part.lower() for part in _CAMEL_TOKEN_PATTERN.findall(chunk))
+            tokens.extend(part.lower() for part in CAMEL_TOKEN_PATTERN.findall(chunk))
         else:
             tokens.append(chunk.lower())
     return tokens

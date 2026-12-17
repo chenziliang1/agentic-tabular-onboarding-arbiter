@@ -18,101 +18,461 @@ a field's parser goes through, and for plan validation :func:`header_conflict`,
 from __future__ import annotations
 
 import datetime
+import functools
 import re
 import typing as T
+import unicodedata
+from decimal import Decimal
 
-from .field_spec import FieldSpec, tokenize_name
-from .parsers import DateParser, DatetimeParser, FloatParser, IntParser
+from .field_spec import CAMEL_TOKEN_PATTERN, FieldSpec
+from .parsers import PERCENT, DateParser, DatetimeParser, FloatParser, IntParser
 from .read_table import RawTable
 
-_BRACKETS = re.compile(r"[(\[{]([^)\]}]*)[)\]}]")
-_WORDS = re.compile(r"'?0{3}(?:'?s)?|[^\W\d_]+")
-#: A dollar sign with the letters that say whose, or another currency sign.
-_CURRENCY_SIGN = re.compile(r"[A-Za-z]{0,2}\$|[€£¥₹₩]")
+#: Units by what they measure: one name for each, and the ways to write it. A
+#: header is held against a field only in what the field itself measures.
+_UNITS: dict[str, dict[str, str]] = {
+    "weight": {
+        "mg": "mg, milligram, milligrams, 毫克",
+        "g": "g, gr, gram, grams, 克",
+        "kg": "kg, kgs, kilo, kilos, kilogram, kilograms, 公斤, 千克",
+        "t": "t, mt, tonne, tonnes, metric ton, metric tons, 吨",
+        "ton": "ton, tons, short ton, short tons",
+        "lb": "lb, lbs, pound, pounds, 磅",
+        "oz": "oz, ounce, ounces, 盎司",
+        "st": "st, stone, stones",
+        "cwt": "cwt",
+        "jin": "斤",
+    },
+    "length": {
+        "mm": "mm, millimetre, millimetres, millimeter, millimeters, 毫米",
+        "cm": "cm, centimetre, centimetres, centimeter, centimeters, 厘米",
+        "m": "m, metre, metres, meter, meters, 米",
+        "km": "km, kilometre, kilometres, kilometer, kilometers, 公里, 千米",
+        "in": "in, inch, inches, 英寸",
+        "ft": "ft, foot, feet, 英尺",
+        "yd": "yd, yds, yard, yards",
+        "mi": "mi, mile, miles, 英里",
+    },
+    "area": {
+        "sqm": "sqm, sq m, m2, square metres, square meters, 平方米",
+        "sqft": "sqft, sq ft, ft2, square feet, 平方英尺",
+        "ha": "ha, hectare, hectares, 公顷",
+        "acre": "acre, acres, 英亩",
+    },
+    "volume": {
+        "ml": "ml, millilitre, millilitres, milliliter, milliliters, 毫升",
+        "cl": "cl",
+        "l": "l, litre, litres, liter, liters, 升",
+        "gal": "gal, gallon, gallons, us gal, 加仑",
+        "fl oz": "fl oz, fluid ounce, fluid ounces",
+    },
+    "time": {
+        "s": "s, sec, secs, second, seconds, 秒",
+        "min": "min, mins, minute, minutes, 分钟, 分",
+        "h": "h, hr, hrs, hour, hours, 小时",
+        "day": "day, days, 天",
+        "week": "week, weeks, wk, wks, 周",
+        "month": "month, months, 月",
+        "year": "year, years, yr, yrs, 年",
+    },
+    "scale": {
+        "k": "k, thousand, thousands, thsd, tsd, 000, 000s, 1000, 千",
+        "m": "m, mm, mn, mio, mil, million, millions, 百万",
+        "bn": "bn, billion, billions",
+        "cent": "cent, cents, pence, 分",
+        "dozen": "doz, dozen, dozens, 打",
+        "万": "万",
+        "十万": "十万",
+        "千万": "千万",
+        "亿": "亿",
+    },
+}
+#: Ways to write a scale that mean it only beside a currency or on their own.
+_SHORT_SCALES = frozenset("k m mm mn mil bn 1000".split())
+#: Those that are just as well something else where no money is involved: metres.
+_OTHER_THAN_MONEY = frozenset("m mm mil".split())
+#: Units that are also ordinary words: outside brackets they count at the end.
+_ALSO_WORDS = frozenset("min sec second st stone foot yard mt mi ha gr".split())
+#: Outside brackets these say which period is meant: "Revenue this year".
+_PERIODS = frozenset("day week month year wk yr".split())
+#: Words that may stand beside a unit in its brackets: "(in kg)", "(net, t)".
+_FILLERS = frozenset("in of the unit units net gross approx est total 单位".split())
 
-#: Currency codes and signs, in lower case, to the code they stand for.
-_CURRENCIES: dict[str, str] = {
-    code.lower(): code
-    for code in (
-        "USD EUR GBP JPY CNY CHF CAD AUD NZD HKD SGD SEK NOK DKK INR KRW BRL "
-        "MXN ZAR PLN CZK HUF TWD THB AED SAR ILS IDR MYR PHP VND RUB TRY"
-    ).split()
-} | {
-    "$": "USD",
-    "us$": "USD",
-    "c$": "CAD",
-    "ca$": "CAD",
-    "a$": "AUD",
-    "au$": "AUD",
+#: The currencies that a header may name by code. The others are short words
+#: too often; a column of codes may hold any of them.
+_HEADER_CODES = (
+    "USD EUR GBP JPY CNY CHF CAD AUD NZD HKD SGD SEK NOK DKK INR KRW BRL "
+    "MXN ZAR PLN CZK HUF TWD THB AED SAR ILS IDR MYR PHP VND RUB RON BGN"
+).split()
+_OTHER_CODES = (
+    "TRY ALL AMD ANG AOA ARS AWG AZN BAM BBD BDT BHD BIF BMD BND BOB BSD BTN BWP BYN "
+    "BZD CDF CLP COP CRC CUP CVE DJF DOP DZD EGP ERN ETB FJD FKP GEL GHS GIP GMD GNF "
+    "GTQ GYD HNL HRK HTG IQD IRR ISK JMD JOD KES KGS KHR KMF KPW KWD KYD KZT LAK LBP "
+    "LKR LRD LSL LYD MAD MDL MGA MKD MMK MNT MOP MRU MUR MVR MWK MZN NAD NGN NIO NPR "
+    "OMR PAB PEN PGK PKR PYG QAR RSD RWF SBD SCR SDG SHP SLE SOS SRD SSP STN SVC SYP "
+    "SZL TJS TMT TND TOP TTD TZS UAH UGX UYU UZS VES VUV WST XAF XCD XOF XPF YER ZMW ZWL"
+).split()
+_DOLLARS = frozenset("USD CAD AUD NZD HKD SGD".split())
+#: Signs and names, to the currencies they can stand for.
+_CURRENCY_SIGNS: dict[str, str] = {
+    "$, dollar, dollars": "USD CAD AUD NZD HKD SGD",
+    "us$, us dollar, us dollars, 美元, 美金": "USD",
+    "c$, ca$, canadian dollar, canadian dollars, 加元": "CAD",
+    "a$, au$, australian dollar, australian dollars, 澳元": "AUD",
     "nz$": "NZD",
-    "hk$": "HKD",
-    "s$": "SGD",
+    "hk$, 港元, 港币": "HKD",
+    "s$, sg$, 新元": "SGD",
     "r$": "BRL",
-    "€": "EUR",
-    "£": "GBP",
-    "¥": "JPY",
-    "₹": "INR",
-    "rs": "INR",
+    "mx$": "MXN",
+    "nt$, 新台币": "TWD",
+    "€, euro, euros, 欧元": "EUR",
+    "£, pound, pounds, sterling, pound sterling, british pound, british pounds, 英镑": "GBP",
+    "¥": "JPY CNY",
+    "yen, 円, 日元": "JPY",
+    "yuan, rmb, 元, 人民币": "CNY",
+    "₹, rs": "INR",
     "₩": "KRW",
-    "rmb": "CNY",
+    "kr": "SEK NOK DKK",
 }
-#: Their names, which only a header uses.
-_CURRENCY_NAMES = {
-    "dollar": "USD",
-    "dollars": "USD",
-    "euro": "EUR",
-    "euros": "EUR",
-    "pound": "GBP",
-    "pounds": "GBP",
-    "sterling": "GBP",
-    "yen": "JPY",
-    "yuan": "CNY",
-}
-#: Words that say the numbers are not single ones.
-_SCALES = frozenset(
-    "000 000s thousand thousands million millions billion billions "
-    "cent cents pence dozen dozens".split()
-)
-#: Abbreviations of them, which mean it only inside brackets.
-_SHORT_SCALES = frozenset("k m mm mn mio mil bn doz".split())
-#: Units of measurement. They matter to a field that declares units of its own.
-_MEASURES = frozenset(
-    "mg g gr gram grams kg kgs kilo kilos kilogram kilograms t ton tons tonne tonnes "
-    "lb lbs pound pounds oz ounce ounces st stone cwt "
-    "mm cm m km metre metres meter meters inch inches ft foot feet yd yard yards mile miles "
-    "ml cl l litre litres liter liters gal gallon gallons "
-    "sec secs second seconds min mins minute minutes h hr hrs hour hours "
-    "day days week weeks month months year years".split()
+
+_BRACKETS = re.compile(r"[(\[{【〔]([^)\]}】〕]*)[)\]}】〕]")
+_CJK = re.compile(r"[\u3400-\u9fff]+")
+_TOKENS = re.compile(
+    r"(?<![A-Za-z])(?:us|ca|c|au|a|nz|hk|sg|s|r|mx|nt)\$|[$€£¥₹₩%/&]"
+    r"|(?P<thousands>(?<![\d.,])['’]?000(?:['’]?s)?(?!\d)"
+    r"|(?<![^\W_])[x×]\s?1,?000(?!\d)|(?<![\d.,])1,?000['’]?s\b)"
+    r"|(?P<thousand>(?<![\d.,])1,?000(?![\d.,]*\d))"
+    r"|\d+|[^\W\d_]+",
+    re.IGNORECASE,
 )
 
 
-class _Header(T.NamedTuple):
-    """The words of a header, in lower case, up to a "per"."""
-
-    inside: list[str]  # in brackets, where even one letter is a unit
-    outside: list[str]
-    signs: list[str]
+class _Token(T.NamedTuple):
+    text: str  # lower case
+    group: int  # 0 outside brackets, else which bracket
 
 
-def _read_header(header: str) -> _Header:
-    inside = " ".join(_BRACKETS.findall(header)).lower()
-    words = [word.replace("'", "") for word in _WORDS.findall(inside)]
-    outside = tokenize_name(_BRACKETS.sub(" ", header))
-    signs = [sign.lower() for sign in _CURRENCY_SIGN.findall(header)]
-    return _Header(_up_to_per(words), _up_to_per(outside), signs)
-
-
-def _up_to_per(words: list[str]) -> list[str]:
-    return words[: words.index("per")] if "per" in words else words
-
-
-def _stated_units(parser: FloatParser, header: _Header) -> list[str]:
+def _split_word(word: str) -> list[str]:
     """
-    The units of the parser that a header names. A single letter counts only
-    inside brackets: elsewhere it may stand for anything.
+    A word of a header in its parts: camelCase, a scale joined to a currency
+    (``USDk``, ``TEUR``), and Chinese, which is written without spaces.
     """
-    words = header.inside + [word for word in header.outside if len(word) > 1]
-    return [unit for unit in parser.units if unit.strip().lower() in words]
+    lower = word.lower()
+    if not lower[0].isalnum():
+        return [lower]
+    if _CJK.search(word):
+        parts: list[str] = []
+        for piece in re.findall(r"[\u3400-\u9fff]+|[^\u3400-\u9fff]+", word):
+            chinese = _CJK.fullmatch(piece) is not None
+            parts += _split_chinese(piece) if chinese else _split_word(piece)
+        return parts
+    joined = _JOINED.fullmatch(lower)
+    if joined is not None:
+        before = "thousand" if joined[1] == "t" else joined[1]
+        return [part for part in (before, joined[2], joined[3]) if part]
+    if not word.isascii() or (lower,) in _SPELLINGS or (lower,) in _CURRENCIES:
+        return [lower]
+    return [part.lower() for part in CAMEL_TOKEN_PATTERN.findall(word)]
+
+
+def _split_chinese(text: str) -> list[str]:
+    """
+    ``金额千元`` is an amount, thousands, yuan. A single character at the end
+    of a longer word, as in ``单元``, is not taken for a unit.
+    """
+    match = _CHINESE_ALONE.fullmatch(text)
+    if match is None:
+        match = _CHINESE_END.fullmatch(text)
+    if match is None:
+        return [text]
+    return [part for part in match.groups() if part]
+
+
+@functools.lru_cache(maxsize=4096)
+def _read_header(header: str) -> tuple[_Token, ...]:
+    """
+    The words of a header with the brackets they stand in, without what follows
+    a "per": a price per day is not in days.
+    """
+    header = unicodedata.normalize("NFKC", header)
+    pieces = [(0, _BRACKETS.sub(" ; ", header))]
+    pieces += enumerate(_BRACKETS.findall(header), start=1)
+    tokens = []
+    for group, piece in pieces:
+        words: list[str] = []
+        for match in _TOKENS.finditer(piece):
+            if match["thousands"]:
+                words.append("000")
+            elif match["thousand"]:
+                words.append("1000")
+            else:
+                words += _split_word(match[0])
+        tokens += [_Token(word, group) for word in _without_per(words)]
+    return tuple(tokens)
+
+
+def _without_per(words: list[str]) -> list[str]:
+    kept, index = [], 0
+    while index < len(words):
+        if words[index] != "per":
+            kept.append(words[index])
+            index += 1
+            continue
+        index += 1
+        while index < len(words) and (
+            words[index].isdigit() or words[index] in ("sq", "square", "short", "us")
+        ):
+            index += 1
+        index += 1
+    return kept
+
+
+def _phrases(table: T.Iterable[tuple[str, T.Any]]) -> dict[tuple[str, ...], list]:
+    """Every way to write something, as words, to what it can mean."""
+    found: dict[tuple[str, ...], list] = {}
+    for spellings, meaning in table:
+        for spelling in spellings.split(", "):
+            words = re.findall(r"\d+|[^\W\d_]+|[^\w\s]", spelling)
+            if spelling.endswith("$"):
+                words = [spelling]
+            found.setdefault(tuple(words), []).append(meaning)
+    return found
+
+
+_SPELLINGS = _phrases(
+    (spellings, (kind, unit))
+    for kind, units in _UNITS.items()
+    for unit, spellings in units.items()
+)
+_CURRENCIES: dict[tuple[str, ...], frozenset[str]] = {
+    words: frozenset(codes[0].split())
+    for words, codes in _phrases(_CURRENCY_SIGNS.items()).items()
+} | {(code.lower(),): frozenset([code]) for code in _HEADER_CODES}
+_JOINED = re.compile(
+    rf"(k|t|m|mn|mm|bn)?({'|'.join(_HEADER_CODES).lower()})(k|m|mn|mm|mio|bn)?"
+)
+
+
+def _any_of(words: T.Iterable[str]) -> str:
+    return "|".join(sorted(words, key=len, reverse=True))
+
+
+_CHINESE_UNITS = [
+    words[0] for words in (*_SPELLINGS, *_CURRENCIES) if _CJK.fullmatch(words[0])
+]
+_CHINESE_SCALES = ("百万", "千万", "十万", "万", "千", "亿")
+_CHINESE_ALONE = re.compile(
+    rf"(单位)?(?:({_any_of(_CHINESE_UNITS)})|(人民币)?({_any_of(_CHINESE_SCALES)})"
+    rf"({_any_of(_CHINESE_UNITS)}|[件个人台套箱只张份次户])?)"
+)
+_CHINESE_END = re.compile(
+    rf"(.*?)(?:({_any_of(_CHINESE_SCALES)})?"
+    rf"({_any_of(unit for unit in _CHINESE_UNITS if len(unit) > 1)})"
+    rf"|({_any_of(_CHINESE_SCALES)})(元))"
+)
+
+
+def _is_money(parser: FloatParser | IntParser) -> bool:
+    """Whether the field says which currency it is in."""
+    return isinstance(parser, FloatParser) and bool(_accepted_currencies(parser))
+
+
+def _words_of(unit: str) -> tuple[str, ...]:
+    return tuple(token.text for token in _read_header(unit))
+
+
+@functools.lru_cache(maxsize=256)
+def _declared_units(units: tuple[str, ...], money: bool) -> dict[tuple[str, str], str]:
+    """
+    The units of a parser by how they are written and by what they are, as
+    (kind, unit). What ``m`` is follows from the other units.
+    """
+    meanings = {unit: _SPELLINGS.get(_words_of(unit), []) for unit in units}
+    kinds = {found[0][0] for found in meanings.values() if len(found) == 1}
+    if money:
+        kinds.add("scale")
+    declared: dict[tuple[str, str], str] = {}
+    for unit, found in meanings.items():
+        fitting = [meaning for meaning in found if meaning[0] in kinds]
+        for meaning in (fitting or found)[:1]:
+            declared.setdefault(meaning, unit)
+    return declared
+
+
+class _Stated(T.NamedTuple):
+    """What a header says about its numbers."""
+
+    units: list[str]  # units that the parser declares
+    foreign: list[str]  # other units and scales, as written
+    currencies: list[frozenset[str]]  # one entry for each sign or name
+    percent: bool
+
+
+def _find_stated(parser: FloatParser | IntParser, header: str) -> _Stated:
+    tokens = _read_header(header)
+    units = tuple(parser.units) if isinstance(parser, FloatParser) else ()
+    money = _is_money(parser)
+    declared = _declared_units(units, money)
+    written = {_words_of(unit): unit for unit in units}
+    kinds = {kind for kind, _ in declared}
+    stated: dict[str, str] = {}  # unit to its kind
+    foreign: dict[str, str] = {}
+    currencies = _find_currencies(tokens, pounds_are_money="weight" not in kinds)
+    beside = {
+        near
+        for start, end, _ in currencies
+        for near in (start - 1, end)
+        if 0 <= near < len(tokens) and tokens[near].group == tokens[start].group
+    }
+    unclear = _OTHER_THAN_MONEY | ({"k"} if isinstance(parser, FloatParser) else set())
+    index = 0
+    while index < len(tokens):
+        for length in (3, 2, 1):
+            run = tokens[index : index + length]
+            words = tuple(token.text for token in run)
+            if len(run) < length or len({token.group for token in run}) > 1:
+                continue
+            found = _SPELLINGS.get(words, [])
+            if words not in written and not found:
+                continue
+            by_currency = index in beside and length == 1
+            meant = [m for m in found if m[0] in kinds] or [
+                meaning
+                for meaning in found
+                if meaning[0] == "scale"
+                and (money or by_currency or words[0] not in unclear)
+                and (money or words != ("分",))
+            ]
+            unit = written.get(words) or next(
+                (declared[meaning] for meaning in meant if meaning in declared), None
+            )
+            kind = meant[0][0] if meant else ""
+            if (unit or meant) and _counts(
+                tokens, index, length, kind == "scale", unit is not None, by_currency
+            ):
+                (foreign if unit is None else stated).setdefault(
+                    unit or " ".join(words), kind
+                )
+            break
+        else:
+            length = 1
+        index += length
+    others = [word for word, kind in foreign.items() if kind not in stated.values()]
+    percent = any(t.text in ("%", "percent", "percentage", "pct") for t in tokens)
+    return _Stated(list(stated), others, [found[2] for found in currencies], percent)
+
+
+def _counts(
+    tokens: T.Sequence[_Token],
+    index: int,
+    length: int,
+    is_scale: bool,
+    is_declared: bool,
+    by_currency: bool,
+) -> bool:
+    """
+    Whether the words at this place are meant as a unit. A single letter, or a
+    word with another meaning, is one only where nothing else is likely.
+    """
+    group = tokens[index].group
+    words = [token.text for token in tokens[index : index + length]]
+    around = [i for i, token in enumerate(tokens) if token.group == group]
+    if group:
+        beside = [i for i in around if not index <= i < index + length]
+        if all(tokens[i].text in _FILLERS for i in beside):
+            return True
+    before = tokens[index - 1] if index > around[0] else None
+    if words != ["in"] and before is not None and before.text == "in":
+        return True
+    if is_scale and by_currency:
+        after = tokens[index + 1] if index < around[-1] else None
+        return after is None or after.text != "&"
+    word = words[0]
+    if length > 1:
+        return True
+    if word == "in" or (len(word) == 1 and not _CJK.match(word)):
+        return False
+    if is_scale and word in _SHORT_SCALES:
+        return is_declared and not word.isdigit()
+    if group == 0:
+        if word in _PERIODS:
+            return False
+        if word in _ALSO_WORDS:
+            return index == around[-1] and before is not None
+    return True
+
+
+def _find_currencies(
+    tokens: T.Sequence[_Token], *, pounds_are_money: bool
+) -> list[tuple[int, int, frozenset[str]]]:
+    """The currencies in a header: from which token to which, and what it can be."""
+    found, index = [], 0
+    while index < len(tokens):
+        for length in (2, 1):
+            run = tokens[index : index + length]
+            words = tuple(token.text for token in run)
+            codes = _CURRENCIES.get(words)
+            if codes is None or len({token.group for token in run}) > 1:
+                continue
+            if words[0].startswith("pound") and length == 1 and not pounds_are_money:
+                continue
+            found.append((index, index + length, codes))
+            index += length
+            break
+        else:
+            index += 1
+    return found
+
+
+def _settle(currencies: T.Iterable[frozenset[str]]) -> set[str]:
+    """
+    The currencies that signs stand for together: beside CAD, ``$`` is the
+    Canadian one. On its own it is taken for the US one.
+    """
+    currencies = list(currencies)
+    settled = {code for codes in currencies if len(codes) == 1 for code in codes}
+    for codes in currencies:
+        if not codes & settled:
+            settled |= {"USD"} if codes == _DOLLARS else codes
+    return settled
+
+
+def _accepted_currencies(parser: FloatParser) -> set[str]:
+    """Those the field says it is in; none when it only has the default."""
+    if "currency_symbols" not in parser.model_fields_set:
+        return set()
+    symbols = [symbol.strip(" .").lower() for symbol in parser.currency_symbols]
+    known = [_CURRENCIES.get(_words_of(symbol)) for symbol in symbols]
+    return _settle(codes for codes in known if codes)
+
+
+def _foreign(currencies: list[frozenset[str]], accepted: set[str]) -> set[str]:
+    """What the currencies stand for, when none of it can be an accepted one."""
+    clear = {code for codes in currencies if len(codes) == 1 for code in codes}
+    meant = [codes for codes in currencies if len(codes) == 1 or not codes & clear]
+    if not accepted or any(codes & accepted for codes in meant):
+        return set()
+    return _settle(meant)
+
+
+def names_its_currency(parser: FloatParser, raw_table: RawTable, column: str) -> bool:
+    """Whether the header itself says that the amounts are in a currency that fits."""
+    header = raw_table.renamed_columns.get(column, column)
+    currencies = _find_stated(parser, header).currencies
+    accepted = _accepted_currencies(parser)
+    return any(codes & accepted for codes in currencies) and not _foreign(
+        currencies, accepted
+    )
+
+
+def _plain_numbers(parser: FloatParser | IntParser, values: list[T.Any]) -> list[float]:
+    """The numbers among the values that name no unit themselves."""
+    if isinstance(parser, FloatParser):
+        parser = parser.model_copy(
+            update={"units": {}, "allow_percent": False, "default_unit": None}
+        )
+    results = [parser.parse(raw) for raw in dict.fromkeys(values)]
+    return [r.value for r in results if r.ok and not r.is_null]
 
 
 def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldSpec:
@@ -121,26 +481,23 @@ def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldS
     unit that the parser declares, numbers without a unit are in that unit.
     """
     parser = spec.parser
-    if not isinstance(parser, FloatParser) or not parser.units:
+    if not isinstance(parser, FloatParser):
         return spec
-    header = _read_header(raw_table.renamed_columns.get(column, column))
-    stated = _stated_units(parser, header)
-    if len({parser.units[unit] for unit in stated}) != 1:
+    if not (parser.units or parser.allow_percent):
+        return spec
+    stated = _find_stated(parser, raw_table.renamed_columns.get(column, column))
+    unit = None
+    if len({parser.units[unit] for unit in stated.units}) == 1:
+        unit = stated.units[0]
+    elif stated.percent and parser.allow_percent and not stated.units:
+        # 12.5 under "Discount (%)" is 12.5%. With nothing above 1 the numbers
+        # may be shares already: header_conflict reports that.
+        plain = _plain_numbers(parser, raw_table.df[column].to_list())
+        unit = PERCENT if any(abs(number) > 1 for number in plain) else None
+    if unit is None:
         return spec  # none, or several: header_conflict reports those
-    parser = parser.model_copy(update={"default_unit": stated[0]})
+    parser = parser.model_copy(update={"default_unit": unit})
     return spec.model_copy(update={"parser": parser})
-
-
-def _accepted_currencies(parser: FloatParser) -> set[str]:
-    symbols = [symbol.strip(" .").lower() for symbol in parser.currency_symbols]
-    return {_CURRENCIES[symbol] for symbol in symbols if symbol in _CURRENCIES}
-
-
-def _has_plain_numbers(parser: FloatParser | IntParser, values: list[T.Any]) -> bool:
-    if isinstance(parser, FloatParser):
-        parser = parser.model_copy(update={"units": {}, "default_unit": None})
-    results = [parser.parse(raw) for raw in dict.fromkeys(values)]
-    return any(result.ok and not result.is_null for result in results)
 
 
 def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | None:
@@ -151,32 +508,23 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
     parser = spec.parser
     if not isinstance(parser, (FloatParser, IntParser)):
         return None
-    header = _read_header(raw_table.renamed_columns.get(column, column))
-    units: dict[str, float] = {}
+    stated = _find_stated(parser, raw_table.renamed_columns.get(column, column))
+    conflict = None
     if isinstance(parser, FloatParser):
-        accepted = _accepted_currencies(parser)
-        names = _CURRENCIES if parser.units else _CURRENCIES | _CURRENCY_NAMES
-        words = header.signs + header.inside + header.outside
-        found = {names[word] for word in words if word in names}
-        if accepted and found and not found & accepted:
-            return f"in {' or '.join(sorted(found))}"
-        units = {unit: parser.units[unit] for unit in _stated_units(parser, header)}
-    if len(set(units.values())) > 1:
-        conflict = f"in {' or '.join(units)}"
-    elif units:
-        return None
-    else:
-        foreign = [word for word in header.inside if word in _SCALES | _SHORT_SCALES]
-        foreign += [word for word in header.outside if word in _SCALES]
-        if isinstance(parser, FloatParser) and parser.units:
-            last = [word for word in header.outside[1:][-1:] if len(word) > 1]
-            foreign += [word for word in header.inside + last if word in _MEASURES]
-        if not foreign:
-            return None
-        conflict = f"in {foreign[0]!r}"
-    if not _has_plain_numbers(parser, raw_table.df[column].to_list()):
-        return None  # every value says its own unit
-    return conflict
+        foreign = _foreign(stated.currencies, _accepted_currencies(parser))
+        if foreign:
+            return f"in {' or '.join(sorted(foreign))}"
+        if len({parser.units[unit] for unit in stated.units}) > 1:
+            conflict = f"in {' or '.join(stated.units)}"
+    if conflict is None and stated.foreign:
+        conflict = f"in {stated.foreign[0]!r}"
+    plain: list[float] = []
+    percent = isinstance(parser, FloatParser) and parser.allow_percent
+    if conflict is not None or (percent and stated.percent):
+        plain = _plain_numbers(parser, raw_table.df[column].to_list())
+    if conflict is None and any(plain) and max(map(abs, plain)) <= 1:
+        conflict = "in '%'"
+    return conflict if plain else None  # else every value says its own unit
 
 
 class ForeignCurrency(T.NamedTuple):
@@ -187,25 +535,41 @@ class ForeignCurrency(T.NamedTuple):
     n_rows: int
 
 
+#: Share of the values that must be currencies in a column of currencies.
+MIN_CURRENCY_RATE = 0.8
+
+
 def find_foreign_currency(
     parser: FloatParser, raw_table: RawTable, columns: T.Iterable[str]
 ) -> list[ForeignCurrency]:
     """
-    Those of the columns that hold nothing but currencies, with the ones that
-    the parser does not accept.
+    Those of the columns that hold currencies, with the ones that the parser
+    does not accept.
     """
     accepted = _accepted_currencies(parser)
     found = []
     for column in columns if accepted else ():
-        values = [(raw or "").strip().lower() for raw in raw_table.df[column].to_list()]
-        values = [value for value in values if value]
-        if not values or not set(values) <= set(_CURRENCIES):
+        values = [raw for raw in raw_table.df[column].to_list() if raw]
+        values = [raw for raw in values if not parser.parse(raw).is_null]
+        meant = {raw: _currency_of(raw) for raw in dict.fromkeys(values)}
+        known = [codes for raw in values if (codes := meant[raw])]
+        if not known or len(known) < MIN_CURRENCY_RATE * len(values):
             continue
-        foreign = [v for v in values if _CURRENCIES[v] not in accepted]
+        if not any(codes & set(_HEADER_CODES) for codes in known):
+            continue  # codes that nothing but short words have in common
+        foreign = [codes for codes in known if not codes & accepted]
         if foreign:
-            names = tuple(sorted({_CURRENCIES[value] for value in foreign}))
-            found.append(ForeignCurrency(column, names, len(foreign)))
+            names = {code for codes in set(foreign) for code in _settle([codes])}
+            found.append(ForeignCurrency(column, tuple(sorted(names)), len(foreign)))
     return found
+
+
+def _currency_of(value: str) -> frozenset[str] | None:
+    """The currency that a cell names and nothing else."""
+    code = value.strip().upper()
+    if code in _OTHER_CODES:
+        return frozenset([code])
+    return _CURRENCIES.get(_words_of(value))
 
 
 #: Share of the telling values that may speak for the other reading: typos.
@@ -292,6 +656,10 @@ def _preferred_order(parser: DateParser | DatetimeParser) -> str:
     return "month"
 
 
+def _in_digits(value: float) -> str:
+    return f"{Decimal(str(value)).normalize():f}"
+
+
 def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading:
     n_for, against, either = 0, [], None
     whole = isinstance(parser, IntParser)
@@ -313,32 +681,75 @@ def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading
         elif not _THREE_DIGITS.fullmatch(number):
             n_for += 1
         elif either is None:
-            digits = number.replace(point, "")
-            either = (text, number.replace(point, "."), digits)
+            # What would be loaded, in the field's own unit, and what the other way.
+            other = parser.parse(text.replace(number, number.replace(point, "")))
+            if other.ok:
+                value = parser.parse(text).value
+                either = (text, _in_digits(value), _in_digits(other.value))
     return Reading(n_for, against, either)
 
 
+#: Share of its values that a column must hold in the notation in question to
+#: say anything about it.
+MIN_TELLING_RATE = 0.8
+
+
+def _read_column(spec: FieldSpec, raw_table: RawTable, column: str) -> Reading:
+    parser = spec_for_column(spec, raw_table, column).parser
+    cells = dict.fromkeys(raw_table.df[column].to_list())
+    values = [raw.strip() for raw in cells if not parser.parse(raw).is_null]
+    if isinstance(parser, (FloatParser, IntParser)):
+        return _read_numbers(parser, values)
+    return _read_dates(parser, values)
+
+
+def _is_telling(spec: FieldSpec, raw_table: RawTable, column: str) -> bool:
+    """Whether a column that feeds no field holds dates or numbers all the same."""
+    cells = dict.fromkeys(raw_table.df[column].to_list())
+    results = [spec.parser.parse(raw) for raw in cells]
+    filled = [result.ok for result in results if not result.is_null]
+    return bool(filled) and sum(filled) >= MIN_TELLING_RATE * len(filled)
+
+
 def find_second_readings(
-    columns: T.Iterable[tuple[str, FieldSpec]], raw_table: RawTable
+    columns: T.Iterable[tuple[str, FieldSpec]],
+    raw_table: RawTable,
+    unused: T.Iterable[str] = (),
 ) -> list[SecondReading]:
     """
     Those of the mapped columns that hold values which could be read in two
     ways, while nothing in the file says which one is right. A file is written
-    in one way, so a clear value in any of the columns, such as ``10/25/2026``
+    in one way, so a clear value in any of its columns, such as ``10/25/2026``
     or ``12.50``, settles it for all that have no contrary values of their own.
+    Number cells of an Excel file have no second reading, and say nothing about
+    numbers written as text.
 
     :param columns: date columns only, or number columns only, with their fields.
+    :param unused: columns that feed no field; they are evidence all the same.
     """
-    readings: dict[str, Reading] = {}
-    for column, spec in columns:
-        cells = dict.fromkeys(raw_table.df[column].to_list())
-        values = [raw.strip() for raw in cells if not spec.parser.parse(raw).is_null]
-        read = _read_dates
-        if isinstance(spec.parser, (FloatParser, IntParser)):
-            read = _read_numbers
-        readings[column] = read(spec.parser, values)
-    anywhere = sum(reading.n_for for reading in readings.values())
-    against_anywhere = [text for r in readings.values() for text in r.against]
+    specs = {
+        column: spec
+        for column, spec in columns
+        if not (
+            column in raw_table.number_columns
+            and isinstance(spec.parser, (FloatParser, IntParser))
+        )
+    }
+    readings = {
+        column: _read_column(spec, raw_table, column) for column, spec in specs.items()
+    }
+    if all(reading.either is None for reading in readings.values()):
+        return []
+    evidence = list(readings.values())
+    spec = next(iter(specs.values()))
+    evidence += [
+        _read_column(spec, raw_table, column)
+        for column in unused
+        if column not in raw_table.number_columns
+        and _is_telling(spec, raw_table, column)
+    ]
+    anywhere = sum(reading.n_for for reading in evidence)
+    against_anywhere = [text for reading in evidence for text in reading.against]
     found = []
     for column, reading in readings.items():
         if reading.either is None:

@@ -18,6 +18,7 @@ from __future__ import annotations
 import codecs
 import csv
 import io
+import logging
 import re
 import typing as T
 from pathlib import Path
@@ -62,6 +63,10 @@ _SUFFIX_TO_FORMAT: dict[str, FileFormat] = {
 }
 
 
+# It warns about every empty column, for which text is the right type.
+logging.getLogger("fastexcel").setLevel(logging.ERROR)
+
+
 class RawTable(BaseModel):
     """
     A source file read as strings. ``df`` has :data:`ROW_NO_COLUMN` (1 for the
@@ -75,6 +80,7 @@ class RawTable(BaseModel):
     df: pl.DataFrame = Field()  #: The row number column plus every source column, all strings.
     columns: list[str] = Field()  #: Source column names, without the row number column.
     renamed_columns: dict[str, str] = Field(default_factory=dict)  #: New name to original name, for renamed duplicates.
+    number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file that hold number cells only: no text, so nothing about how numbers are written.
     # fmt: on
 
     @property
@@ -142,6 +148,15 @@ def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
         raise_if_empty=False,
     )
     return grid.cast(pl.String)
+
+
+def _number_columns(path: Path, sheet: str | None) -> list[int]:
+    """The positions of the columns that hold nothing but number cells."""
+    loaded = fastexcel.read_excel(path).load_sheet(
+        _find_sheet(path, sheet), header_row=None, skip_rows=1, schema_sample_rows=None
+    )
+    columns = loaded.to_polars().schema.dtypes()
+    return [index for index, dtype in enumerate(columns) if dtype.is_numeric()]
 
 
 def _decode(path: Path, encoding: str | None) -> str:
@@ -347,6 +362,9 @@ def read_table(
     columns, renamed = _clean_header(list(header))
     body = grid.slice(1)
     body.columns = columns
+    numbers = []
+    if file_format == "excel" and body.height:
+        numbers = [columns[index] for index in _number_columns(path, sheet)]
     df = body.with_row_index(ROW_NO_COLUMN, offset=1).with_columns(
         pl.col(ROW_NO_COLUMN).cast(pl.Int64)
     )
@@ -355,4 +373,5 @@ def read_table(
         df=df,
         columns=columns,
         renamed_columns=renamed,
+        number_columns=numbers,
     )
