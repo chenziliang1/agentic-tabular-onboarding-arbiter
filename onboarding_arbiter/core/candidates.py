@@ -118,6 +118,7 @@ class CandidateEvidence(BaseModel):
     parsed_examples: list[ParsedExample] = Field(default_factory=list, description="Up to five distinct values spread over the file that the field's parser accepted, and what it read. Empty for text, which is kept as it is.")
     failed_examples: list[str] = Field(default_factory=list, description="Up to five distinct raw values the field's parser rejected.")
     looks_typical: bool = Field(default=True, exclude=True)  #: Whether the values are written as this kind of field usually is. Only ranks columns whose names say nothing; agents are not shown it.
+    shape_rate: float = Field(default=0.0, exclude=True)  #: How much the values are written like the field's examples, 0 to 1. Only for short text; only ranks columns whose names say nothing; agents are not shown it.
     # fmt: on
 
 
@@ -350,6 +351,53 @@ def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
     return True
 
 
+def value_shape(text: str, exact: bool = True) -> str:
+    """
+    How a value is written: every digit a 9, every capital an A, every other
+    letter an a, any other character as it is. Unless exact, a run of one kind
+    is a single character, so the length no longer counts.
+
+    >>> value_shape("43K2336")
+    '99A9999'
+    >>> value_shape("43K2336", exact=False)
+    '9A9'
+    """
+    kinds = []
+    for char in text:
+        if char.isdigit():
+            char = "9"
+        elif char.isalpha():
+            char = "A" if char.isupper() else "a"
+        if exact or not kinds or kinds[-1] != char:
+            kinds.append(char)
+    return "".join(kinds)
+
+
+def _shape_rate(spec: FieldSpec, counts: T.Mapping[str, int]) -> float:
+    """
+    How much a column's values are written like the field's examples: a value
+    counts fully when it has the shape of one of them, character by character,
+    and half when only the order of digits, letters and signs is the same.
+    Any short text parses as text, so this is what tells a serial number from
+    a contract number when the names say nothing.
+    """
+    if spec.parser.kind != "str" or spec.is_long_text or not spec.examples:
+        return 0.0
+    examples = [example.strip() for example in spec.examples]
+    exact = {value_shape(example) for example in examples}
+    loose = {value_shape(example, exact=False) for example in examples}
+    total = sum(counts.values())
+    if not total:
+        return 0.0
+    score = 0.0
+    for text, n in counts.items():
+        if value_shape(text) in exact:
+            score += n
+        elif value_shape(text, exact=False) in loose:
+            score += n / 2
+    return score / total
+
+
 def compute_evidence(
     spec: FieldSpec,
     raw_table: RawTable,
@@ -425,6 +473,7 @@ def compute_evidence(
         parsed_examples=parsed_examples,
         failed_examples=[clip_value(raw) for raw in failed],
         looks_typical=_looks_typical(spec, texts),
+        shape_rate=_shape_rate(spec, texts),
     )
 
 
@@ -462,9 +511,14 @@ def _sort_key(
             evidence.name_tier,
         )
     distinct_rate = evidence.distinct_rate or 0.0
+    # A name match says more than the shape of the values.
+    shape_rate = 0.0
+    if evidence.name_tier == 4:
+        shape_rate = evidence.shape_rate
     return (
         evidence.name_tier,
         -evidence.name_score,
+        -shape_rate,
         not evidence.looks_typical,
         -evidence.parse_rate,
         -distinct_rate,
@@ -485,10 +539,12 @@ def rank_candidates(
     with a limit of their own, so they never push a compatible one out. What
     does not fit on the list is named in ``further``, so that no column that
     could be the right one goes missing; only incompatible ones are dropped.
-    Both parts are sorted by name tier, name score, whether the values look
-    typical, parse rate, and, for distinct fields, distinct rate; ties keep
-    source order. For long text, an exact name comes first, then columns that
-    are long or have a matching name, the longest first.
+    Both parts are sorted by name tier, name score, for short text whose
+    column name says nothing how much the values are written like the field's
+    examples, whether the values look typical, parse rate, and, for distinct
+    fields, distinct rate; ties keep source order. For long text, an exact
+    name comes first, then columns that are long or have a matching name, the
+    longest first.
     """
     found: dict[Compatibility, list[Candidate]] = {
         "compatible": [],

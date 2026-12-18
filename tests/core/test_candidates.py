@@ -16,6 +16,7 @@ from onboarding_arbiter.core.candidates import (
     match_name,
     profile_column,
     rank_candidates,
+    value_shape,
 )
 from onboarding_arbiter.core.field_spec import FieldSpec
 from onboarding_arbiter.core.parsers import (
@@ -285,6 +286,95 @@ class TestHowValuesAreWritten:
         field = rank_candidates(ORDER_ID, self.table(tmp_path), RankingConfig())
         assert "looks_typical" not in field.model_dump_json()
         assert "looks_typical" not in describe_model(FieldContext)
+
+
+class TestShapeOfExamples:
+    """Short text whose name says nothing is ranked by how it is written."""
+
+    SPEC = FieldSpec(
+        field_name="plate",
+        display_name="Plate",
+        description="Number on the plate of the van.",
+        parser=StrParser(),
+        required=False,
+        keywords=("plate",),
+        examples=("KX-4471", "BD-0938"),
+    )
+
+    def table(self, tmp_path, extra: dict[str, list[str]], n_codes=20, n_rows=6):
+        # Codes and words that parse as text just as well, ahead in the file.
+        columns = {
+            f"Ref {i}": [f"R{i}C{100 + r}" for r in range(n_rows)]
+            for i in range(n_codes)
+        }
+        columns["Remark"] = [f"looked fine {r}" for r in range(n_rows)]
+        columns.update(extra)
+        lines = ["\t".join(columns)]
+        lines += [
+            "\t".join(values[r] for values in columns.values()) for r in range(n_rows)
+        ]
+        return write_table(tmp_path, "\n".join(lines) + "\n")
+
+    def test_the_right_column_comes_first_from_the_end_of_the_file(self, tmp_path):
+        van = [
+            f"{a}{b}-{1000 + r * 37}"
+            for r, (a, b) in enumerate(["MN", "TE", "QA", "ZR", "PL", "HU"])
+        ]
+        field = rank_candidates(
+            self.SPEC, self.table(tmp_path, {"Van": van}), RankingConfig()
+        )
+        assert field.candidates[0].column == "Van"
+
+    def test_without_examples_the_file_order_stays(self, tmp_path):
+        """Nothing to compare with: the column is only named in further."""
+        van = [f"MN-{1000 + r}" for r in range(6)]
+        spec = self.SPEC.model_copy(update={"examples": ()})
+        field = rank_candidates(
+            spec, self.table(tmp_path, {"Van": van}), RankingConfig()
+        )
+        assert "Van" in field.further
+
+    def test_the_same_length_counts_more(self, tmp_path):
+        extra = {
+            "Short": [f"M-{r}" for r in range(6)],
+            "Van": [f"MN-{1000 + r}" for r in range(6)],
+            "Mixed": ["MN-1000", "MN-1001", "MN-1002", "MN-1003", "x", "y"],
+        }
+        field = rank_candidates(self.SPEC, self.table(tmp_path, extra), RankingConfig())
+        assert [c.column for c in field.candidates[:3]] == ["Van", "Mixed", "Short"]
+
+    def test_a_name_still_comes_first(self, tmp_path):
+        extra = {
+            "Plate Info": ["fleet"] * 6,
+            "Van": [f"MN-{1000 + r}" for r in range(6)],
+        }
+        field = rank_candidates(self.SPEC, self.table(tmp_path, extra), RankingConfig())
+        assert [c.column for c in field.candidates[:2]] == ["Plate Info", "Van"]
+
+    def test_only_short_text(self, tmp_path):
+        table = write_table(tmp_path, "A\n12\n")
+        spec = QUANTITY.model_copy(update={"examples": ("12",)})
+        assert compute_evidence(spec, table, "A", 0.75).shape_rate == 0.0
+        spec = self.SPEC.model_copy(update={"examples": ("12",)})
+        assert compute_evidence(spec, table, "A", 0.75).shape_rate == 1.0
+
+    def test_agents_are_not_shown_it(self, tmp_path):
+        field = rank_candidates(self.SPEC, self.table(tmp_path, {}), RankingConfig())
+        assert "shape_rate" not in field.model_dump_json()
+        assert "shape_rate" not in describe_model(FieldContext)
+
+
+@pytest.mark.parametrize(
+    "text, exact, shape",
+    [
+        ("43K233618", True, "99A999999"),
+        ("43K233618", False, "9A9"),
+        ("Fjord Farms 86", False, "Aa Aa 9"),
+        ("订单A-12", True, "aaA-99"),
+    ],
+)
+def test_value_shape(text, exact, shape):
+    assert value_shape(text, exact=exact) == shape
 
 
 class TestPartialCandidates:
