@@ -702,10 +702,10 @@ class TestFieldSums:
     @pytest.mark.parametrize(
         "row",
         [
-            "1e999\t-1e999\t5",
+            "1.7e308\t1.7e308\t1.7e308",
             "1e308\t1e308\t5",
-            "1e999\t1\t5",
-            "1\t2\t1e999",
+            "1.7e308\t1\t5",
+            "1\t2\t1.7e308",
             "1000000000000\t0\t1000000000001",
             "5000000000000\t550000000000\t5550000000000.05",
         ],
@@ -821,7 +821,7 @@ class TestFieldSizes:
 
     def test_extreme_numbers(self, tmp_path):
         for row in (
-            "1e999\t1\t5",
+            "1.7e308\t1\t5",
             "1e308\t1\t1",
             "1000000000001\t0\t1000000000000",
         ):
@@ -830,7 +830,7 @@ class TestFieldSizes:
                 "net (`A`) is more than 0.01 larger than gross (`C`)" in issue.message
             )
             assert "tax (`B`) is" not in issue.message
-        for row in ("100\t19\t1e999", "1e999\t1\t1e999", "-1e999\t1\t1e999"):
+        for row in ("100\t19\t1.7e308", "1.7e308\t1\t1.7e308", "-1.7e308\t1\t1.7e308"):
             assert self.check(tmp_path, f"1\t{row}\n") == []
 
     def test_description(self):

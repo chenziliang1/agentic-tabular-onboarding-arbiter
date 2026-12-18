@@ -123,7 +123,7 @@ def make_report_paths(
 ) -> ReportPaths:
     """
     Output paths for one run. Names are format strings with ``{stem}`` (the
-    source file name without suffix, or the name of a table in memory) and
+    source file name without suffix, or the whole name of a table in memory) and
     ``{slug}``.
 
     :param source_path: the source file, or the result of the run.
@@ -133,7 +133,9 @@ def make_report_paths(
         the result of a table in memory, which has no folder.
     :raises ValueError: if a table in memory has no output_dir.
     """
+    whole_name = False
     if isinstance(source_path, OnboardingResult):
+        whole_name = source_path.in_memory
         if source_path.in_memory and output_dir is None:
             raise ValueError(
                 f"{source_path.source_path!r} was a table in memory, which has no "
@@ -144,7 +146,8 @@ def make_report_paths(
     if output_dir is None:
         output_dir = source_path.parent
     output_dir = Path(output_dir)
-    values = {"stem": source_path.stem, "slug": slug or default_slug()}
+    stem = source_path.name if whole_name else source_path.stem
+    values = {"stem": stem, "slug": slug or default_slug()}
     if slug is None:
         first, number = values["slug"], 1
         while (output_dir / report_name.format(**values)).exists():

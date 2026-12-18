@@ -302,6 +302,19 @@ def test_a_wrong_field_where_a_person_should_decide():
     assert score.run_dir is None
 
 
+def test_a_question_about_a_field_left_empty_is_not_asked_instead():
+    """The golden case fills no note, so asking about it misses nothing."""
+    plan = plan_of(order_id="ID", quantity="Qty", note=None)
+    issue = MappingIssue(field_name="note", kind="other", message="m")
+    result = result_of(plan.model_copy(update={"issues": [issue]}), "needs_review")
+    assert score_case(FIELDS, CLEAN, result).asked_instead == []
+    plan = plan_of(order_id="ID", quantity=None, note=None)
+    issue = issue.model_copy(update={"field_name": "quantity"})
+    result = result_of(plan.model_copy(update={"issues": [issue]}), "needs_review")
+    [asked] = score_case(FIELDS, CLEAN, result).asked_instead
+    assert asked.field_name == "quantity"
+
+
 def test_scores_written_before_the_details_still_load():
     old = {
         "filename": "01-clean.tsv",

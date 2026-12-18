@@ -311,7 +311,9 @@ def score_case(
     asked = [
         name
         for name in final.issue_fields
-        if name not in case.issue_fields and name not in final.correct
+        if name not in case.issue_fields
+        and name not in final.correct
+        and case.sources.get(name) is not None
     ]
     run = result.agent_run
     return CaseScore(

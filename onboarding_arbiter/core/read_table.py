@@ -105,7 +105,7 @@ class RawTable(BaseModel):
     renamed_columns: dict[str, str] = Field(default_factory=dict)  #: New name to original name, for renamed duplicates.
     unnamed_columns: list[str] = Field(default_factory=list)  #: Columns with an empty header, which are named after their position.
     number_columns: list[str] = Field(default_factory=list)  #: Columns that hold number cells only, of an Excel file, or typed numbers, of Parquet, JSON or a DataFrame: no text, so nothing about how numbers are written.
-    number_cells: bool = Field(default=False)  #: Whether the Excel sheet read holds a number cell below the header, also among text, or the table a typed number; such a cell keeps no thousands or decimal mark. Date cells do not count.
+    number_cells: bool = Field(default=False)  #: Whether the Excel sheet read holds a number cell below the header, also among text, or a column of the table a typed number among text; such a cell keeps no thousands or decimal mark. Date cells do not count.
     date_columns: list[str] = Field(default_factory=list)  #: Columns of typed dates, or dates with times, of Parquet or a DataFrame: written as 2026-10-05, with nothing to mix up.
     content_sha256: str = Field(default="")  #: For a table in memory, a digest of what it holds; a file has the digest of its bytes instead.
     # fmt: on
@@ -458,7 +458,10 @@ def _json_objects(
     )
     if file_format == "jsonl":
         values = []
-        for number, line in enumerate(text.splitlines(), start=1):
+        # Lines end at \n only: splitlines() would also break at U+2028 and the
+        # like, which JSON allows inside a string.
+        for number, line in enumerate(text.split("\n"), start=1):
+            line = line.removesuffix("\r")
             if not line.strip():
                 continue
             where = f"line {number} of {filename!r}"

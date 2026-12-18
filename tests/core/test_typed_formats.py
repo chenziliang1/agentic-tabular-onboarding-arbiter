@@ -229,7 +229,8 @@ class TestTypedColumns:
         }
         assert [df.columns[i] for i in grid.number_columns] == ["int", "f32", "dec"]
         assert [df.columns[i] for i in grid.date_columns] == ["date"]
-        assert grid.number_cells
+        # A column of a frame has one type, so no number is among text.
+        assert not grid.number_cells
 
     def test_a_column_of_nan_only_is_no_number_column(self):
         grid = frame_to_grid(pl.DataFrame({"a": [math.nan, None]}))
@@ -295,7 +296,7 @@ class TestFormatsEndToEnd:
         assert table.renamed_columns == {"net__2": "net"}
         assert table.number_columns == ["Boxes", "Net", "net__2"]
         assert table.date_columns == ["Sent"]
-        assert table.number_cells and not table.percent_cells
+        assert not table.number_cells and not table.percent_cells
         assert table.df["Net"].to_list() == ["1.101", "1200", "0.0000001"]
         result = onboard(FIELDS, path, mapping_step=fixed_plan_step(PLAN))
         check_rows(result)
@@ -330,6 +331,12 @@ class TestFormatsEndToEnd:
         assert table.file_format == "jsonl"
         assert table.n_rows == 3
         check_rows(onboard(FIELDS, path, mapping_step=fixed_plan_step(PLAN)))
+
+    def test_json_lines_end_at_newlines_only(self, tmp_path):
+        # JSON allows U+2028 and the like inside a string, unescaped.
+        text = '{"a": "x\u2028y\u0085z"}\r\n{"a": "w"}\n'
+        table = read_table(write_file(tmp_path, text, "a.jsonl"))
+        assert table.df["a"].to_list() == ["x\u2028y\u0085z", "w"]
 
     def test_ods(self, tmp_path):
         header = ["ID", "Boxes", "Net", "Sent", "Paid", "", "net"]
@@ -469,20 +476,55 @@ class TestTypedNumbersHaveOneReading:
             i.message for i in result.plan.issues
         ]
 
+    def test_an_empty_string_keeps_a_column_of_numbers(self, tmp_path):
+        rows = [{"ID": "A", "Net": 1.101}, {"ID": "B", "Net": 2.202}]
+        rows += [{"ID": "C", "Net": ""}, {"ID": "D", "Net": "  "}]
+        result = self.onboard(tmp_path, rows, net="Net")
+        assert result.status == "success", result.plan.issues
+        assert result.typed_df["net"].to_list() == [1.101, 2.202, None, None]
+
     def test_typed_numbers_say_nothing_about_text(self, tmp_path):
         # 12.5 is a typed number, so it says nothing about how 1.101 is written.
         rows = [{"ID": "A", "Net": "1.101", "Gross": 12.5}]
         result = self.onboard(tmp_path, rows, net="Net")
         assert [i.kind for i in result.plan.issues] == ["unclear_values"]
-        assert "--read" not in result.plan.issues[0].suggestion  # no decimal comma
+        # Its column holds numbers only, so text may have a decimal comma.
+        assert "--read net=1.234,56" in result.plan.issues[0].suggestion
+        # A number among text may have been text: no decimal comma then.
+        rows = [{"ID": "A", "Net": "1.101", "Gross": 12.5}, {"ID": "B", "Gross": "x"}]
+        result = self.onboard(tmp_path, rows, net="Net")
+        assert [i.kind for i in result.plan.issues] == ["unclear_values"]
+        assert "--read" not in result.plan.issues[0].suggestion
 
-    def test_no_decimal_comma_for_typed_numbers(self, tmp_path):
+    def test_no_decimal_comma_for_numbers_among_text(self, tmp_path):
         fields = make_fields(
             order_id_spec(), spec("net", FloatParser(decimal_comma=True))
         )
-        rows = [{"ID": "A", "Net": "1.234,50", "Qty": 2}]
+        rows = [{"ID": "A", "Net": "1.234,50", "Qty": 2}, {"ID": "B", "Qty": "two"}]
         with pytest.raises(ValueError, match="this table has typed numbers"):
             self.onboard(tmp_path, rows, fields, net="Net")
+        # Numbers in a column of their own are read with a point, text as said.
+        rows = [{"ID": "A", "Net": "1.234,50", "Qty": 2, "Gross": 1.5}]
+        result = self.onboard(tmp_path, rows, fields, net="Net")
+        assert result.typed_df["net"].to_list() == [1234.5]
+        result = self.onboard(tmp_path, rows, fields, net="Gross")
+        assert result.typed_df["net"].to_list() == [1.5]
+        frame_ = pl.DataFrame({"ID": ["A"], "Net": ["1.234,50"], "Qty": [2]})
+        step = fixed_plan_step(plan_of(order_id="ID", net="Net"))
+        result = onboard(fields, frame_, name="o", mapping_step=step)
+        assert result.typed_df["net"].to_list() == [1234.5]
+
+    def test_numbers_beyond_a_float_are_bad_values(self, tmp_path):
+        # As written in the file: Python would make 1e400 an infinity at once.
+        text = '[{"ID": "A", "Net": 1e400}, {"ID": "B", "Net": 1e-400},'
+        text += ' {"ID": "C", "Net": 1e999999999}, {"ID": "D", "Net": 2.5}]'
+        path = write_file(tmp_path, text, "a.json")
+        # Without writing out a billion zeros.
+        assert read_table(path).df["Net"].to_list()[2] == "1E+999999999"
+        step = fixed_plan_step(plan_of(order_id="ID", net="Net"))
+        result = onboard(NET, path, mapping_step=step)
+        assert [i.kind for i in result.plan.issues] == ["bad_values"]
+        assert result.plan.issues[0].evidence.failed_rows == [1, 2, 3]
 
     def test_a_percent_header_counts_for_typed_numbers(self, tmp_path):
         # Unlike a cell of Excel that shows 12.5%, a typed 12.5 holds 12.5.
@@ -559,6 +601,16 @@ class TestInMemory:
         written = write_report(result, paths)
         assert "`orders (in memory)`" in paths.report.read_text()
         assert written == [paths.report, paths.normalized]
+
+    def test_a_name_with_a_dot_is_kept_whole(self, tmp_path):
+        step = fixed_plan_step(PLAN)
+        result = onboard(FIELDS, frame(), name="orders.week42", mapping_step=step)
+        paths = make_report_paths(result, slug="s", output_dir=tmp_path)
+        assert paths.report == tmp_path / "orders.week42-s.report.md"
+        table = table_from_frame(frame(), "orders.week42")
+        context = build_mapping_context(FIELDS, table)
+        dossier = Dossier.create(tmp_path, FIELDS, table, context)
+        assert "-orders-week42-" in dossier.root.name
 
     def test_a_run_folder_without_a_file(self, tmp_path):
         table = table_from_frame(frame(), "orders")

@@ -354,13 +354,20 @@ class FieldWriter:
                 shutil.rmtree(folder, ignore_errors=True)
 
 
-def make_run_id(source_path: str | Path, now: datetime.datetime | None = None) -> str:
+def make_run_id(
+    source_path: str | Path,
+    now: datetime.datetime | None = None,
+    *,
+    in_memory: bool = False,
+) -> str:
     """
-    ``<UTC time>-<source file name>-<random suffix>``.
+    ``<UTC time>-<source file name>-<random suffix>``. The name of a table in
+    memory is used whole, as it has no suffix: ``orders.week42`` keeps its week.
     """
     if now is None:
         now = datetime.datetime.now(datetime.timezone.utc)
-    slug = re.sub(r"[^a-z0-9]+", "-", Path(source_path).stem.lower()).strip("-")[:40]
+    name = Path(source_path).name if in_memory else Path(source_path).stem
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:40]
     parts = [now.strftime("%Y%m%dT%H%M%SZ"), slug, secrets.token_hex(3)]
     return "-".join(part for part in parts if part)
 
@@ -388,7 +395,9 @@ class Dossier:
         :raises FileExistsError: if the run folder already exists; files of an
             earlier run must never pass for this one's.
         """
-        root = Path(runs_dir) / (run_id or make_run_id(raw_table.source_path))
+        root = Path(runs_dir) / (
+            run_id or make_run_id(raw_table.source_path, in_memory=raw_table.in_memory)
+        )
         root.mkdir(parents=True, exist_ok=False)
         specs = list(iter_field_specs(field_def_enum))
         source = Path(raw_table.source_path)

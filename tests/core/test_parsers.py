@@ -201,6 +201,24 @@ class TestIntParser:
         assert parser.from_canonical("1200") == 1200
 
 
+@pytest.mark.parametrize(
+    "raw, error",
+    [
+        ("1e400", "too large"),
+        ("-1e400", "too large"),
+        ("1E-400", "too small"),
+        ("0." + "0" * 400 + "1", "too small"),
+    ],
+)
+def test_no_float_beyond_its_range(raw, error):
+    """No infinity and no zero for a number a float cannot hold."""
+    result = FloatParser().parse(raw)
+    assert not result.ok and error in result.error
+    assert FloatParser(units={"K": 1000}).parse(f"{raw} K").ok is False
+    assert FloatParser().parse("1.7e308").ok and FloatParser().parse("5e-324").ok
+    assert FloatParser().parse("0e-500").value == 0.0
+
+
 class TestFloatParser:
     @pytest.mark.parametrize(
         "raw, value",
@@ -783,6 +801,15 @@ class TestConversions:
             (BOOKED, "2026-10-05", datetime.date(2026, 10, 5)),
             (BOOKED, "2026-10-05 00:00:00", datetime.date(2026, 10, 5)),
             (STATUS_PARSER, "RETURNED", "RETURNED"),
+            (
+                DatetimeParser(
+                    formats=("%Y-%m-%d %H:%M:%S%z",), timezone="Europe/London"
+                ),
+                "2026-10-05 13:30:00+01:00",
+                datetime.datetime(
+                    2026, 10, 5, 13, 30, tzinfo=zoneinfo.ZoneInfo("Europe/London")
+                ),
+            ),
         ],
     )
     def test_used_as_written(self, parser, raw, value):

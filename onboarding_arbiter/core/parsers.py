@@ -579,6 +579,11 @@ class FloatParser(BaseParser):
                 value = float(Decimal(body) * Decimal(str(worth)))
             except ArithmeticError:
                 return ParseResult.failure(f"{text!r} is too large")
+        # Beyond what a float holds: 1e400 is no infinity, 1e-400 no zero.
+        if not math.isfinite(value):
+            return ParseResult.failure(f"{text!r} is too large")
+        if value == 0 and Decimal(body) != 0:
+            return ParseResult.failure(f"{text!r} is too small")
         return ParseResult.success(-value if negative and value else value, conversions)
 
     def describe(self) -> str:

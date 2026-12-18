@@ -14,7 +14,7 @@ value is written so that the default parsers read back exactly what it was:
 - a truth value as ``true`` or ``false``;
 - a date as ``2026-10-05``, a time as ``14:30:00``, and a date with its time
   as ``2026-10-05 14:30:00``, with the fraction of a second behind it when
-  there is one (``14:30:00.5``), and the offset when it has a time zone
+  there is one, in 3, 6 or 9 digits (``14:30:00.500``), and the offset when it has a time zone
   (``2026-10-05 14:30:00+02:00``);
 - a null as an empty cell;
 - a list or an object as compact JSON text: ``[1,2]``, ``{"a":"x"}``.
@@ -56,7 +56,7 @@ class TypedGrid(T.NamedTuple):
     date_columns: list[
         int
     ]  #: Positions of the columns of typed dates, or dates with times.
-    number_cells: bool  #: Whether any cell holds a typed number.
+    number_cells: bool  #: Whether a typed number is in a column that also holds text.
 
     def sha256(self) -> str:
         """
@@ -70,6 +70,10 @@ class TypedGrid(T.NamedTuple):
         return digest.hexdigest()
 
 
+#: How far from the decimal point a number is still written in full.
+_MOST_DIGITS = 400
+
+
 def plain_number(text: str | decimal.Decimal | float) -> str | None:
     """
     A number in plain digits, as the module docstring says; None for NaN.
@@ -79,6 +83,10 @@ def plain_number(text: str | decimal.Decimal | float) -> str | None:
         return None
     if number.is_infinite():
         return "-inf" if number < 0 else "inf"
+    if abs(number.adjusted()) > _MOST_DIGITS:
+        # Not in full: 1e999999999 would be a gigabyte of zeros. No float
+        # holds it, so it is a bad value either way.
+        return format(number, "E")
     written = format(number, "f")
     if "." in written:
         written = written.rstrip("0").rstrip(".")
@@ -180,7 +188,9 @@ def frame_to_grid(df: pl.DataFrame) -> TypedGrid:
         body=pl.DataFrame(columns, schema=[(c.name, pl.String) for c in columns]),
         number_columns=numbers,
         date_columns=dates,
-        number_cells=bool(numbers),
+        # A column of a frame has one type: its numbers are all in number
+        # columns, which are read without a decimal comma anyway.
+        number_cells=False,
     )
 
 
@@ -216,7 +226,9 @@ def json_to_grid(records: list[dict[str, T.Any]]) -> TypedGrid:
             text, number = _cell(record.get(key))
             cells[index].append(text)
             seen_number[index] |= number
-            only_numbers[index] &= number or text is None
+            # An empty string is no value, as everywhere else, so a column of
+            # numbers with some "" in it is still one of numbers.
+            only_numbers[index] &= number or text is None or not text.strip()
     body = pl.DataFrame(
         [pl.Series(str(i), column, dtype=pl.String) for i, column in enumerate(cells)]
     )
@@ -226,5 +238,9 @@ def json_to_grid(records: list[dict[str, T.Any]]) -> TypedGrid:
         body=body,
         number_columns=numbers,
         date_columns=[],
-        number_cells=any(seen_number),
+        # Only numbers among text matter: a column of numbers alone is read
+        # without a decimal comma anyway.
+        number_cells=any(
+            s and not o for s, o in zip(seen_number, only_numbers, strict=True)
+        ),
     )
