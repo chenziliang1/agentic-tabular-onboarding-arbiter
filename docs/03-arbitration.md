@@ -71,7 +71,6 @@ Briefing 直接进入提示词, 所以只包含代码算出的值和固定词汇
 
 ```python
 from onboarding_arbiter.api import (
-    FieldDays,
     FieldSizes,
     FieldSum,
     OnboardingConfig,
@@ -85,11 +84,21 @@ ONBOARDING_CONFIG = OnboardingConfig(
         field_sizes=[
             FieldSizes(smallest_first=("tax_amount", "net_amount", "gross_amount"))
         ],
-        field_days=[
-            FieldDays(days="days_in_transit", start="ship_date", end="delivery_date")
-        ],
     ),
 )
+```
+
+天数规则 (`field_days`) 也写在 `ValidationConfig` 里. `shipment_ledger` 没有天数字段, 下面是 `tool_rentals` 的写法:
+
+```python
+from onboarding_arbiter.api import FieldDays
+
+field_days = [
+    FieldDays(days="days_rented", start="pickup_date", end="return_date", offset=1),
+    FieldDays(
+        days="days_late", start="due_date", end="return_date", at_least_zero=True
+    ),
+]
 ```
 
 规则会写进每个 Agent 的提示词, 也由代码逐行检查. 只要有一行违反, 整个文件就停下来问人. 代码不知道是哪个字段对错了列, 所以问的是整个方案, 不是某个字段. 报告写明违反了多少行, 最多列出 20 个行号和 8 行原始数据. 一行笔误也会拦下整个文件: 改好那一行再重跑, 或者确认列没有对错, 用 `confirm` 接着跑.

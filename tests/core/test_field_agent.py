@@ -494,6 +494,13 @@ class TestSameRowsOfLongText:
         full = raw_table.df.to_dicts()[rows[0]["row_no"] - 1]["Called"]
         assert called == f"{full[:250]}… [{len(full)} characters in all]"
 
+    def test_long_texts_are_never_cut_shorter_than_other_columns(self, tmp_path):
+        raw_table = self.table(tmp_path)
+        rows = self.briefs(raw_table, long_sample_chars=30)["group:texts"]["same_rows"]
+        called = rows[0]["values"]["Called"]
+        full = raw_table.df.to_dicts()[rows[0]["row_no"] - 1]["Called"]
+        assert called == f"{full[:SAME_ROW_CHARS]}… [{len(full)} characters in all]"
+
     def test_the_draw_is_seeded(self, tmp_path):
         raw_table = self.table(tmp_path)
 

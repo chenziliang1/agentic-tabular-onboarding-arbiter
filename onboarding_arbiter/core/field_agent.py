@@ -253,8 +253,9 @@ def _long_text_rows(
     """
     How a group with a long text field samples the same rows: its long text
     columns (as profiled, ``long_text_chars``) are shown up to
-    ``long_sample_chars``, on :data:`LONG_SAME_ROWS` rows. Nothing changes for
-    other groups, nor where no column is long.
+    ``long_sample_chars`` (never shorter than :data:`SAME_ROW_CHARS`), on
+    :data:`LONG_SAME_ROWS` rows. Nothing changes for other groups, nor where no
+    column is long.
     """
     if not any(spec.is_long_text for spec in assignment.specs):
         return {}
@@ -267,7 +268,9 @@ def _long_text_rows(
         return {}
     return {
         "n_rows": LONG_SAME_ROWS,
-        "chars": dict.fromkeys(long_columns, ranking_config.long_sample_chars),
+        "chars": dict.fromkeys(
+            long_columns, max(ranking_config.long_sample_chars, SAME_ROW_CHARS)
+        ),
     }
 
 
