@@ -196,6 +196,7 @@ def render_sender_note(
     *,
     filters: dict[str, T.Callable[..., T.Any]],
     rejected_name: str | None = None,
+    rejected_why_csv: str | None = None,
     template_path: str | Path | None = None,
 ) -> str | None:
     """
@@ -203,6 +204,8 @@ def render_sender_note(
 
     :param filters: those of the report; text from the file goes through them.
     :param rejected_name: name of the file with the rejected rows, if there is one.
+    :param rejected_why_csv: why that file is a CSV file and not an Excel
+        workbook, in words for the sender; None when it is a workbook.
     :param template_path: defaults to :data:`SENDER_NOTE_TEMPLATE_PATH`.
     """
     note = make_sender_note(result)
@@ -227,6 +230,8 @@ def render_sender_note(
         n_loaded=loaded,
         n_rejected=rejected,
         rejected_name=rejected_name,
+        rejected_why_csv=rejected_why_csv,
+        number_columns=result.number_columns,
     )
 
 

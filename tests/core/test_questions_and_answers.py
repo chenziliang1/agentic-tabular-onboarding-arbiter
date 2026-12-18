@@ -4,6 +4,8 @@ who sent the file. Each test is one way a person could be taken to have
 answered what they never saw, or be asked the same thing twice.
 """
 
+import zipfile
+
 import polars as pl
 import pytest
 
@@ -468,6 +470,87 @@ class TestSecondLook:
         assert "read as (a number, such as 1234.50, in lb;" in issue.suggestion
 
 
+PERCENT_FIELDS = make_fields(
+    order_id_spec(),
+    spec("boxes", IntParser()),
+    spec("discount", FloatParser(allow_percent=True)),
+)
+PERCENT_PLAN = dict(order_id="ID", boxes="Boxes", discount="Discount (%)")
+
+
+def percent_workbook(path, rows):
+    """Rows of ID, Boxes and a number cell of Discount (%), below nine good ones."""
+    import xlsxwriter
+
+    book = xlsxwriter.Workbook(str(path))
+    sheet = book.add_worksheet()
+    percent = book.add_format({"num_format": "0.0%"})
+    sheet.write_row(0, 0, ["ID", "Boxes", "Discount (%)"])
+    good = [(f"B{i}", "1", 0.2) for i in range(9)]
+    for row, (key, boxes, discount) in enumerate([*rows, *good], start=1):
+        sheet.write_row(row, 0, [key, boxes])
+        sheet.write_number(row, 2, discount, percent)
+    book.close()
+    return path
+
+
+def sheet_xml(path, rows, prefix="", quote='"'):
+    """
+    An xlsx file written by hand, as other programs than Excel may write it.
+
+    :param rows: of cells, each a string for text or a float for a number.
+    """
+    space = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    names = f'xmlns{":" + prefix.rstrip(":") if prefix else ""}="{space}"'
+    q, p = quote, prefix
+    lines, strings = [], []
+    for number, row in enumerate(rows, start=1):
+        cells = []
+        for i, cell in enumerate(row):
+            text = isinstance(cell, str)
+            if text:
+                strings.append(cell)
+            kind = f" t={q}s{q}" if text else ""
+            value = len(strings) - 1 if text else cell
+            cells.append(
+                f"<{p}c r={q}{chr(65 + i)}{number}{q}{kind}><{p}v>{value}</{p}v></{p}c>"
+            )
+        lines.append(f"<{p}row r={q}{number}{q}>{''.join(cells)}</{p}row>")
+    package = "http://schemas.openxmlformats.org/package/2006"
+    office = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    parts = {
+        "[Content_Types].xml": f'<Types xmlns="{package}/content-types">'
+        '<Default Extension="rels" ContentType="application/'
+        'vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '<Override PartName="/xl/sharedStrings.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>',
+        "_rels/.rels": f'<Relationships xmlns="{package}/relationships">'
+        f'<Relationship Id="rId1" Type="{office}/officeDocument" '
+        'Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": f'<{p}workbook {names} xmlns:r="{office}"><{p}sheets>'
+        f'<{p}sheet name="Sheet1" sheetId="1" r:id="rId1"/></{p}sheets></{p}workbook>',
+        "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="{package}/relationships">'
+        f'<Relationship Id="rId1" Type="{office}/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        f'<Relationship Id="rId2" Type="{office}/sharedStrings" '
+        'Target="sharedStrings.xml"/></Relationships>',
+        "xl/worksheets/sheet1.xml": f"<{p}worksheet {names}><{p}sheetData>"
+        f"{''.join(lines)}</{p}sheetData></{p}worksheet>",
+        "xl/sharedStrings.xml": f"<{p}sst {names}>"
+        + "".join(f"<{p}si><{p}t>{text}</{p}t></{p}si>" for text in strings)
+        + f"</{p}sst>",
+    }
+    with zipfile.ZipFile(path, "w") as book:
+        for name, xml in parts.items():
+            book.writestr(name, '<?xml version="1.0" encoding="UTF-8"?>' + xml)
+    return path
+
+
 class TestRejectedRowsInExcel:
     """What Excel would change in a CSV file stays as it was."""
 
@@ -529,6 +612,68 @@ class TestRejectedRowsInExcel:
         assert df["Net"].to_list() == [0.125]
         assert read_table(paths.rejected).number_columns == ["Net"]
 
+    def test_number_columns_are_not_formatted_as_text(self, tmp_path):
+        path = percent_workbook(tmp_path / "orders.xlsx", [("X1", "many", 1.5)])
+        step = fixed_plan_step(plan_of(**PERCENT_PLAN))
+        result = onboard(PERCENT_FIELDS, path, mapping_step=step)
+        paths = make_report_paths(path, output_dir=tmp_path / "out")
+        write_report(result, paths)
+        with zipfile.ZipFile(paths.rejected) as book:
+            xml = book.read("xl/worksheets/sheet1.xml").decode()
+        # No style: General, so that 25% typed in later is a number too.
+        assert '<c r="D2"><v>1.5</v>' in xml
+        assert '<col min="4" max="4" width="16.7109375" customWidth="1"/>' in xml
+
+    def test_the_csv_file_is_named_apart_from_the_source(self, flow):
+        text = "ID\tSent\tBoxes\tNet\tNote\n" + self.BAD.format("y" * 40_000)
+        path = write_file(flow.dir, text + self.GOOD, "orders.csv")
+        result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan_of(**PLAN)))
+        paths = make_report_paths(path, slug="s", rejected_name="{stem}.rejected")
+        assert paths.rejected.name == "orders.rejected"
+        assert flow.dir / "orders.rejected.csv" in write_report(result, paths)
+        assert path.read_text() == text + self.GOOD
+        paths = make_report_paths(path, slug="t", rejected_name="{stem}")
+        with pytest.raises(ValueError, match="over the source file"):
+            write_report(result, paths)
+        assert path.read_text() == text + self.GOOD
+        assert not paths.report.exists()
+
+    def test_the_note_says_why_the_rows_are_in_a_csv_file(self, flow):
+        text = "ID\tSent\tBoxes\tNet\tNote\n" + self.BAD.format("y" * 40_000)
+        flow.start(text + self.GOOD, plan_of(**PLAN), name="orders.tsv")
+        assert "This is a CSV file and not an Excel file, because a cell holds" in (
+            flow.note
+        )
+        assert "do not open it in Excel with a double click" in flow.note
+        assert "Data > From Text/CSV" in flow.note
+        assert "% sign" not in flow.note  # a text file has no number cells
+
+    def test_percentages_from_excel_in_a_csv_file(self, tmp_path, monkeypatch):
+        from onboarding_arbiter.core import report
+
+        monkeypatch.setattr(report, "EXCEL_MAX_ROWS", 1)
+        rows = [("X1", "many", 0.125), ("X2", "lots", 1.5)]
+        path = percent_workbook(tmp_path / "orders.xlsx", rows)
+        step = fixed_plan_step(plan_of(**PERCENT_PLAN))
+        result = onboard(PERCENT_FIELDS, path, mapping_step=step)
+        paths = make_report_paths(path, output_dir=tmp_path / "out")
+        write_report(result, paths)
+        note = paths.sender_note.read_text()
+        assert "`Discount (%)` held numbers" in note
+        assert "please write every percentage with its % sign" in note
+        # Done as the note says, the rows load with the values they had.
+        rejected = report.rejected_csv_path(paths.rejected)
+        table = read_table(rejected).df
+        back = "ID,Boxes,Discount (%)\n" + "".join(
+            f"{i},1,{float(d) * 100:g}%\n"
+            for i, d in zip(table["ID"], table["Discount (%)"], strict=True)
+        )
+        again = onboard(
+            PERCENT_FIELDS, write_file(tmp_path, back, "back.csv"), mapping_step=step
+        )
+        assert again.status == "success"
+        assert again.typed_df["discount"].to_list() == [0.125, 1.5]
+
 
 class TestDecimalCommasAndExcel:
     FIELDS = make_fields(order_id_spec(), spec("net", FloatParser(decimal_comma=True)))
@@ -557,3 +702,40 @@ class TestDecimalCommasAndExcel:
         step = fixed_plan_step(plan_of(**self.PLAN))
         with pytest.raises(ValueError, match="number cells"):
             onboard(self.FIELDS, path, mapping_step=step)
+
+    @pytest.mark.parametrize(
+        "prefix, quote", [("", '"'), ("x:", '"'), ("", "'"), ("x:", "'")]
+    )
+    def test_number_cells_however_the_file_writes_them(self, tmp_path, prefix, quote):
+        rows = [["ID", "Net"], ["A", 1.234]]
+        rows += [[f"B{i}", f"{i}.234,50"] for i in range(9)]
+        path = sheet_xml(tmp_path / "orders.xlsx", rows, prefix, quote)
+        assert read_table(path).number_cells
+        step = fixed_plan_step(plan_of(**self.PLAN))
+        with pytest.raises(ValueError, match="number cells"):
+            onboard(self.FIELDS, path, mapping_step=step)
+        text = [rows[0], ["A", "1.234,50"]]
+        text = sheet_xml(tmp_path / "text.xlsx", text, prefix, quote)
+        assert not read_table(text).number_cells
+
+    def test_date_cells_are_not_number_cells(self, tmp_path):
+        import datetime
+
+        import xlsxwriter
+
+        path = tmp_path / "orders.xlsx"
+        book = xlsxwriter.Workbook(str(path))
+        sheet = book.add_worksheet()
+        day = book.add_format({"num_format": "yyyy-mm-dd"})
+        sheet.write_row(0, 0, ["ID", "Sent", "Net"])
+        for row in range(1, 4):
+            sheet.write_string(row, 0, f"A{row}")
+            sheet.write_datetime(row, 1, datetime.datetime(2026, 10, row), day)
+            sheet.write_string(row, 2, f"{row}.234,50")
+            sheet.write_boolean(row, 3, True)
+        book.close()
+        assert not read_table(path).number_cells
+        result = onboard(
+            self.FIELDS, path, mapping_step=fixed_plan_step(plan_of(**self.PLAN))
+        )
+        assert result.typed_df["net"].to_list() == [1234.5, 2234.5, 3234.5]

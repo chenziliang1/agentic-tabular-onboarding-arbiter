@@ -21,7 +21,6 @@ import io
 import logging
 import re
 import typing as T
-import zipfile
 from pathlib import Path
 
 import fastexcel
@@ -83,7 +82,7 @@ class RawTable(BaseModel):
     renamed_columns: dict[str, str] = Field(default_factory=dict)  #: New name to original name, for renamed duplicates.
     unnamed_columns: list[str] = Field(default_factory=list)  #: Columns with an empty header, which are named after their position.
     number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file that hold number cells only: no text, so nothing about how numbers are written.
-    number_cells: bool = Field(default=False)  #: Whether an Excel file holds a number cell anywhere, also among text; such a cell keeps no thousands or decimal mark.
+    number_cells: bool = Field(default=False)  #: Whether the Excel sheet read holds a number cell below the header, also among text; such a cell keeps no thousands or decimal mark. Date cells do not count.
     # fmt: on
 
     @property
@@ -166,35 +165,29 @@ def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
     return grid.cast(pl.String)
 
 
-#: A cell of an xlsx sheet with a value that is not text, a truth value or an error.
-_NUMBER_CELL = re.compile(
-    r'<c\b(?![^>]*\bt="(?:s|str|inlineStr|b|e)")[^>/]*>\s*(?:<f\b[^>]*/>\s*|<f\b[^>]*>[^<]*</f>\s*)?<v>'
-)
-
-
-def _has_number_cells(path: Path) -> bool:
+def _has_number_cells(path: Path, sheet: str | None) -> bool:
     """
-    Whether any sheet of an Excel file holds a number cell; True when that
-    cannot be told, as for .xls files.
+    Whether a row below the header of the sheet holds a number cell. Excel's
+    own reader tells: only number and truth cells can be read as truth values,
+    not text or dates, and a truth cell reads as ``true`` or ``false``.
     """
-    try:
-        with zipfile.ZipFile(path) as book:
-            sheets = [
-                name
-                for name in book.namelist()
-                if name.startswith("xl/worksheets/") and name.endswith(".xml")
-            ]
-            for name in sheets:
-                with book.open(name) as stream:
-                    tail = ""
-                    while chunk := stream.read(1 << 20):
-                        text = tail + chunk.decode("utf-8", "replace")
-                        if _NUMBER_CELL.search(text):
-                            return True
-                        tail = text[-300:]
-            return not sheets
-    except (zipfile.BadZipFile, OSError):
-        return True
+    book = fastexcel.read_excel(path)
+    name = _find_sheet(path, sheet)
+
+    def load(dtype: T.Literal["boolean", "string"]) -> pl.DataFrame:
+        return book.load_sheet(name, header_row=0, dtypes=dtype).to_polars()
+
+    truths = load("boolean")
+    if not any(truths[column].is_not_null().any() for column in truths.columns):
+        return False
+    texts = load("string")
+    return any(
+        (
+            truths[column].is_not_null()
+            & ~texts[column].is_in(["true", "false"]).fill_null(False)
+        ).any()
+        for column in truths.columns
+    )
 
 
 def _number_columns(path: Path, sheet: str | None) -> list[int]:
@@ -431,5 +424,5 @@ def read_table(
         renamed_columns=renamed,
         unnamed_columns=unnamed,
         number_columns=numbers,
-        number_cells=file_format == "excel" and _has_number_cells(path),
+        number_cells=file_format == "excel" and _has_number_cells(path, sheet),
     )

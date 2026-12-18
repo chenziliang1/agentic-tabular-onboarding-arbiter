@@ -295,20 +295,21 @@ def render_report(
     )
 
 
-def _write_rejected(result: OnboardingResult, path: Path) -> Path:
+def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | None]:
     """
     The rejected rows under the headers they came with, which may repeat. As an
     Excel workbook of text cells: the people who correct it are likely to open
     it in Excel, which would read 000123 in a CSV file as the number 123 and
     turn 1-2 into a date. Cells may hold quotes and line breaks, and one that
     begins with = stays text, not a formula. Columns of number cells in an
-    Excel source stay number cells, so that a cell of 12.5% is not read as
-    0.125 percent when the file is loaded again.
+    Excel source stay number cells, not formatted as text, so that a cell of
+    12.5% is not read as 0.125 percent when the file is loaded again.
 
     When Excel cannot hold the rows as they are (too many, a cell too long, or
-    a character it cannot keep), they go to a CSV file next to it instead.
+    a character it cannot keep), all of them go to a CSV file next to it
+    instead, so that they stay together in one file.
 
-    :returns: the path written.
+    :returns: the path written, and why it is a CSV file; None for Excel.
     """
     rows = result.quarantine_df
     labels = {spec.field_name: spec.display_name for spec in result.fields}
@@ -333,17 +334,14 @@ def _write_rejected(result: OnboardingResult, path: Path) -> Path:
     ]
     for row in cells:
         row[reason_at] = words_for_reasons(row[reason_at], labels)
-    if rows.height > EXCEL_MAX_ROWS or any(
-        len(cell) > EXCEL_MAX_CHARS or _NOT_IN_EXCEL.search(cell)
-        for row in cells
-        for cell in row
-    ):
-        path = path.with_suffix(".csv")
+    why = _why_not_excel(rows.height, cells)
+    if why is not None:
+        path = rejected_csv_path(path)
         with path.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(header)
             writer.writerows(cells)
-        return path
+        return path, why
     numbers = {
         index
         for index, column in enumerate(rows.columns)
@@ -354,6 +352,9 @@ def _write_rejected(result: OnboardingResult, path: Path) -> Path:
     text = book.add_format({"num_format": "@"})
     bold = book.add_format({"num_format": "@", "bold": True})
     sheet.set_column(0, len(header) - 1, 16, text)
+    for index in numbers:
+        # A value typed in later stays a number, such as 25% in a percent column.
+        sheet.set_column(index, index, 16)
     for index, title in enumerate(header):
         sheet.write_string(0, index, title, bold)
     for row_index, row in enumerate(cells, start=1):
@@ -366,7 +367,50 @@ def _write_rejected(result: OnboardingResult, path: Path) -> Path:
     sheet.freeze_panes(1, 0)
     sheet.ignore_errors({"number_stored_as_text": f"A1:XFD{rows.height + 1}"})
     book.close()
-    return path
+    return path, None
+
+
+def rejected_csv_path(path: Path) -> Path:
+    """
+    Where the rejected rows go when Excel cannot hold them: the name with
+    ``.csv`` in place of ``.xlsx``, or behind it.
+    """
+    return path.with_name(path.name.removesuffix(".xlsx") + ".csv")
+
+
+def _why_not_excel(n_rows: int, cells: list[list[str]]) -> str | None:
+    """Why Excel cannot hold the rows, in words for the sender; None if it can."""
+    if n_rows > EXCEL_MAX_ROWS:
+        return f"there are more rows than the {EXCEL_MAX_ROWS:,} Excel can hold"
+    for row in cells:
+        for cell in row:
+            if len(cell) > EXCEL_MAX_CHARS:
+                return (
+                    f"a cell holds more than the {EXCEL_MAX_CHARS:,} characters "
+                    "an Excel cell can"
+                )
+            if _NOT_IN_EXCEL.search(cell):
+                return "a cell holds a character that Excel cannot keep"
+    return None
+
+
+def _check_paths(result: OnboardingResult, paths: ReportPaths) -> None:
+    """
+    :raises ValueError: if a file to write is the source file or another one.
+    """
+    written = [paths.report, paths.normalized, paths.sender_note, paths.rejected]
+    if paths.rejected is not None:
+        written.append(rejected_csv_path(paths.rejected))
+    seen = {Path(result.source_path).resolve(): "the source file"}
+    for path in written:
+        if path is None:
+            continue
+        if path.resolve() in seen:
+            raise ValueError(
+                f"{path.name!r} would be written over {seen[path.resolve()]}; "
+                "give the files of the report other names"
+            )
+        seen[path.resolve()] = repr(path.name)
 
 
 def _number(cell: str) -> float | None:
@@ -399,22 +443,24 @@ def write_report(
         rows_per_segment=rows_per_segment,
         profile_samples=profile_samples,
     )
+    _check_paths(result, paths)
     paths.report.parent.mkdir(parents=True, exist_ok=True)
     paths.report.write_text(report, encoding="utf-8")
     written = [paths.report]
     if result.normalized_df is not None:
         result.normalized_df.write_csv(paths.normalized, separator="\t", null_value="")
         written.append(paths.normalized)
-    rejected = None
+    rejected, why_csv = None, None
     if paths.rejected is not None and result.quarantine_df is not None:
         if result.quarantine_df.height:
-            rejected = _write_rejected(result, paths.rejected)
+            rejected, why_csv = _write_rejected(result, paths.rejected)
             written.append(rejected)
     if paths.sender_note is not None:
         note = render_sender_note(
             result,
             filters=_FILTERS,
             rejected_name=None if rejected is None else rejected.name,
+            rejected_why_csv=why_csv,
         )
         if note is not None:
             paths.sender_note.write_text(note, encoding="utf-8")

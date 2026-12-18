@@ -2,7 +2,8 @@
 Note for the people who sent a file; see sender_note.py.
 
 Variables: source_name, status, note (SenderNote), columns_in_words (by column),
-errors (messages of a failed run), n_loaded, n_rejected, rejected_name (file with the rejected rows, or None).
+errors (messages of a failed run), n_loaded, n_rejected, rejected_name (file with the rejected rows, or None),
+rejected_why_csv (why that file is CSV, or None), number_columns (columns of number cells in an Excel file).
 Filters: those of the onboarding report. Everything from the file or an agent
 must go through plain, prose, or code.
 -#}
@@ -108,6 +109,15 @@ Which column holds it? If none does, please say so.
 {% if rejected_name and n_rejected %}
 {% if n_rejected == 1 %}The row that was not loaded is in {{ rejected_name | code }}, with the reason in its last column.{% else %}All {{ n_rejected }} rows that were not loaded are in {{ rejected_name | code }}, each with the reason in its last column.{% endif %}
 
+
+{% if rejected_why_csv %}
+This is a CSV file and not an Excel file, because {{ rejected_why_csv | prose }}; we kept all the rows together in it. Please do not open it in Excel with a double click: Excel would drop the leading zeros of values such as 000123, turn values such as 1-2 into dates, and take values that begin with = for formulas. In Excel, use Data > From Text/CSV instead, and set every column to Text before you load it.
+
+{% if number_columns %}
+In your Excel file, {{ named(number_columns) }} held numbers. Here they are written as plain numbers, and a percentage as a share: 12.5% is written 0.125. If you send these rows back as a CSV file, please write every percentage with its % sign, such as 12.5%.
+
+{% endif %}
+{% endif %}
 {% endif %}
 {% for item in note.rows %}
 {{ heading(item) }}
