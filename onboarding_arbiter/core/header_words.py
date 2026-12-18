@@ -228,6 +228,6 @@ SHORT_CURRENCIES = frozenset({"원", "엔"})
 #: After these 원 means "original": ``(원 가격)``, ``(원 통화)``. Before any
 #: other word it is asked about as the won: ``(원 VAT 별도)``, ``(원 톤당)``.
 ORIGINAL_WHAT = frozenset(
-    "가격 통화 단가 금액 값 화폐 가 액 데이터 자료 출처 파일 문서 시트 계약 계약서 견적 수치 표기 "
+    "가격 통화 단가 금액 값 화폐 가 액 데이터 자료 출처 파일 문서 시트 계약 계약서 견적 "
     "currency price prices amount amounts value values source data".split()
 )

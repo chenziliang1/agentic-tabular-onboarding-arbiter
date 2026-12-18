@@ -579,12 +579,21 @@ def _find_currencies(
             if words[0] in header_words.SHORT_CURRENCIES and length == 1:
                 own = [i for i, t in enumerate(tokens) if t.group == run[0].group]
                 after = tokens[index + 1] if index != own[-1] else None
-                inside = run[0].group > 0 and (
-                    after is None
-                    or after.part != run[0].part
-                    or after.text not in header_words.ORIGINAL_WHAT
+                behind = [tokens[i].text for i in own if i < index]
+                original = (
+                    words[0] == "원"  # 엔 is only the yen
+                    and after is not None
+                    and not (behind and behind[-1] in header_words.KOREAN_SCALES)
+                    and "단위" not in behind  # "(단위: 원 …)" is in won
+                    and (
+                        run[0].group == 0
+                        or (
+                            after.part == run[0].part
+                            and after.text in header_words.ORIGINAL_WHAT
+                        )
+                    )
                 )
-                if after is not None and not inside:
+                if original:
                     index += 1
                     break  # "원 금액", "(원 가격)": the original amount, price
             found.append((index, index + length, codes))

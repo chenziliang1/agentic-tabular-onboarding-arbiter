@@ -380,3 +380,28 @@ def test_miles_outside_brackets_is_a_distance(header):
 
 def test_won_before_a_word_for_the_source_is_not_the_won():
     assert outcome("MONEY", "금액 (원 데이터)") == "none"
+
+
+@pytest.mark.parametrize(
+    ("units", "header", "unit"),
+    [
+        ({"천": 1000}, "금액 (천원 데이터)", "천"),
+        ({"천": 1000}, "금액 (천원 표기)", "천"),
+        ({"천": 1000}, "Sales (천원 values)", "천"),
+    ],
+)
+def test_won_after_a_scale_is_the_won(units, header, unit):
+    parser = FloatParser(currency_symbols=("₩", "원", "KRW"), units=units)
+    assert notation._find_stated(parser, header).units == [unit]
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("가격 (엔 데이터)", "conflict:in JPY"),
+        ("금액 (원 표기)", "conflict:in KRW"),
+        ("금액 (단위: 원 금액)", "conflict:in KRW"),
+    ],
+)
+def test_yen_and_won_in_won_are_asked_about(header, expected):
+    assert outcome("MONEY", header) == expected
