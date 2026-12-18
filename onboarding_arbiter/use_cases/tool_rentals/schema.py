@@ -99,6 +99,7 @@ class RentalFields(enum.Enum):
         display_name="Serial No",
         description="Serial number of the machine, given by its maker. Not the model, not the shop's own asset tag. A machine is rented many times.",
         parser=StrParser(),
+        examples=("18K402771", "07K915330"),
         required=False,
         candidate_columns=("serial number",),
         keywords=("serial",),

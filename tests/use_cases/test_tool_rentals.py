@@ -162,10 +162,7 @@ def test_the_right_column_is_a_candidate(case):
         right = {case.sources.get(field.field_name)} - {None}
         right |= set(case.issue_fields.get(field.field_name, []))
         assert right <= listed | set(field.further)
-        # Any of the many short texts of a wide file could be a serial number;
-        # the field declares no examples whose shape would tell them apart.
-        if field.field_name != "serial_no":
-            assert right <= listed
+        assert right <= listed
 
 
 def test_rows_without_a_pickup_date_are_set_aside(folder):
