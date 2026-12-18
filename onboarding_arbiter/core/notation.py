@@ -299,6 +299,8 @@ def _without_per(words: list[str]) -> list[str]:
         if words[index] in header_words.PER_AFTER:
             if kept:
                 kept.pop()  # "kg当たり": per kg
+            while kept and kept[-1].isdigit():
+                kept.pop()  # "1000g当たり": per 1000 g
             index += 1
             continue
         if words[index] not in header_words.PER:
@@ -504,7 +506,10 @@ def _counts(
     if word in _IN or (len(word) == 1 and not _CJK.match(word)):
         return False
     if is_scale and word in header_words.IN_BRACKETS:
-        return group > 0
+        behind = [token.text for token in tokens[around[0] : index]]
+        while behind and behind[-1].isdigit():
+            behind.pop()
+        return group > 0 and not (behind and behind[-1] == "/")  # "($/ct)": per carat
     if is_scale and word in _SHORT_SCALES:
         return is_declared and not word.isdigit()
     # Outside brackets, or in brackets that say more: "(Week 1)", "(Mt. Vernon)".
@@ -536,8 +541,11 @@ def _find_currencies(
             ):
                 continue
             if words[0] in header_words.SHORT_CURRENCIES and length == 1:
-                last = max(i for i, t in enumerate(tokens) if t.group == run[0].group)
-                if index != last:
+                own = [i for i, t in enumerate(tokens) if t.group == run[0].group]
+                after = tokens[index + 1].text if index != own[-1] else None
+                first = all(tokens[i].text in _FILLERS for i in own if i < index)
+                inside = run[0].group > 0 and (first or after == "/")
+                if index != own[-1] and not inside:
                     index += 1
                     break  # "원 금액" is the original amount
             found.append((index, index + length, codes))

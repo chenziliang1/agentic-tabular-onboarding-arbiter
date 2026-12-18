@@ -51,7 +51,7 @@ HEADERS = [
     ("WEIGHT", "Leergewicht pro Palette (kg)", "unit:kg"),  # German
     ("WEIGHT", "Gewicht (Pfund)", "conflict:in 'pfund'"),  # German
     ("WEIGHT", "Laadgewicht (ton)", "conflict:in 'ton'"),  # Dutch
-    ("HOURS", "Arbeitszeit (Std.)", "unit:h"),  # German
+    ("HOURS", "Arbeitszeit (Std.)", "conflict:in 'std'"),  # German
     ("HOURS", "Gewerkte uren", "unit:h"),  # Dutch
     ("HOURS", "Rijtijd (minuten)", "unit:min"),  # Dutch
     ("HOURS", "Stunden/Woche", "unit:h"),  # German
@@ -198,6 +198,16 @@ HEADERS = [
     ("MONEY", "연봉(만원)", "conflict:in KRW"),  # ko
     ("MONEY", "금액(엔)", "conflict:in JPY"),  # ko
     # Words that are something else as well, in English or elsewhere.
+    ("HOURS", "Cycle Time (Std)", "conflict:in 'std'"),  # English: standard
+    ("EURO", "Umsatz Mio", "conflict:in 'mio'"),  # German
+    ("MONEY", "단가(원/kg)", "conflict:in KRW"),  # Korean
+    ("MONEY", "금액(원, VAT 포함)", "conflict:in KRW"),  # Korean
+    ("MONEY", "매출 (단위: 원, 부가세 포함)", "conflict:in KRW"),  # Korean
+    ("MONEY", "단가(엔/kg)", "conflict:in JPY"),  # Korean
+    ("MONEY", "원 금액", "none"),  # Korean: the original amount
+    ("MONEY", "価格(1000g当たり)", "none"),  # Japanese: per 1000 g
+    ("MONEY", "Price per Carat ($/ct)", "none"),  # English
+    ("MONEY", "Freight ($ / 100 miles)", "none"),  # English
     ("MONEY", "Pallet Ct", "none"),  # English
     ("MONEY", "Item Ct", "none"),  # English
     ("MONEY", "Miles Driven", "none"),  # English
@@ -227,6 +237,20 @@ NOT_READ = [
 @pytest.mark.parametrize(("field", "header", "expected"), HEADERS + NOT_READ)
 def test_header(field: str, header: str, expected: str):
     assert outcome(field, header) == expected
+
+
+def test_a_count_before_per_is_not_a_scale():
+    parser = FloatParser(
+        currency_symbols=("¥", "JPY", "円"), units={"千": 1000, "百万": 1e6}
+    )
+    assert notation._find_stated(parser, "単価(1000g当たり)").units == []
+
+
+def test_a_declared_cent_is_not_applied_per_carat():
+    parser = FloatParser(
+        currency_symbols=("$", "USD"), units={"cents": 0.01, "dollars": 1}
+    )
+    assert notation._find_stated(parser, "Price per Carat ($/ct)").units == []
 
 
 def test_accents_do_not_matter():

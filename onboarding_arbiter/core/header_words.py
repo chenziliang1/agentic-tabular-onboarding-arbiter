@@ -71,8 +71,10 @@ UNITS: dict[str, dict[str, str]] = {
         "s": "sek, sekunde, sekunden, seconde, secondes, secondi, segundo, segundos, 초",
         "min": "mn, minuten, minuut, minuto, minuti, minutos, 분",  # mn: millions in money
         "h": (
-            "std, stunde, stunden, uur, uren, heure, heures, ore, hora, horas, 時間, 시간"
+            "stunde, stunden, uur, uren, heure, heures, ore, hora, horas, 時間, 시간"
         ),
+        # German hours, or English "standard": no field declares it, so it asks.
+        "std": "std",
         "day": "tag, tage, tagen, dag, dagen, jour, jours, giorno, giorni, gg, dia, dias",
         "week": (
             "woche, wochen, weken, semaine, semaines, settimana, settimane, semana, semanas, 週"
@@ -154,7 +156,7 @@ CURRENCIES: dict[str, str] = {
 
 #: Scales that are also other words: they count beside a currency, alone in
 #: their brackets or after "in". ``mila`` is also a name.
-SHORT_SCALES = frozenset({"mila", "mio", "md", "mds"})
+SHORT_SCALES = frozenset({"mila", "md", "mds"})
 #: Scales that are something else where no money is involved: Spanish
 #: ``miles`` are thousands, English ones are a distance.
 OTHER_THAN_MONEY = frozenset({"miles", "md", "mds"})  # md: also man-days
@@ -214,6 +216,8 @@ KOREAN_CURRENCIES = (
     "위안화",
     "위안",
 )
-#: Currencies of one Korean syllable: they count only as the last word, as in
-#: ``금액 (원)``, not in ``원 금액``, where 원 means "original".
+#: Currencies of one Korean syllable. Outside brackets they count only as the
+#: last word: in ``원 금액`` 원 means "original". In brackets they count first
+#: (after words such as 단위), last or before a "/": ``(원/kg)``,
+#: ``(단위: 원, 부가세 포함)``.
 SHORT_CURRENCIES = frozenset({"원", "엔"})
