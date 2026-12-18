@@ -428,3 +428,15 @@ class TestSameRows:
     def test_a_field_on_its_own_has_none(self, tmp_path):
         briefs = self.briefs(self.table(tmp_path))
         assert "same_rows" not in briefs["field:note"]
+
+
+def test_a_report_without_a_reason_is_asked_for_again(run):
+    def script(turn):
+        if turn.number == 1:
+            return report(ANSWERS[field_of(turn)], summary=" ")
+        return report(ANSWERS[field_of(turn)])
+
+    runs = run(script)
+    assert [(r.error, r.turns) for r in runs] == [(None, 2)] * 3
+    analysis = run.dossier.read_analysis("order_id")
+    assert analysis.report.summary == "s"

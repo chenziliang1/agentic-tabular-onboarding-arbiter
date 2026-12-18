@@ -460,7 +460,7 @@ class TestSecondLook:
                 report=FieldReport(
                     recommended_column=plan.get_mapping(name).source_column,
                     confidence=0.9,
-                    summary="",
+                    summary="It is the only column of its kind.",
                     issue_kind="unclear_values" if name == "weight" else "none",
                 ),
             )

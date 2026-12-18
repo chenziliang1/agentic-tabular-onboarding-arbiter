@@ -24,7 +24,7 @@ import typing as T
 import warnings
 from pathlib import Path
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from strands import Agent, tool
 from strands.agent.conversation_manager import NullConversationManager
 from strands.hooks import AfterToolCallEvent
@@ -143,6 +143,11 @@ def none_to_text(value: T.Any) -> T.Any:
     return "" if value is None else value
 
 
+#: The reason an agent gives for an answer. Every answer carries one: a blank
+#: one fails validation, so the agent is asked again.
+Reason = T.Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class FieldDecision(BaseModel):
     """
     The agent's decision for one target field. A flat shape on purpose: smaller
@@ -153,7 +158,7 @@ class FieldDecision(BaseModel):
     field_name: str = Field(description="The target field.")
     source_column: str | None = Field(default=None, description="Exact source column name, or null.")
     confidence: float = Field(ge=0.0, le=1.0, description="How sure you are, 0 to 1.")
-    rationale: str = Field(description="The evidence: name tier, parse rate, tool counts. For an issue, why a human must decide.")
+    rationale: Reason = Field(description="The evidence: name tier, parse rate, tool counts. For an issue, why a human must decide.")
     issue_kind: DecisionIssueKind = Field(default="none", description="none when the field is decided, otherwise the kind of issue.")
     issue_candidates: list[str] = Field(default_factory=list, description="Source columns involved in the issue.")
     suggestion: str = Field(default="", description="For an issue: what the data provider should change in the file.")

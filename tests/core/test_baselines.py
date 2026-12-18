@@ -128,6 +128,19 @@ class TestOneShot:
         assert mapped == self.ANSWER
         assert len(model.turns) == 1
 
+    @pytest.mark.parametrize("blank", [None, "", "  "])
+    def test_no_reason_is_said_so(self, tmp_path, blank):
+        fields = [
+            {"field_name": name, "source_column": column, "reason": blank}
+            for name, column in {**self.ANSWER, "quantity": None}.items()
+        ]
+        model = ScriptedModel(lambda turn: [call("OneShotAnswer", fields=fields)])
+        path = write_file(tmp_path, "Order ID\tQty\nA1\t1\n")
+        step = baseline_step("one_shot", model)
+        plan = onboard(FIELDS, path, mapping_step=step).proposed_plan
+        assert {m.rationale for m in plan.mappings} == {"the model gave no reason"}
+        assert [i.message for i in plan.issues] == ["the model found no column"]
+
     def test_null_for_a_required_field_is_a_question(self, tmp_path):
         model = self.model(quantity=None)
         mapped, issues = propose(

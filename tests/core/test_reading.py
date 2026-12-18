@@ -1,5 +1,6 @@
 """A person says how a column is written, where the schema reads it another way."""
 
+import datetime
 import subprocess
 import sys
 
@@ -107,6 +108,15 @@ class TestWhatAPersonWrites:
         with pytest.raises(ValueError):
             parse_reading(spec("net", MONEY), text)
 
+    def test_a_reading_keeps_the_dates_the_field_takes(self):
+        early = DateParser(formats=("%m/%d/%Y",), earliest=datetime.date(2000, 1, 1))
+        sent = spec("sent", early)
+        parser = read_as(sent, parse_reading(sent, "DD/MM/YYYY")).parser
+        assert parser.earliest == datetime.date(2000, 1, 1)
+        assert parser.parse("25/10/2026").value == datetime.date(2026, 10, 25)
+        assert "placeholder" in parser.parse("31/12/9999").error
+        assert "placeholder" in parser.parse("31/12/1999").error
+
     def test_text_has_one_way(self):
         with pytest.raises(ValueError, match="only one way"):
             parse_reading(spec("note", StrParser()), "DD/MM/YYYY")
@@ -177,6 +187,18 @@ class TestAnswers:
         again = save_plan(result, tmp_path / "2.plan.json")
         result = confirm(FIELDS, again, {}, readings={"sent": ""})
         assert [str(v) for v in result.typed_df["sent"]] == ["2026-02-10"]
+
+    def test_a_placeholder_read_the_other_way_is_still_one(self, tmp_path):
+        text = self.DATES + "B\t31/12/9999\t04/10/2026\t2.50\n"
+        _, saved = start(tmp_path, text, back="Back")
+        readings = {"sent": "DD/MM/YYYY", "back": "DD/MM/YYYY"}
+        result = confirm(FIELDS, saved, {}, readings=readings)
+        assert result.status == "partial"
+        assert [str(v) for v in result.typed_df["sent"]] == ["2026-10-02"]
+        (finding,) = [f for f in result.findings if f.kind == "parse_failure"]
+        assert "'31/12/9999' is not between 1901-01-01 and 2099-12-31" in (
+            finding.message
+        )
 
     def test_a_field_without_a_column(self, tmp_path):
         _, saved = start(tmp_path, self.DATES)

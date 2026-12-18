@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field, field_validator
 from strands import tool
 from strands.hooks import BeforeModelCallEvent
 
-from .agent import DecisionIssueKind, none_to_list, none_to_text
+from .agent import DecisionIssueKind, Reason, none_to_list, none_to_text
 from .candidates import (
     CandidateEvidence,
     ColumnComparison,
@@ -69,7 +69,7 @@ class ColumnAssessment(BaseModel):
     # fmt: off
     column: str = Field(description="Exact source column name.")
     fit: Fit = Field(description="strong: could well be the field; possible: plausible but less likely; weak: only the type fits; rejected: it means something else.")
-    reason: str = Field(description="One or two sentences with the evidence: name, values, tool counts.")
+    reason: Reason = Field(description="One or two sentences with the evidence: name, values, tool counts.")
     # fmt: on
 
 
@@ -81,7 +81,7 @@ class FieldReport(BaseModel):
     # fmt: off
     recommended_column: str | None = Field(default=None, description="Exact name of the source column that holds the field, or null when none does.")
     confidence: float = Field(ge=0.0, le=1.0, description="How sure you are of this answer, 0 to 1.")
-    summary: str = Field(description="Why this answer, in a few sentences, citing the evidence.")
+    summary: Reason = Field(description="Why this answer, in a few sentences, citing the evidence.")
     assessments: list[ColumnAssessment] = Field(default_factory=list, description="Every column you seriously considered, best first, including the recommended one and any fallback the arbiter could use.")
     issue_kind: DecisionIssueKind = Field(default="none", description="none when the field is decided, otherwise the kind of problem.")
     issue_candidates: list[str] = Field(default_factory=list, description="Source columns involved in the problem.")

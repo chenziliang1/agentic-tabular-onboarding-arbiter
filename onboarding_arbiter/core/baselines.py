@@ -217,7 +217,7 @@ def one_shot_step(
                 issue = MappingIssue(
                     field_name=entry.field_name,
                     kind="no_candidate",
-                    message=entry.reason or "the model found no column",
+                    message=entry.reason.strip() or "the model found no column",
                 )
                 decisions.append(issue)
                 continue
@@ -225,7 +225,7 @@ def one_shot_step(
                 field_name=entry.field_name,
                 source_column=entry.source_column,
                 confidence=1.0,
-                rationale=entry.reason,
+                rationale=entry.reason.strip() or "the model gave no reason",
             )
             decisions.append(mapping)
         return MappingOutcome(plan=_plan(decisions), agent_run=run)

@@ -1,3 +1,4 @@
+import datetime
 import enum
 
 import polars as pl
@@ -651,7 +652,12 @@ class TestCompareColumns:
 )
 def test_the_ends_of_the_calendar_do_not_break_a_timezone(tmp_path, timezone, value):
     """ "No end date" is often written as the last second of the calendar."""
-    parser = DatetimeParser(formats=("%Y-%m-%d %H:%M:%S",), timezone=timezone)
+    parser = DatetimeParser(
+        formats=("%Y-%m-%d %H:%M:%S",),
+        timezone=timezone,
+        earliest=datetime.date.min,  # a field that takes them as dates
+        latest=datetime.date.max,
+    )
     spec = order_date_spec(parser=parser)
     table = write_table(tmp_path, f"Until\tAt\n{value}\t2026-10-01 10:00:00\n")
     field = rank_candidates(spec, table, RankingConfig())

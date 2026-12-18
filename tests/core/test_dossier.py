@@ -4,6 +4,7 @@ import types
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from pydantic import ValidationError
 
 from onboarding_arbiter.core.candidates import RankingConfig, build_mapping_context
 from onboarding_arbiter.core.dossier import (
@@ -15,6 +16,7 @@ from onboarding_arbiter.core.dossier import (
     FieldAnalysis,
     FieldEvidence,
     FieldReport,
+    GroupReport,
     ReadingDesk,
     make_run_id,
     measure_evidence,
@@ -252,6 +254,18 @@ def test_measure_evidence(raw_table):
     # Without a report, code's own shortlist is measured.
     evidence = measure_evidence(spec, raw_table, context, None, RankingConfig())
     assert [c.column for c in evidence.columns] == ["Date 1", "Date 2"]
+
+
+@pytest.mark.parametrize("blank", ["", "  ", "\n"])
+def test_every_report_carries_a_reason(blank):
+    with pytest.raises(ValidationError, match="summary"):
+        report(summary=blank)
+    with pytest.raises(ValidationError, match="reason"):
+        ColumnAssessment(column="City", fit="rejected", reason=blank)
+    with pytest.raises(ValidationError, match="summary"):
+        GroupReport.model_validate(
+            {"reports": [{"field_name": "f", "confidence": 0.5, "summary": blank}]}
+        )
 
 
 def test_clipped_report_always_fits_one_read():

@@ -347,12 +347,14 @@ def decision(
     field_name: str, source: str | None, kind: str = "none", **kwargs
 ) -> FieldDecision:
     return FieldDecision(
-        field_name=field_name,
-        source_column=source,
-        confidence=0.9,
-        rationale="why",
-        issue_kind=kind,
-        **kwargs,
+        **{
+            "field_name": field_name,
+            "source_column": source,
+            "confidence": 0.9,
+            "rationale": "why",
+            "issue_kind": kind,
+            **kwargs,
+        }
     )
 
 
@@ -409,6 +411,18 @@ class TestAgentAnswer:
             ]
         )
         assert plan_from_answer(FIELDS, answer).issues[0].candidates == ["B", "A"]
+
+    @pytest.mark.parametrize("blank", ["", "   ", "\n\t"])
+    def test_every_decision_carries_a_reason(self, blank):
+        with pytest.raises(ValidationError, match="at least 1 character"):
+            decision("order_id", "ID", rationale=blank)
+        with pytest.raises(ValidationError):
+            decision("quantity", None, "ambiguous", rationale=blank)
+
+    def test_a_reason_is_kept_without_its_blanks(self):
+        assert (
+            decision("order_id", "ID", rationale="  the name  ").rationale == "the name"
+        )
 
     def test_unknown_field_kept_for_validation(self):
         plan = plan_from_answer(
@@ -511,6 +525,15 @@ class TestRunMappingAgent:
         outcome = self.run(session, script, agent_config=AgentConfig(max_turns=2))
         assert [i.kind for i in outcome.plan.issues] == ["other"]
         assert outcome.agent_run.error == "stop reason limit_turns"
+
+    def test_an_answer_without_a_reason_is_asked_again(self, session):
+        blank = {"decisions": [{**d, "rationale": " "} for d in ANSWER["decisions"]]}
+        replies = iter(
+            [[call("AgentAnswer", **blank)], [call("AgentAnswer", **ANSWER)]]
+        )
+        outcome = self.run(session, lambda turn: next(replies))
+        assert outcome.plan.is_resolved
+        assert {m.rationale for m in outcome.plan.mappings} == {"r"}
 
     def test_never_a_valid_answer(self, session):
         outcome = self.run(session, lambda turn: [call("AgentAnswer", decisions="x")])

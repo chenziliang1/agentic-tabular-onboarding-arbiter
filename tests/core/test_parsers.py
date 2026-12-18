@@ -564,10 +564,83 @@ def test_no_number_or_date_is_better_than_a_wrong_one(parser, text):
 
 
 def test_a_date_written_in_1899():
-    assert_ok(
-        DateParser(formats=("%Y-%m-%d",)).parse("1899-12-31"),
-        datetime.date(1899, 12, 31),
+    """Only with a time is it Excel's day zero; a field of old dates takes it."""
+    parser = DateParser(formats=("%Y-%m-%d",), earliest=datetime.date(1850, 1, 1))
+    assert_ok(parser.parse("1899-12-31"), datetime.date(1899, 12, 31))
+
+
+class TestPlaceholderDates:
+    """Dates that people and systems write where no date is known."""
+
+    PARSER = DateParser(formats=("%Y-%m-%d", "%m/%d/%Y"))
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "1900-01-01",  # Excel's first day
+            "01/01/1900",
+            "1900-01-01 00:00:00",  # the same, from a date cell
+            "12/31/1899",
+            "9999-12-31",  # no end date
+            "12/31/2100",
+            "0026-10-05",  # a year of two digits, read as four
+        ],
     )
+    def test_are_no_dates(self, text):
+        result = self.PARSER.parse(text)
+        assert_failed(result)
+        assert "looks like a placeholder or a wrong year" in result.error
+        assert "1901-01-01 and 2099-12-31" in result.error
+
+    @pytest.mark.parametrize(
+        "text, value",
+        [
+            ("1901-01-01", datetime.date(1901, 1, 1)),
+            ("12/31/2099", datetime.date(2099, 12, 31)),
+            ("03/14/1958", datetime.date(1958, 3, 14)),
+            ("2026-10-05 00:00:00", datetime.date(2026, 10, 5)),
+        ],
+    )
+    def test_real_dates_are_kept(self, text, value):
+        assert_ok(self.PARSER.parse(text), value)
+
+    def test_a_field_says_which_dates_it_takes(self):
+        parser = DateParser(
+            formats=("%Y-%m-%d",),
+            earliest=datetime.date(1850, 1, 1),
+            latest=datetime.date(2026, 12, 31),
+        )
+        assert_ok(parser.parse("1880-05-01"), datetime.date(1880, 5, 1))
+        assert "2027-01-01" in parser.parse("2027-01-01").error
+        assert "from 1850-01-01 to 2026-12-31" in parser.describe()
+        assert parser.in_words().endswith("from 1850-01-01 to 2026-12-31")
+
+    def test_a_range_that_is_none(self):
+        with pytest.raises(ValidationError, match="is after latest"):
+            DateParser(
+                formats=("%Y-%m-%d",),
+                earliest=datetime.date(2030, 1, 1),
+                latest=datetime.date(2020, 1, 1),
+            )
+
+    def test_timestamps(self):
+        parser = DatetimeParser(formats=("%Y-%m-%d %H:%M:%S",))
+        assert_failed(parser.parse("9999-12-31 23:59:59"))
+        assert_failed(parser.parse("1900-01-01 00:00:00"))
+        value = datetime.datetime(2026, 10, 5, 14, 30)
+        assert_ok(parser.parse("2026-10-05 14:30:00"), value)
+        assert "from 1901-01-01 to 2099-12-31" in parser.describe()
+
+    def test_a_timestamp_is_dated_in_the_field_timezone(self):
+        parser = DatetimeParser(formats=("%Y-%m-%dT%H:%M:%S%z",), timezone="Asia/Tokyo")
+        assert parser.parse("2099-12-31T05:00:00-05:00").ok
+        # The evening in New York is already the year 2100 in Tokyo.
+        assert_failed(parser.parse("2099-12-31T20:00:00-05:00"))
+
+    def test_the_range_is_part_of_the_schema(self):
+        adapter = TypeAdapter(AnyParser)
+        parser = DateParser(formats=("%Y-%m-%d",), earliest=datetime.date(1850, 1, 1))
+        assert adapter.validate_json(adapter.dump_json(parser)) == parser
 
 
 def test_the_longest_currency_symbol_wins():

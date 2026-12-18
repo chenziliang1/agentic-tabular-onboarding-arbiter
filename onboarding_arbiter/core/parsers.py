@@ -113,6 +113,15 @@ def _example_dates(formats: tuple[str, ...]) -> str:
     return " or ".join(dict.fromkeys(examples))
 
 
+#: The dates a field takes unless its schema says otherwise. Outside them are
+#: the placeholders of people and systems rather than business dates: Excel's
+#: first day 1900-01-01 and its day zero in 1899, "no end date" 9999-12-31,
+#: and a two-digit year read as four, such as 0026. Every date of a business
+#: today, a contract that runs for decades included, falls within.
+DEFAULT_EARLIEST_DATE = datetime.date(1901, 1, 1)
+DEFAULT_LATEST_DATE = datetime.date(2099, 12, 31)
+
+
 class ParseResult(BaseModel):
     """
     The outcome of parsing one raw cell. Parsers never raise; they return this.
@@ -535,7 +544,39 @@ class BoolParser(BaseParser):
         return text == "true"
 
 
-class DateParser(BaseParser):
+class _DatedParser(BaseParser):
+    """
+    What a date and a datetime share: the range of dates the field takes. A
+    value outside it is not read as a date, so it is a bad value of the field.
+    """
+
+    # fmt: off
+    earliest: datetime.date = Field(default=DEFAULT_EARLIEST_DATE)  #: The earliest date the field takes; an earlier one is a placeholder or a wrong year.
+    latest: datetime.date = Field(default=DEFAULT_LATEST_DATE)  #: The latest date the field takes; a later one is a placeholder or a wrong year.
+    # fmt: on
+
+    @model_validator(mode="after")
+    def _check_range(self) -> _DatedParser:
+        if self.earliest > self.latest:
+            raise ValueError(f"earliest {self.earliest} is after latest {self.latest}")
+        return self
+
+    def _in_range(self, text: str, day: datetime.date) -> str | None:
+        """
+        Why a date read from the text is no date of the field; None when it is.
+        """
+        if self.earliest <= day <= self.latest:
+            return None
+        return (
+            f"{text!r} is not between {self.earliest} and {self.latest}: it looks "
+            "like a placeholder or a wrong year, not a real date"
+        )
+
+    def _range_in_words(self) -> str:
+        return f"from {self.earliest} to {self.latest}"
+
+
+class DateParser(_DatedParser):
     """
     A calendar date. Formats are tried in order and the first match wins, so the
     order is how the schema author resolves ambiguity such as ``03/04/2026``.
@@ -543,6 +584,8 @@ class DateParser(BaseParser):
     An ISO date is read after them even when it is not among them, also with a
     midnight behind it: that is how a date cell of an Excel file arrives, and
     the formats cannot know where a file comes from.
+
+    A date outside :attr:`earliest` to :attr:`latest` fails, as a placeholder.
     """
 
     # fmt: off
@@ -558,11 +601,11 @@ class DateParser(BaseParser):
                 parsed = datetime.datetime.strptime(text, fmt)
             except ValueError:
                 continue
-            return ParseResult.success(parsed.date())
+            return self._dated(text, parsed.date())
         iso = _ISO_DATE_PATTERN.fullmatch(text)
         if iso is not None and _reads_iso(self.formats):
             try:
-                return ParseResult.success(datetime.date.fromisoformat(iso[1]))
+                return self._dated(text, datetime.date.fromisoformat(iso[1]))
             except ValueError:
                 pass
         formats = ", ".join(self.formats)
@@ -570,12 +613,18 @@ class DateParser(BaseParser):
             f"{text!r} matches none of the date formats: {formats}"
         )
 
+    def _dated(self, text: str, value: datetime.date) -> ParseResult:
+        error = self._in_range(text, value)
+        return (
+            ParseResult.success(value) if error is None else ParseResult.failure(error)
+        )
+
     def describe(self) -> str:
         """
         One line describing what this parser accepts.
         """
         formats = ", ".join(self.formats)
-        text = f"date, formats tried in order: {formats}"
+        text = f"date {self._range_in_words()}, formats tried in order: {formats}"
         if "%Y-%m-%d" not in self.formats and _reads_iso(self.formats):
             text = f"{text}, then 2026-10-05"
         return text
@@ -584,7 +633,9 @@ class DateParser(BaseParser):
         """
         How to write a value, for the people who fill in the file.
         """
-        return f"a date, such as {_example_dates(self.formats)}"
+        return (
+            f"a date, such as {_example_dates(self.formats)}, {self._range_in_words()}"
+        )
 
     def dtype(self) -> pl.DataType:
         """
@@ -599,10 +650,11 @@ class DateParser(BaseParser):
         return datetime.date.fromisoformat(text)
 
 
-class DatetimeParser(BaseParser):
+class DatetimeParser(_DatedParser):
     """
     A timestamp. Without :attr:`timezone`, values must be naive; with it, naive
-    values are read in that timezone and aware values are converted to it.
+    values are read in that timezone and aware values are converted to it. Its
+    date there must lie within :attr:`earliest` to :attr:`latest`.
 
     ``2026-10-05 14:30:00`` is read after the formats even when it is not among
     them, as for :class:`DateParser`.
@@ -644,6 +696,13 @@ class DatetimeParser(BaseParser):
         )
 
     def _apply_timezone(self, text: str, parsed: datetime.datetime) -> ParseResult:
+        result = self._in_timezone(text, parsed)
+        if not result.ok:
+            return result
+        error = self._in_range(text, result.value.date())
+        return result if error is None else ParseResult.failure(error)
+
+    def _in_timezone(self, text: str, parsed: datetime.datetime) -> ParseResult:
         if self.timezone is None:
             if parsed.tzinfo is not None:
                 return ParseResult.failure(
@@ -665,7 +724,7 @@ class DatetimeParser(BaseParser):
         One line describing what this parser accepts.
         """
         formats = ", ".join(self.formats)
-        text = f"datetime, formats tried in order: {formats}"
+        text = f"datetime {self._range_in_words()}, formats tried in order: {formats}"
         if self.timezone is not None:
             text = f"{text}; timezone {self.timezone}"
         return text
@@ -675,7 +734,9 @@ class DatetimeParser(BaseParser):
         How to write a value, for the people who fill in the file.
         """
         text = f"a date with its time, such as {_example_dates(self.formats)}"
-        return text if self.timezone is None else f"{text}, in {self.timezone} time"
+        if self.timezone is not None:
+            text = f"{text}, in {self.timezone} time"
+        return f"{text}, {self._range_in_words()}"
 
     def dtype(self) -> pl.DataType:
         """

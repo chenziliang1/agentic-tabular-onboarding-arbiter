@@ -1,3 +1,5 @@
+import datetime
+
 import pytest
 
 from onboarding_arbiter.core.confirmation import confirm, save_plan
@@ -112,6 +114,47 @@ def test_bad_values_name_every_kind_of_row(run):
     assert "%Y" not in note
 
 
+def test_placeholder_dates_are_bad_values(run):
+    good = [f"A{i}\t2026-10-{i:02}\t{i}\n" for i in range(1, 29)]
+    bad = "B1\t1900-01-01\t1\nB2\t9999-12-31\t1\nB3\t0026-10-05\t1\n"
+    result, note, _ = run("".join(good) + bad)
+    assert result.status == "partial"
+    assert result.typed_df.height == 28
+    assert result.quarantine_df.height == 3
+    (finding,) = [f for f in result.findings if f.kind == "parse_failure"]
+    assert "looks like a placeholder" in finding.message
+    assert "- Rows: 29, 30, 31" in note
+    assert "`1900-01-01`, `9999-12-31`, `0026-10-05`" in note
+    assert "from 1901-01-01 to 2099-12-31" in note
+    # Many of them make the column itself a question.
+    result, _, _ = run("".join(good[:4]) + bad)
+    assert [(i.field_name, i.kind) for i in result.plan.issues] == [
+        ("order_date", "bad_values")
+    ]
+
+
+def test_placeholder_dates_in_excel_date_cells(tmp_path):
+    import xlsxwriter
+
+    path = tmp_path / "sales.xlsx"
+    book = xlsxwriter.Workbook(path)
+    sheet, day = book.add_worksheet(), book.add_format({"num_format": "yyyy-mm-dd"})
+    sheet.write_row(0, 0, ["ID", "Order Date", "Qty"])
+    days = [datetime.date(2026, 10, d) for d in range(1, 9)]
+    days += [datetime.date(1900, 1, 1), datetime.date(9999, 12, 31)]
+    for row, value in enumerate(days, start=1):
+        sheet.write_row(row, 0, [f"A{row}"])
+        sheet.write_datetime(
+            row, 1, datetime.datetime.combine(value, datetime.time()), day
+        )
+        sheet.write_number(row, 2, 1)
+    book.close()
+    result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan_of(**PLAN)))
+    assert result.status == "partial"
+    assert result.typed_df["order_date"].to_list() == days[:8]
+    assert result.quarantine_df.height == 2
+
+
 def test_repeated_identifiers(run):
     _, note, _ = run("A1\t2026-10-01\t1\nA1\t2026-10-02\t2\n")
     assert "The value is repeated, but must be unique.\n\n- Rows: 1, 2" in note
@@ -184,11 +227,16 @@ def test_the_file_cannot_add_text_of_its_own(run):
         (BoolParser(), "true or false"),
         (
             DateParser(formats=("%Y-%m-%d", "%d.%m.%Y")),
-            "a date, such as 2026-10-25 or 25.10.2026",
+            "a date, such as 2026-10-25 or 25.10.2026, from 1901-01-01 to 2099-12-31",
         ),
         (
             DatetimeParser(formats=("%Y-%m-%d %H:%M",), timezone="Asia/Tokyo"),
-            "a date with its time, such as 2026-10-25 14:30, in Asia/Tokyo time",
+            "a date with its time, such as 2026-10-25 14:30, in Asia/Tokyo time, "
+            "from 1901-01-01 to 2099-12-31",
+        ),
+        (
+            DateParser(formats=("%d/%m/%Y",), earliest=datetime.date(2020, 1, 1)),
+            "a date, such as 25/10/2026, from 2020-01-01 to 2099-12-31",
         ),
         (EnumParser(values=("NEW", "USED")), "one of NEW, USED"),
     ],

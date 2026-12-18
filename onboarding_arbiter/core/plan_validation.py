@@ -1132,6 +1132,8 @@ def _with_reasons(
     """
     The issues of a plan, where an agent that gave no reason is helped out by
     what code found about the same field, or at least does not stay silent.
+    The agents here must give one; a plan of another step, or one saved
+    before they had to, may still lack it.
     """
     result = []
     for issue in issues:
