@@ -44,6 +44,7 @@ from .notation import (
     find_foreign_currency,
     find_second_readings,
     header_conflict,
+    header_names_own_currency,
     header_rules_out,
     spec_for_column,
     ways_of,
@@ -877,12 +878,13 @@ def _check_header(
     conflict = header_conflict(spec, raw_table, column)
     if conflict is None:
         return None
-    named = _currencies_named(conflict)
+    named = _two_currencies(conflict, spec, raw_table, column)
     if named:
+        also = conflict.partition(", and ")[2]
         message = (
             f"the header `{column}` names more than one currency ({', '.join(named)}), and "
             f"{spec.field_name} is read {spec.parser.in_words()}; which one its numbers are in is "
-            "unclear, and they would be loaded as they stand"
+            f"unclear{f', and it also says {also}' if also else ''}, and they would be loaded as they stand"
         )
     else:
         message = (
@@ -899,10 +901,22 @@ def _check_header(
     )
 
 
-def _currencies_named(conflict: str) -> list[str]:
-    """The currency codes of a conflict such as "in KRW or USD", if several."""
-    named = conflict[3:].split(" or ") if conflict.startswith("in ") else []
-    if len(named) > 1 and all(len(c) == 3 and c.isupper() for c in named):
+def _two_currencies(
+    conflict: str, spec: FieldSpec, raw_table: RawTable, column: str
+) -> list[str]:
+    """
+    The currencies of a conflict such as "in KRW or USD" when the header names
+    the field's own as well as another; not for one sign such as ¥ (CNY or JPY).
+    """
+    codes = conflict.partition(", and ")[0]
+    named = codes[3:].split(" or ") if codes.startswith("in ") else []
+    header = raw_table.renamed_columns.get(column, column)
+    if (
+        len(named) > 1
+        and all(len(c) == 3 and c.isupper() for c in named)
+        and isinstance(spec.parser, FloatParser)
+        and header_names_own_currency(spec.parser, header)
+    ):
         return named
     return []
 
@@ -923,9 +937,11 @@ def _header_words(
         and all(unit in parser.units for unit in conflict[3:].split(" or "))
     ):
         return f"The header names more than one unit ({conflict[3:]}). Please tell us which one the numbers are in."
-    named = _currencies_named(conflict)
+    named = _two_currencies(conflict, spec, raw_table, column)
     if named:
-        return f"The header names more than one currency ({', '.join(named)}). Please tell us which one the numbers are in."
+        also = conflict.partition(", and ")[2]
+        more = f" It also says {also}: please tell us what that means." if also else ""
+        return f"The header names more than one currency ({', '.join(named)}). Please tell us which one the numbers are in.{more}"
     how = spec_for_column(spec, raw_table, column).parser.in_words()
     return (
         f"The header says that the numbers are {conflict}, but we need {how}. "

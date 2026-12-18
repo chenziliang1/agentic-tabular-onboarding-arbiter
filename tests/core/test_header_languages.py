@@ -462,5 +462,34 @@ def test_the_question_names_both_currencies(tmp_path):
     table = read_table(path)
     assert (
         notation.header_conflict(spec, table, "금액 ($, 만원 데이터)")
-        == "in KRW or USD"
+        == "in KRW or USD, and in '만'"  # the scale is unclear too
     )
+
+
+@pytest.mark.parametrize(
+    ("header", "two"),
+    [("Amount (USD, EUR)", True), ("Amount (¥)", False), ("Amount (kr)", False)],
+)
+def test_the_sender_is_told_of_two_currencies_only_when_both_are_named(
+    tmp_path, header, two
+):
+    from onboarding_arbiter.api import fixed_plan_step, onboard
+    from onboarding_arbiter.core.field_spec import FieldSpec
+    from tests.fixtures import make_fields, order_id_spec, plan_of, write_file
+
+    net = FieldSpec(
+        field_name="net",
+        display_name="Net",
+        description="d",
+        parser=FIELDS["MONEY"],
+        required=True,
+    )
+    path = write_file(tmp_path, f"ID\t{header}\nA\t1\n")
+    result = onboard(
+        make_fields(order_id_spec(), net),
+        path,
+        mapping_step=fixed_plan_step(plan_of(order_id="ID", net=header)),
+    )
+    (issue,) = result.plan.issues
+    assert ("more than one currency" in issue.sender_text) == two
+    assert ("convert" in issue.sender_text) != two

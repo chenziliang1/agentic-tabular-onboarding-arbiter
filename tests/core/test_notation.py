@@ -150,7 +150,7 @@ class TestConflict:
             (MONEY, "Amount (x1000)", "in '000'"),
             (MONEY, "Amount (in 1,000)", "in '1000'"),
             (MONEY, "Revenue (M)", "in 'm'"),
-            (MONEY, "金额(千元)", "in CNY"),
+            (MONEY, "金额(千元)", "in CNY, and in '千'"),
             (MONEY, "金额（千）", "in '千'"),
             (MONEY, "金额(分)", "in '分'"),
             (MONEY, "金额(欧元)", "in EUR"),

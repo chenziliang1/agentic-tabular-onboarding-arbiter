@@ -642,6 +642,14 @@ def _accepted_currencies(parser: FloatParser) -> set[str]:
     return _settle(codes for codes in known if codes)
 
 
+def header_names_own_currency(parser: FloatParser, header: str) -> bool:
+    """Whether the header names a currency the field is kept in: "(USD, EUR)"."""
+    accepted = _accepted_currencies(parser)
+    return any(
+        codes & accepted for codes in _meant(_find_stated(parser, header).currencies)
+    )
+
+
 def _meant(currencies: list[frozenset[str]]) -> list[frozenset[str]]:
     """The currencies named, where a code settles a sign: CAD and ``$``."""
     clear = {code for codes in currencies if len(codes) == 1 for code in codes}
@@ -737,7 +745,10 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
         if foreign:
             # "in KRW or USD" when the header names one that fits as well
             own = {c for codes in _meant(stated.currencies) for c in codes & accepted}
-            return f"in {' or '.join(sorted(foreign | own))}"
+            conflict = f"in {' or '.join(sorted(foreign | own))}"
+            if stated.foreign:  # "($, 만원)": the scale is unclear too
+                conflict += f", and in {stated.foreign[0]!r}"
+            return conflict
         if len({parser.units[unit] for unit in stated.units}) > 1:
             conflict = f"in {' or '.join(stated.units)}"
     if conflict is None and stated.foreign:
