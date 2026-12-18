@@ -416,8 +416,9 @@ class TestSecondLook:
             "Net",
             "Row",
             "Reason",
-            "_Reason",
+            "_Reason__2",  # _reason is the name of the reason column here
         ]
+        assert table.renamed_columns["_Reason__2"] == "_Reason"
         assert "The row that was not loaded is in" in flow.note
 
     def test_how_to_write_it_is_not_tied_to_one_of_the_columns_in_question(

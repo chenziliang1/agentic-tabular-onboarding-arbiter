@@ -35,10 +35,14 @@ import fastexcel
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
+from .parsers import DEFAULT_NULL_TOKENS
 from .typed_cells import TypedGrid, frame_to_grid, json_text, json_to_grid
 
 #: Name of the source row number column added in front of every Raw Table.
 ROW_NO_COLUMN = "_row_no"
+#: The column of the rows set aside that says why; a column of the file may
+#: not have its name either.
+REASON_COLUMN = "_reason"
 #: Most source columns; SQLite tables hold 2000 with the row number.
 MAX_COLUMNS = 1999
 #: Longest cell value shown to an agent, in characters.
@@ -107,6 +111,7 @@ class RawTable(BaseModel):
     number_columns: list[str] = Field(default_factory=list)  #: Columns that hold number cells only, of an Excel file, or typed numbers, of Parquet, JSON or a DataFrame: no text, so nothing about how numbers are written.
     number_cells: bool = Field(default=False)  #: Whether the Excel sheet read holds a number cell below the header, also among text, or a column of the table a typed number among text; such a cell keeps no thousands or decimal mark. Date cells do not count.
     number_cell_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file that hold a number cell, also among text: such a cell may show a percentage of what it holds.
+    number_cells_among_text: dict[str, list[int]] = Field(default_factory=dict)  #: The rows (``_row_no``) of the number cells of the Excel columns that also hold text, by column.
     date_columns: list[str] = Field(default_factory=list)  #: Columns of typed dates, or dates with times, of Parquet or a DataFrame: written as 2026-10-05, with nothing to mix up.
     content_sha256: str = Field(default="")  #: For a table in memory, a digest of what it holds; a file has the digest of its bytes instead.
     # fmt: on
@@ -208,13 +213,17 @@ def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
     return grid.cast(pl.String)
 
 
-def _number_cell_columns(path: Path, sheet: str | None) -> list[int]:
+def _number_cells(
+    path: Path, sheet: str | None
+) -> tuple[list[int], dict[int, list[int]]]:
     """
-    The positions of the columns that hold a number cell below the header,
-    also among text. Excel's own reader tells: only number and truth cells can
-    be read as truth values, not text or dates, and a truth cell reads as
-    ``true`` or ``false``.
+    The positions of the columns that hold number cells and nothing else but
+    empty cells and placeholders such as ``-``; and the positions of all number
+    cells below the header, by the position of their column, also among text.
+    Excel's own reader tells: only number and truth cells can be read as truth
+    values, not text or dates, and a truth cell reads as ``true`` or ``false``.
     """
+    # The first row with cells is the header, as for the grid that is read.
     book = fastexcel.read_excel(path)
     name = _find_sheet(path, sheet)
 
@@ -223,26 +232,23 @@ def _number_cell_columns(path: Path, sheet: str | None) -> list[int]:
 
     truths = load("boolean")
     if not any(truths[column].is_not_null().any() for column in truths.columns):
-        return []
+        return [], {}
     texts = load("string")
-    return [
-        index
-        for index, column in enumerate(truths.columns)
-        if (
-            truths[column].is_not_null()
-            & ~texts[column].is_in(["true", "false"]).fill_null(False)
-        ).any()
-    ]
-
-
-def _number_columns(path: Path, sheet: str | None) -> list[int]:
-    """The positions of the columns that hold nothing but number cells."""
-    # The first row with cells is the header, as for the grid that is read.
-    loaded = fastexcel.read_excel(path).load_sheet(
-        _find_sheet(path, sheet), header_row=0, schema_sample_rows=None
-    )
-    columns = loaded.to_polars().schema.dtypes()
-    return [index for index, dtype in enumerate(columns) if dtype.is_numeric()]
+    only, found = [], {}
+    for index, column in enumerate(truths.columns):
+        text = texts[column]
+        numbers = truths[column].is_not_null() & ~text.is_in(
+            ["true", "false"]
+        ).fill_null(False)
+        if not numbers.any():
+            continue
+        found[index] = numbers.arg_true().to_list()
+        blank = text.is_null() | text.str.strip_chars().str.to_lowercase().is_in(
+            list(DEFAULT_NULL_TOKENS)
+        )
+        if (numbers | blank).all():
+            only.append(index)
+    return only, found
 
 
 def _decode(path: Path, encoding: str | None) -> str:
@@ -383,7 +389,8 @@ def _clean_header(
 ) -> tuple[list[str], dict[str, str], list[str]]:
     """
     Strip each header name, name blank headers by position, and suffix repeated
-    names with ``__2``, ``__3``. The row number column name counts as taken.
+    names with ``__2``, ``__3``. The names of the row number and reason
+    columns count as taken.
 
     Names that differ only in letter case count as repeated, because the SQL
     workspace cannot hold both.
@@ -393,7 +400,7 @@ def _clean_header(
     names: list[str] = []
     unnamed: list[str] = []
     renamed: dict[str, str] = {}
-    taken = {ROW_NO_COLUMN.lower()}
+    taken = {ROW_NO_COLUMN.lower(), REASON_COLUMN.lower()}
     for index, raw_name in enumerate(raw_names, start=1):
         header = (raw_name or "").replace("\x00", "").strip()
         base = header or f"column_{index}"
@@ -623,14 +630,21 @@ def read_table(
     body.columns = columns
     numbers: list[str] = []
     with_numbers: list[str] = []
-    cells: list[int] = []
+    among_text: dict[str, list[int]] = {}
+    cells: dict[int, list[int]] = {}
     if file_format == "excel" and body.height:
-        found = _number_columns(path, sheet)
+        found, cells = _number_cells(path, sheet)
         if max(found, default=-1) < len(columns):
             numbers = [columns[index] for index in found]
-        cells = _number_cell_columns(path, sheet)
         if max(cells, default=-1) < len(columns):
             with_numbers = [columns[index] for index in cells]
+            # Rows count from 1, as _row_no does, when Excel's reader sees
+            # the same rows as the grid; else no cell is known.
+            among_text = {
+                columns[index]: [position + 1 for position in positions]
+                for index, positions in cells.items()
+                if columns[index] not in numbers and max(positions) < body.height
+            }
     df = body.with_row_index(ROW_NO_COLUMN, offset=1).with_columns(
         pl.col(ROW_NO_COLUMN).cast(pl.Int64)
     )
@@ -643,5 +657,6 @@ def read_table(
         unnamed_columns=unnamed,
         number_columns=numbers,
         number_cell_columns=with_numbers,
+        number_cells_among_text=among_text,
         number_cells=file_format == "excel" and body.height > 0 and bool(cells),
     )

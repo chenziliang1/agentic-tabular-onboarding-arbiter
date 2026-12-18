@@ -53,7 +53,7 @@ from .executor import OnboardingResult, execute, needs_review_result
 from .field_agent import FieldAgentConfig, check_field_groups, run_field_agents
 from .field_spec import check_field_def_enum, iter_field_specs
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
-from .notation import spec_for_column
+from .notation import spec_for_text, written_for_field
 from .parsers import FloatParser
 from .plan_validation import (
     ValidationConfig,
@@ -212,6 +212,32 @@ def settings_of(config: OnboardingConfig) -> dict[str, T.Any]:
     The settings that decide which questions validation asks, as JSON.
     """
     return config.model_dump(mode="json", include={"ranking", "validation"})
+
+
+def _write_typed_for_fields(
+    field_def_enum: type[enum.Enum],
+    raw_table: RawTable,
+    plan: MappingPlan,
+    result: OnboardingResult,
+) -> None:
+    """
+    Write the typed values of the rows not loaded as the field reading their
+    column reads text, as declared: they go back to the sender as text, and a
+    corrected file must load them as they were read.
+    """
+    rows = result.quarantine_df
+    if rows is None or rows.height == 0:
+        return
+    for spec in iter_field_specs(field_def_enum):
+        mapping = plan.get_mapping(spec.field_name)
+        column = None if mapping is None else mapping.source_column
+        if column is None or column not in rows.columns:
+            continue
+        values = [v for v in rows[column].to_list() if v is not None]
+        written = written_for_field(spec, raw_table, column, values)
+        if written:
+            rows = rows.with_columns(pl.col(column).replace(written).alias(column))
+    result.quarantine_df = rows
 
 
 def _numbers_in_words(raw_table: RawTable) -> str:
@@ -397,6 +423,7 @@ def onboard(
         # numbers go back as text, under which a % in the header means what
         # it meant for them.
         result.number_columns = list(raw_table.number_columns)
+        result.number_cells_among_text = dict(raw_table.number_cells_among_text)
     result.original_headers = {
         **raw_table.renamed_columns,
         **dict.fromkeys(raw_table.unnamed_columns, ""),
@@ -406,8 +433,10 @@ def onboard(
         for column in raw_table.columns
         if raw_table.in_words(column) != f"`{column}`"
     }
+    _write_typed_for_fields(field_def_enum, raw_table, plan, result)
+    # For values written in a text cell: the rows not loaded go back as text.
     result.how_to_write = {
-        spec.field_name: spec_for_column(spec, raw_table, column).parser.in_words()
+        spec.field_name: spec_for_text(spec, raw_table, column).parser.in_words()
         for spec in result.fields
         if (mapping := plan.get_mapping(spec.field_name)) is not None
         and (column := mapping.source_column) in raw_table.columns

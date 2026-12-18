@@ -695,6 +695,56 @@ def _plain_numbers(parser: FloatParser | IntParser, values: list[T.Any]) -> list
     return [r.value for r in results if r.ok and not r.is_null]
 
 
+def spec_for_text(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldSpec:
+    """
+    The field's declaration for reading the column as text, as it is read when
+    its values come back in a text cell: what a header says still holds, but
+    a typed value of Parquet, JSON or a DataFrame is no longer typed.
+    """
+    if raw_table.file_format == "excel":
+        return spec_for_column(spec, raw_table, column)
+    as_text = raw_table.model_copy(update={"number_columns": [], "date_columns": []})
+    return spec_for_column(spec, as_text, column)
+
+
+def written_for_field(
+    spec: FieldSpec, raw_table: RawTable, column: str, values: T.Iterable[str]
+) -> dict[str, str]:
+    """
+    How the typed values of a column of Parquet, JSON or a DataFrame are to be
+    written as text so that the field reads them as it read them typed: 1.234
+    with a decimal comma for a field that reads one, a date in the field's own
+    format for a field that does not read 2026-10-05. Only values written in
+    another way are given; the others stay as they are.
+    """
+    if raw_table.file_format == "excel" or column not in (
+        *raw_table.number_columns,
+        *raw_table.date_columns,
+    ):
+        return {}
+    typed = spec_for_column(spec, raw_table, column).parser
+    text = spec_for_text(spec, raw_table, column).parser
+    written = {}
+    for value in dict.fromkeys(values):
+        meant = typed.parse(value)
+        if not meant.ok or meant.is_null:
+            continue
+        again = text.parse(value)
+        if again.ok and again.value == meant.value:
+            continue
+        other = None
+        if isinstance(text, FloatParser) and text.decimal_comma:
+            other = value.replace(".", ",")
+        elif isinstance(text, (DateParser, DatetimeParser)) and text.formats:
+            other = meant.value.strftime(text.formats[0])
+        if other is None:
+            continue
+        again = text.parse(other)
+        if again.ok and again.value == meant.value:
+            written[value] = other
+    return written
+
+
 def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldSpec:
     """
     The field's declaration for reading one column: where the header names one
@@ -814,16 +864,23 @@ MAX_CURRENCY_CHARS = 30
 
 
 def find_foreign_currency(
-    parser: FloatParser, raw_table: RawTable, columns: T.Iterable[str]
+    parser: FloatParser,
+    raw_table: RawTable,
+    columns: T.Iterable[str],
+    rows: set[int] | None = None,
 ) -> list[ForeignCurrency]:
     """
     Those of the columns that hold currencies, with the ones that the parser
     does not accept.
+
+    :param rows: the positions of the rows that have an amount: only there
+        does another currency matter. All rows when None.
     """
     accepted = _accepted_currencies(parser)
     found = []
     for column in columns if accepted else ():
-        values = [raw for raw in raw_table.df[column].to_list() if raw]
+        cells = raw_table.df[column].to_list()
+        values = [raw for raw in cells if raw]
         empty = {raw for raw in set(values) if parser.parse(raw).is_null}
         values = [raw for raw in values if raw not in empty]
         meant = {raw: _currency_of(raw) for raw in dict.fromkeys(values)}
@@ -832,7 +889,14 @@ def find_foreign_currency(
             continue
         if not any(codes & set(_HEADER_CODES) for codes in known):
             continue  # codes that nothing but short words have in common
-        foreign = [codes for codes in known if not codes & accepted]
+        foreign = [
+            codes
+            for index, raw in enumerate(cells)
+            if raw
+            and (rows is None or index in rows)
+            and (codes := meant.get(raw))
+            and not codes & accepted
+        ]
         if foreign:
             names = {code for codes in set(foreign) for code in _settle([codes])}
             found.append(ForeignCurrency(column, tuple(sorted(names)), len(foreign)))

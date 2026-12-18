@@ -231,7 +231,7 @@ def render_sender_note(
         n_rejected=rejected,
         rejected_name=rejected_name,
         rejected_why_csv=rejected_why_csv,
-        number_columns=result.number_columns,
+        number_columns=[*result.number_columns, *result.number_cells_among_text],
     )
 
 

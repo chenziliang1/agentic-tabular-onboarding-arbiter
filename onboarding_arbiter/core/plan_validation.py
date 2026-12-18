@@ -388,7 +388,9 @@ def _check_identifier(
         groups = _repeated_values(spec, raw_table, mapping.source_column)
         if groups:
             # Only rows the executor still compares: not those set aside.
-            live = rows_left_for_duplicates(field_def_enum, raw_table, plan)
+            live = rows_left_for_duplicates(
+                field_def_enum, raw_table, plan, spec.field_name
+            )
             groups = _repeated_values(spec, raw_table, mapping.source_column, live)
         duplicates = list(groups)
         if not duplicates:
@@ -837,6 +839,9 @@ def _check_rejected_columns(
                 f"values parse, below the {min_parse_rate:.0%} this field requires. Values that fail: {examples}."
             ),
             suggestion=f"Write every {spec.display_name} value as {_how_to_write(spec, raw_table, source)}.",
+            # Measured again each time, as the column is read then: after a
+            # person said how its values are written, they may all read.
+            topic=f"values: {mapping.source_column}",
         )
     for column in raw_table.columns:
         header = raw_table.renamed_columns.get(column, column)
@@ -861,6 +866,7 @@ def _check_rejected_columns(
                 suggestion=_suggest_for_exact_name(
                     spec, column, source, _how_to_write(spec, raw_table, column)
                 ),
+                topic=f"values: {column}",
             )
     return None
 
@@ -952,7 +958,13 @@ def _check_empty_column(
     if not spec.required or column not in raw_table.columns or not raw_table.n_rows:
         return None
     values = raw_table.df[column].to_list()
-    filled = sum(not spec.parser.parse(raw).is_null for raw in values)
+    parser = spec_for_column(spec, raw_table, column).parser
+    results = [parser.parse(raw) for raw in values]
+    filled = sum(not result.is_null for result in results)
+    # A value that cannot be read is loaded as empty under these policies.
+    unread = 0
+    if spec.on_parse_error in (Policy.SET_NULL, Policy.WARN):
+        unread = sum(not result.ok and not result.is_null for result in results)
     if filled == 0:
         return MappingIssue(
             field_name=spec.field_name,
@@ -962,18 +974,23 @@ def _check_empty_column(
             suggestion=f"fill in {column!r}, or add the column that holds {spec.display_name}",
             sender_text=f"The column {raw_table.in_words(column)} is there, but it is empty.",
         )
-    if filled / len(values) < validation_config.min_filled_rate:
+    if (filled - unread) / len(values) < validation_config.min_filled_rate:
+        kept, unreadable = filled - unread, ""
+        if unread:
+            unreadable = f"; {unread} more cannot be read and would be loaded empty"
         return MappingIssue(
             field_name=spec.field_name,
             kind="bad_values",
             candidates=[column],
             message=(
                 f"required field {spec.field_name} is mostly missing: `{column}` has a value "
-                f"in only {filled} of {len(values)} rows"
+                f"in only {kept} of {len(values)} rows{unreadable}"
             ),
             suggestion=f"fill in {column!r} where {spec.display_name} is known, or say which column holds it",
+            topic=f"filled: {column}",
             sender_text=(
-                f"Most of it is missing: only {filled} of {len(values)} rows have a value. Please fill in "
+                f"Most of it is missing: only {kept} of {len(values)} rows have a value"
+                f"{' that we can read' if unread else ''}. Please fill in "
                 "the others, or tell us which column holds it."
             ),
         )
@@ -1089,20 +1106,34 @@ def _check_currency_columns(
     mapped = {m.source_column: m.field_name for m in plan.mappings}
     free = [column for column in raw_table.columns if column not in mapped]
     # Amounts kept in the same currencies are one question for each column of codes.
-    amounts: dict[tuple[ForeignCurrency, tuple[str, ...]], list[str]] = {}
-    found: dict[tuple[str, ...], list[ForeignCurrency]] = {}
+    amounts: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    seen: dict[tuple[str, tuple[str, ...]], ForeignCurrency] = {}
     for column, name in mapped.items():
         parser = specs[name].parser if name in specs else None
         if column not in raw_table.columns or not isinstance(parser, FloatParser):
             continue
         symbols = tuple(parser.currency_symbols)
-        if symbols not in found:
-            found[symbols] = find_foreign_currency(parser, raw_table, free)
-        for foreign in found[symbols]:
+        # Only rows with an amount: an empty one is loaded in no currency.
+        read = spec_for_column(specs[name], raw_table, column).parser
+        cells = raw_table.df[column].to_list()
+        empty = {raw for raw in set(cells) if read.parse(raw).is_null}
+        rows = {index for index, raw in enumerate(cells) if raw not in empty}
+        for foreign in find_foreign_currency(parser, raw_table, free, rows):
             if not header_rules_out(parser, raw_table, column, foreign.currencies):
-                amounts.setdefault((foreign, symbols), []).append(column)
+                key = (foreign.column, symbols)
+                amounts.setdefault(key, []).append(column)
+                # Amounts may be empty in other rows: one question all the same.
+                if key in seen:
+                    before = seen[key]
+                    foreign = ForeignCurrency(
+                        foreign.column,
+                        tuple(sorted({*before.currencies, *foreign.currencies})),
+                        max(before.n_rows, foreign.n_rows),
+                    )
+                seen[key] = foreign
     issues = []
-    for (foreign, symbols), columns in amounts.items():
+    for key, columns in amounts.items():
+        foreign, symbols = seen[key], key[1]
         names = ", ".join(f"{mapped[column]} (`{column}`)" for column in columns)
         expected = " or ".join(symbols)
         codes = ", ".join(foreign.currencies)
@@ -1703,21 +1734,11 @@ def validate_plan(
     # an agent. A broken rule not found again is not broken any more.
     found = {(issue.field_name, issue.kind) for issue in (*settled, *issues)}
     words = {_question(issue) for issue in (*settled, *issues)}
-    columns = {m.field_name: m.source_column for m in plan.mappings}
     for issue in plan.settled:
         again = (issue.field_name, issue.kind) in found
         if issue.kind == "unclear_values":
             again = _question(issue) in words
-        # Bad values of the column a field still reads are measured again, as
-        # it is read now: after --read they may all read.
-        measured = issue.kind == "bad_values" and issue.candidates[:1] == [
-            columns.get(issue.field_name or "")
-        ]
-        if (
-            not rechecked(issue)
-            and not measured
-            and (issue.field_name is None or not again)
-        ):
+        if not rechecked(issue) and (issue.field_name is None or not again):
             settled.append(issue)
     return MappingPlan(mappings=list(plan.mappings), issues=issues, settled=settled)
 
@@ -2010,7 +2031,9 @@ def attach_issue_evidence(
                     if EXCEL_SERIAL in issue.suggestion:
                         told.add(issue.field_name)
             elif issue.kind == "duplicate_identifier" and columns:
-                live = rows_left_for_duplicates(field_def_enum, raw_table, plan)
+                live = rows_left_for_duplicates(
+                    field_def_enum, raw_table, plan, spec.field_name
+                )
                 evidence = _evidence_for_duplicates(spec, raw_table, columns[0], live)
         issues.append(issue.model_copy(update={"evidence": evidence}))
     return plan.model_copy(update={"issues": issues})

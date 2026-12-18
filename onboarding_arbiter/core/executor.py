@@ -20,16 +20,13 @@ from .field_spec import FieldSpec, Policy, iter_field_specs
 from .mapping_plan import AgentRun, FieldRuling, MappingPlan
 from .notation import spec_for_column
 from .parsers import BaseParser, ParseResult
-from .read_table import ROW_NO_COLUMN, RawTable
+from .read_table import REASON_COLUMN, ROW_NO_COLUMN, RawTable
 from .reading import reading_in_words, with_readings
 
 #: Row numbers kept in one finding.
 MAX_FINDING_ROW_NOS = 20
 #: Raw value examples kept in one finding.
 MAX_FINDING_EXAMPLES = 5
-#: Name of the column holding the quarantine reason.
-REASON_COLUMN = "_reason"
-
 #: Severity of a finding.
 Severity = T.Literal["error", "warning", "info"]
 #: Category of a finding.
@@ -88,6 +85,7 @@ class OnboardingResult(BaseModel):
     columns_in_words: dict[str, str] = Field(default_factory=dict)  #: How to point out a column to the people who made the file, for each one with a repeated or empty header; set by onboard.
     original_headers: dict[str, str] = Field(default_factory=dict)  #: The header in the file of each column that was given another name, set by onboard.
     number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file with number cells only, set by onboard; empty for other formats, whose typed numbers go back to the sender as text.
+    number_cells_among_text: dict[str, list[int]] = Field(default_factory=dict)  #: The rows (``_row_no``) of the number cells of Excel columns that also hold text, set by onboard: they go back as number cells too.
     how_to_write: dict[str, str] = Field(default_factory=dict)  #: By field, how to write its values in the column it comes from, which may name a unit in its header; set by onboard.
     value_readings: dict[str, ColumnReading] = Field(default_factory=dict)  #: By field with a column, how the values of the column were read: as written, or converted and how; set by onboard.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.
@@ -135,6 +133,9 @@ class _Run:
         self.specs = with_readings(iter_field_specs(field_def_enum), plan)
         self.row_nos: list[int] = raw_table.df[ROW_NO_COLUMN].to_list()
         self.quarantine: dict[int, list[str]] = {}  # row index -> reasons
+        self.header_units: list[
+            tuple[FieldSpec, str, FieldSpec, list[int], list[str | None]]
+        ] = []
         self.findings: list[Finding] = renamed_column_findings(raw_table)
         self.failed = False
         self.raw: dict[str, list[str | None]] = {}
@@ -188,6 +189,14 @@ class _Run:
             if own.parser.parse(raw).value != before.parse(raw).value
         ]
         if indexes:
+            # Said once the rows set aside are known: only loaded rows count.
+            self.header_units.append((spec, column, own, indexes, raw_values))
+
+    def say_header_units(self) -> None:
+        for spec, column, own, all_indexes, raw_values in self.header_units:
+            indexes = [index for index in all_indexes if self.live(index)]
+            if not indexes:
+                continue
             unit = own.parser.default_unit
             self.findings.append(
                 Finding(
@@ -300,8 +309,11 @@ class _Run:
                 f"{spec.field_name} must not be empty",
             )
 
-    def check_duplicates(self) -> None:
+    def check_duplicates(self, until: str | None = None) -> None:
+        """:param until: stop before this field's check."""
         for spec in self.specs:
+            if spec.field_name == until:
+                return
             if not spec.is_distinct or spec.field_name not in self.typed:
                 continue
             seen: dict[T.Any, list[int]] = {}
@@ -332,6 +344,7 @@ class _Run:
         return raw, normalized, typed
 
     def build(self) -> OnboardingResult:
+        self.say_header_units()
         if self.failed:
             return OnboardingResult(
                 status="failed",
@@ -399,12 +412,16 @@ class _Run:
 
 
 def rows_left_for_duplicates(
-    field_def_enum: type[enum.Enum], raw_table: RawTable, plan: MappingPlan
+    field_def_enum: type[enum.Enum],
+    raw_table: RawTable,
+    plan: MappingPlan,
+    field_name: str,
 ) -> set[int] | None:
     """
     The positions of the rows that :func:`execute` would still compare for
-    duplicates: those that no earlier check set aside, for bad or empty values.
-    None when the plan names a column the table does not have.
+    duplicates of the field: those that no earlier check set aside, for bad
+    or empty values, or as repeats of a field checked before it. None when
+    the plan names a column the table does not have.
     """
     mapped = [m.source_column for m in plan.mappings if m.source_column is not None]
     if any(column not in raw_table.columns for column in mapped):
@@ -412,6 +429,9 @@ def rows_left_for_duplicates(
     run = _Run(field_def_enum, raw_table, plan)
     run.check_parse_errors()
     run.check_nulls()
+    if run.failed:
+        return None  # the run fails before any duplicate is counted
+    run.check_duplicates(until=field_name)
     return {index for index in range(raw_table.n_rows) if run.live(index)}
 
 

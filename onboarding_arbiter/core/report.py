@@ -318,7 +318,8 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
     turn 1-2 into a date. Cells may hold quotes and line breaks, and one that
     begins with = stays text, not a formula. Columns of number cells in an
     Excel source stay number cells, not formatted as text, so that a cell of
-    12.5% is not read as 0.125 percent when the file is loaded again. Typed
+    12.5% is not read as 0.125 percent when the file is loaded again; so do
+    the number cells of a column that also holds text. Typed
     numbers of Parquet, JSON or a DataFrame are text cells, as written in the
     Raw Table: a % in the header means for them what it meant at first.
 
@@ -364,6 +365,14 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
         for index, column in enumerate(rows.columns)
         if column in result.number_columns
     }
+    # Number cells among text stay number cells too, one by one: under a % in
+    # the header, a cell of 10% holds 0.1, and the text 0.1 means 0.1%.
+    among_text = {
+        index: set(result.number_cells_among_text[column])
+        for index, column in enumerate(rows.columns)
+        if column in result.number_cells_among_text
+    }
+    row_nos = rows[ROW_NO_COLUMN].to_list()
     book = xlsxwriter.Workbook(str(path), {"strings_to_numbers": False})
     sheet = book.add_worksheet("Rows not loaded")
     text = book.add_format({"num_format": "@"})
@@ -374,9 +383,11 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
         sheet.set_column(index, index, 16)
     for index, title in enumerate(header):
         sheet.write_string(0, index, title, bold)
-    for row_index, row in enumerate(cells, start=1):
+    for row_index, (row, row_no) in enumerate(zip(cells, row_nos, strict=True), 1):
         for index, cell in enumerate(row):
-            number = _number(cell) if index in numbers else None
+            number = None
+            if index in numbers or row_no in among_text.get(index, ()):
+                number = _number(cell)
             if number is not None:
                 sheet.write_number(row_index, index, number)
             elif cell:
