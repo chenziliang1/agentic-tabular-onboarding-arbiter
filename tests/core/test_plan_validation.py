@@ -1398,6 +1398,12 @@ class TestLeftOutByValues:
         rows = "ID\tQty\tPayment Method\nA1\t1\tCARD\nA2\t2\tCASH\n"
         checked = validate(fields, write_table(tmp_path, rows), plan)
         assert kinds(checked) == [("payment_method", "ambiguous")]
+        # Once a person says the field it is named after has no column, it is
+        # a question for the other field.
+        for each in plan.mappings:
+            each.confirmed = each.field_name == "payment_method"
+        checked = validate(fields, write_table(tmp_path, rows), plan)
+        assert kinds(checked) == [("deposit_method", "ambiguous")]
 
     def test_with_a_column_that_has_its_name(self, tmp_path):
         rows = "ID\tQty\tStatus\tProgress\nA1\t1\tCOMPLETED\tRETURNED\nA2\t2\tCOMPLETED\tCANCELLED\n"

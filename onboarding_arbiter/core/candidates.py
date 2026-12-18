@@ -16,6 +16,7 @@ import datetime
 import difflib
 import enum
 import random
+import re
 import statistics
 import typing as T
 from collections import Counter
@@ -258,7 +259,7 @@ class FieldContext(BaseModel):
     """
 
     # fmt: off
-    field_name: str = Field(description="The target field, described under Target fields in the system prompt.")
+    field_name: str = Field(description="The target field, as the system prompt describes it.")
     candidates: list[Candidate] = Field(default_factory=list, description="Shortlist of source columns that could hold the field: compatible ones, best first, then partial ones. A column is left out when it is entirely empty or hardly any of its values parse as the field's type. An empty list means no column fits.")
     further: list[str] = Field(default_factory=list, description="Columns that could hold the field as well but did not fit on the shortlist, best first; of the last ones only a part of the values may parse. When no candidate convinces you, look at these before you conclude that the file has no column for the field.")
     # fmt: on
@@ -454,6 +455,10 @@ def match_name(
     return 4, 0.0
 
 
+#: A fraction behind a point that cannot be a group of thousands.
+_FRACTION = re.compile(r"\.(?:\d{1,2}|\d{4,})\s*$")
+
+
 def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
     """
     Whether a column's values are written as a field of this kind usually is:
@@ -468,7 +473,8 @@ def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
         amounts = sum(n for text, n in counts.items() if not text.isdecimal())
         return amounts >= MIN_AMOUNT_RATE * total
     if spec.parser.kind == "int":
-        pointed = sum(n for text, n in counts.items() if "." in text)
+        # 25.00 has a fraction; 1.200 may have a point between thousands.
+        pointed = sum(n for text, n in counts.items() if _FRACTION.search(text))
         return pointed <= total / 2
     if spec.parser.kind == "str" and not spec.is_long_text:
         short = sum(n for text, n in counts.items() if len(text) <= MAX_SHORT_TEXT)

@@ -1856,6 +1856,11 @@ def validate_plan(
         )
         for mapping, spec, used, threshold, _ in left_out
     }
+    # A field a person confirmed has no column asks nothing more: its name
+    # fits are no one's question, and stay open to the others.
+    confirmed_empty = {
+        mapping.field_name for mapping, *_ in left_out if mapping.confirmed
+    }
     for mapping, spec, used, threshold, doubts in left_out:
         asked_columns = {
             column
@@ -1866,7 +1871,7 @@ def validate_plan(
         asked_columns.update(
             column
             for field_name, (named, _) in by_name.items()
-            if field_name != mapping.field_name
+            if field_name not in (mapping.field_name, *confirmed_empty)
             for column in named
         )
         issue = _check_left_out(

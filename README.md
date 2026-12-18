@@ -148,11 +148,21 @@ write_report(result, paths)
 .venv/bin/python -m onboarding_arbiter evaluate --use-case all --mode names --mode values
 ```
 
+用自己的文件和标准答案评测, 给出 schema, 设置和标准答案, 都写成 `包.模块:名字`:
+
+```bash
+.venv/bin/python -m onboarding_arbiter evaluate --schema mypkg.schema:Fields \
+  --config mypkg.schema:CONFIG --cases mypkg.cases:CASES --mode names --mode values
+```
+
+`CASES` 是 `GoldenCase` 的列表, 每个文件一条: 文件路径, 每个字段来自哪一列 (没有就写 `None`), 哪些字段应该问人, 问题里该提到哪几列. 样例的写法见 `onboarding_arbiter/use_cases/distributor_sales/__init__.py` 的 `GOLDEN_CASES`. `--config` 可以不给, 用框架的默认设置.
+
 | `--mode` | 做法 | 调用模型 |
 | --- | --- | --- |
 | `names` | 代码只看列名 | 不调用 |
 | `values` | 代码看列名, 再看值是否符合 | 不调用 |
 | `one_shot` | 把列名, 前 20 行和整份 schema 一次性丢给模型 | 一次 |
+| `per_field` | 每个字段单独问一次模型: 只给它这个字段的说明和代码算出的候选列 (解析率, 转换, 样本值), 其他列只给名字. 不看别的字段, 不能跨列比较. 可以答某一列, 没有, 或拿不准 | 每个字段一次 |
 | `single`, `arbitrated` | 完整的 Agent | 多次 |
 
 想回头看为什么错, 加上 `--output runs/scores.json`. 每个文件的分数里记着做法 (`mode`), 第几遍 (`repeat`, 从 1 起) 和运行文件夹 (`run_dir`); 每个悄悄填错的字段记着选了哪一列, 标准答案要哪一列 (或者该问人), 置信度和 Plan 里写的理由. 检查前的错和本该填却问了人的字段也一样记下. 只有 `arbitrated` 写运行文件夹, 里面是每个 subagent 的分析和仲裁的理由; 其他做法不写, `run_dir` 是 null, 理由只在分数里. 屏幕上每行末尾的 `files:` 是相对 `--runs-dir` 的运行文件夹. 详见 [实测](docs/04-evaluation.md#回头看错在哪里).
@@ -187,7 +197,11 @@ FieldSpec(
 )
 ```
 
+有固定写法的编号, 用 `StrParser(regex=r"[A-Z]-\d{5}")` 声明: 整个值要符合这个正则才算读得了, 不符合的和别的读不了的值一样算进解析率. 列名对不上时, 可选字段如果有一列没用上、每个值都符合正则, 也会问人是不是它; 选项固定的字段 (`EnumParser`) 也一样.
+
 短文本字段 (`StrParser`, 不是长文本) 的例子还用来排候选列: 列名说明不了什么的时候, 值的写法和例子一样的列排在前面. 编号, 型号这类字段, 一个宽文件里每个短文本列都能解析, 没有例子的话只能按列在文件里的先后排, 对的列可能挤不进候选名单, 只在 `further` 里留个名字.
+
+整数 (`IntParser`) 认 `1200` 和 `1,200`, 也认小数部分全是 0 的 `12.0`, `1,200.00`: pandas 把有空值的整数列写成 `1.0`, `2.0`. 这样读的值记作一次转换 ("trailing .0 removed"). `12.5`, `12,0`, `1e3` 仍然读不了. 大多数值带小数的列 (例如整数金额 `25.00`) 对整数字段排在纯整数的列后面.
 
 数字的写法在 `FloatParser` 上声明. 默认认 `1,234.50` 和 `$`; 下面几种要打开才认, 因为同样的文字可以是两个数, 猜错了不会有任何提示:
 

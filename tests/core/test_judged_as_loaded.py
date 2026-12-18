@@ -521,3 +521,15 @@ def test_a_csv_file_of_excel_cells_is_described_as_it_is_written(tmp_path, monke
     write_report(result, paths)
     assert result.how_to_write_in_csv == {"weight": "a number, such as 1234,50"}
     assert "held numbers" not in paths.sender_note.read_text()
+
+
+def test_a_point_between_thousands_is_no_fraction_for_a_whole_number(tmp_path):
+    """1.200 may be twelve hundred: the column stays a candidate, if a partial one."""
+    from onboarding_arbiter.core.candidates import RankingConfig, assess_column
+
+    values = ["1.200", "2.500", "850", "3.000", "12", "4.750", "1.050", "640"]
+    text = "ID,Quantity\n" + "".join(f"A{i},{v}\n" for i, v in enumerate(values))
+    table = read_table(write_file(tmp_path, text, "a.csv"))
+    quantity = spec("quantity", IntParser())
+    candidate = assess_column(quantity, table, "Quantity", RankingConfig())
+    assert candidate.compatibility == "partial"
