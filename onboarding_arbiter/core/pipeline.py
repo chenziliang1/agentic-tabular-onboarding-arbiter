@@ -51,10 +51,10 @@ from .dossier import (
 )
 from .executor import OnboardingResult, execute, needs_review_result
 from .field_agent import FieldAgentConfig, check_field_groups, run_field_agents
-from .field_spec import check_field_def_enum, iter_field_specs
+from .field_spec import FieldSpec, check_field_def_enum, iter_field_specs
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
-from .notation import spec_for_text, written_for_field
-from .parsers import PERCENT, FloatParser
+from .notation import spec_for_column, spec_for_text, written_for_field
+from .parsers import FloatParser
 from .plan_validation import (
     ValidationConfig,
     attach_issue_evidence,
@@ -216,13 +216,17 @@ def settings_of(config: OnboardingConfig) -> dict[str, T.Any]:
 
 
 def _write_for_fields(
-    raw_table: RawTable, plan: MappingPlan, result: OnboardingResult
+    raw_table: RawTable,
+    plan: MappingPlan,
+    result: OnboardingResult,
+    declared: T.Mapping[str, FieldSpec],
 ) -> None:
     """
     Write the values of the rows not loaded so that the field reading their
     column reads them as it did, with the readings a person gave: they go back
     to the sender as text cells, and a corrected file, also one of these rows
-    alone, must load them as they were read. Number cells of Excel stay.
+    alone, must load them as they were read. Number cells of Excel stay; how
+    they are written in a CSV file, which has none, is kept apart.
     """
     rows = result.quarantine_df
     if rows is None or rows.height == 0:
@@ -234,46 +238,43 @@ def _write_for_fields(
         column = None if mapping is None else mapping.source_column
         if column is None or column not in rows.columns:
             continue
+        own = declared.get(spec.field_name, spec).parser
+        comma = bool(getattr(own, "decimal_comma", False))
+        cells: set[int] = set()
         if excel and column in raw_table.number_columns:
-            continue
-        cells = (
-            set(raw_table.number_cells_among_text.get(column, ())) if excel else set()
-        )
-        values = [
-            value
-            for value, row_no in zip(rows[column].to_list(), row_nos, strict=True)
-            if value is not None and row_no not in cells
-        ]
-        written = written_for_field(spec, raw_table, column, values)
-        if not written:
-            continue
-        rows = rows.with_columns(
-            pl.Series(
-                column,
-                [
-                    value
-                    if row_no in cells or value is None
-                    else written.get(value, value)
-                    for value, row_no in zip(
-                        rows[column].to_list(), row_nos, strict=True
+            cells = set(row_nos)
+        elif excel:
+            cells = set(raw_table.number_cells_among_text.get(column, ()))
+        values = rows[column].to_list()
+        for in_cells in (False, True):
+            chosen = [
+                value
+                for value, row_no in zip(values, row_nos, strict=True)
+                if value is not None and (row_no in cells) == in_cells
+            ]
+            if not chosen:
+                continue
+            written = written_for_field(
+                spec, raw_table, column, chosen, cells=in_cells, declared_comma=comma
+            )
+            if in_cells:
+                if written:
+                    result.text_for_cells[column] = written
+                continue
+            if written:
+                rows = rows.with_columns(
+                    pl.Series(
+                        column,
+                        [
+                            value
+                            if row_no in cells or value is None
+                            else written.get(value, value)
+                            for value, row_no in zip(values, row_nos, strict=True)
+                        ],
+                        dtype=pl.String,
                     )
-                ],
-                dtype=pl.String,
-            )
-        )
+                )
     result.quarantine_df = rows
-    if excel:
-        # Number cells under a % in the header, should they go to a CSV file.
-        result.percent_columns = [
-            column
-            for spec in result.fields
-            if (mapping := plan.get_mapping(spec.field_name)) is not None
-            and (column := mapping.source_column) in raw_table.columns
-            and getattr(
-                spec_for_text(spec, raw_table, column).parser, "default_unit", None
-            )
-            == PERCENT
-        ]
 
 
 def _numbers_in_words(raw_table: RawTable) -> str:
@@ -487,10 +488,21 @@ def onboard(
         for column in raw_table.columns
         if raw_table.in_words(column) != f"`{column}`"
     }
-    _write_for_fields(raw_table, plan, result)
-    # For values written in a text cell: the rows not loaded go back as text.
+    _write_for_fields(
+        raw_table,
+        plan,
+        result,
+        {spec.field_name: spec for spec in iter_field_specs(field_def_enum)},
+    )
+    # For values written in a text cell: the rows not loaded go back as text,
+    # but a column of Excel number cells stays one, where 12.5 is 1250%.
     result.how_to_write = {
-        spec.field_name: spec_for_text(spec, raw_table, column).parser.in_words()
+        spec.field_name: (
+            spec_for_column
+            if raw_table.file_format == "excel"
+            and column in raw_table.number_cell_columns
+            else spec_for_text
+        )(spec, raw_table, column).parser.in_words()
         for spec in result.fields
         if (mapping := plan.get_mapping(spec.field_name)) is not None
         and (column := mapping.source_column) in raw_table.columns

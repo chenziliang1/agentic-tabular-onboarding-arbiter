@@ -659,14 +659,13 @@ class TestRejectedRowsInExcel:
         result = onboard(PERCENT_FIELDS, path, mapping_step=step)
         paths = make_report_paths(path, output_dir=tmp_path / "out")
         write_report(result, paths)
-        note = paths.sender_note.read_text()
-        assert "`Discount (%)` held numbers" in note
-        assert "please write every percentage with its % sign" in note
-        # Done as the note says, the rows load with the values they had.
+        # The cells go as the percentages they show, which need no word.
+        assert "held numbers" not in paths.sender_note.read_text()
         rejected = report.rejected_csv_path(paths.rejected)
         table = read_table(rejected).df
+        assert table["Discount (%)"].to_list() == ["12.5%", "75%"]
         back = "ID,Boxes,Discount (%)\n" + "".join(
-            f"{i},1,{float(d) * 100:g}%\n"
+            f"{i},1,{d}\n"
             for i, d in zip(table["ID"], table["Discount (%)"], strict=True)
         )
         again = onboard(

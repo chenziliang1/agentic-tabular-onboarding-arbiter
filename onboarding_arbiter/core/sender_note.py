@@ -188,6 +188,19 @@ def make_sender_note(result: OnboardingResult) -> SenderNote:
     for finding in result.findings:
         field = _field_of(specs, finding.field_name, result.how_to_write)
         _add_finding(note, finding, field)
+    if result.status == "rejected":
+        # Nothing was loaded, so nothing found: what a person decided to load
+        # all the same would be set aside when the file comes again.
+        for issue in result.plan.settled:
+            mapping = result.plan.get_mapping(issue.field_name or "")
+            if (
+                issue.kind in ("bad_values", "duplicate_identifier")
+                and mapping is not None
+                and issue.candidates == [mapping.source_column]
+            ):
+                _add_issue(
+                    note, issue, _field_of(specs, issue.field_name, result.how_to_write)
+                )
     return note
 
 
@@ -210,7 +223,7 @@ def render_sender_note(
     """
     note = make_sender_note(result)
     points = [*note.missing, *note.questions, *note.values, *note.rows, *note.kept]
-    if result.status == "success" or not (points or result.status == "failed"):
+    if not (points or result.status == "failed"):
         return None
     loaded = 0 if result.typed_df is None else result.typed_df.height
     rejected = 0 if result.quarantine_df is None else result.quarantine_df.height
@@ -235,7 +248,10 @@ def render_sender_note(
         number_columns=[
             column
             for column in [*result.number_columns, *result.number_cells_among_text]
-            if column not in result.percent_columns
+            if not any(
+                text.endswith("%")
+                for text in result.text_for_cells.get(column, {}).values()
+            )
         ],
     )
 

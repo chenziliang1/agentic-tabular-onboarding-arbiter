@@ -60,7 +60,8 @@ class TestTypedValuesSentBack:
         assert result.typed_df["weight"].to_list() == [2.5, 7.0]
         assert result.how_to_write["weight"].startswith("a number, such as 1234,50")
         back = read_table(rejected_rows(result, tmp_path))
-        assert back.df["Weight"].to_list() == ["1,234"]
+        # 1,234 would be read as 1234 with a decimal point: 1,2340 cannot be.
+        assert back.df["Weight"].to_list() == ["1,2340"]
 
     def test_dates_in_the_fields_own_format(self, tmp_path):
         ship = spec("ship_date", DateParser(formats=("%Y-%d-%m",)))
@@ -280,7 +281,9 @@ class TestRoundTrips:
         plan.mappings[1].reading = {"decimal_comma": False}
         result = onboard(fields, df, name="o", mapping_step=fixed_plan_step(plan))
         back = read_table(rejected_rows(result, tmp_path))
-        assert back.df["Weight"].to_list() == ["1.234"]  # as the person reads it
+        assert back.df["Weight"].to_list() == [
+            "1.2340"
+        ]  # as the person reads it, which the declared reading cannot
 
     def test_an_hour_that_comes_twice_stays_as_it_was(self, tmp_path):
         """Written in the field's format, 01:30 would load an hour off: it stays ISO, and fails visibly."""
@@ -342,3 +345,128 @@ def test_a_format_with_letters_is_answered_as_it_is():
     assert format_as_reading("%d/%m/%Y %H:%M") == "DD/MM/YYYY hh:mm"
     assert format_as_reading("%d/%m/%Y %Hh%M") == "%d/%m/%Y %Hh%M"
     assert format_as_reading("%d.%m.%Y %H:%M Uhr") == "%d.%m.%Y %H:%M Uhr"
+
+
+class TestNumbersOnlyOneReadingReads:
+    """Where a decimal comma is in question, rows sent back cannot be read as other numbers."""
+
+    def test_three_digits_behind_the_mark(self, tmp_path):
+        written, other_reading = "1,234", {"decimal_comma": False}
+        weight = FloatParser(decimal_comma=True, allow_thousands_sep=True)
+        fields = make_fields(order_id_spec(), spec("weight", weight))
+        text = f"ID;Weight\nA;2,5\n;{written}\n"
+        step = fixed_plan_step(plan_of(order_id="ID", weight="Weight"))
+        result = onboard(fields, write_file(tmp_path, text, "a.csv"), mapping_step=step)
+        [back] = read_table(rejected_rows(result, tmp_path)).df["Weight"].to_list()
+        assert back == written + "0"
+        fixed = pl.DataFrame({"ID": ["B"], "Weight": [back]})
+        again = onboard(fields, fixed, name="fixed", mapping_step=step)
+        assert again.typed_df["weight"].to_list() == [1.234]
+        plan = plan_of(order_id="ID", weight="Weight")
+        plan.mappings[1].reading = other_reading
+        other = onboard(fields, fixed, name="other", mapping_step=fixed_plan_step(plan))
+        assert other.typed_df is None or other.typed_df["weight"].to_list() != [1234.0]
+
+    def test_a_thousand_loses_its_mark(self, tmp_path):
+        weight = FloatParser(decimal_comma=True, allow_thousands_sep=True)
+        fields = make_fields(order_id_spec(), spec("weight", weight))
+        text = "ID;Weight\nA;2,5\n;1.234\n"
+        step = fixed_plan_step(plan_of(order_id="ID", weight="Weight"))
+        result = onboard(fields, write_file(tmp_path, text, "a.csv"), mapping_step=step)
+        back = read_table(rejected_rows(result, tmp_path)).df["Weight"].to_list()
+        assert back == ["1234"]
+
+    def test_excel_cells_for_a_decimal_comma_in_a_csv_file(self, tmp_path, monkeypatch):
+        import xlsxwriter
+
+        from onboarding_arbiter.core import report
+
+        monkeypatch.setattr(report, "EXCEL_MAX_ROWS", 1)
+        weight = FloatParser(decimal_comma=True, allow_thousands_sep=True)
+        fields = make_fields(order_id_spec(), spec("weight", weight))
+        path = tmp_path / "a.xlsx"
+        book = xlsxwriter.Workbook(str(path))
+        sheet = book.add_worksheet()
+        sheet.write_row(0, 0, ["ID", "Weight"])
+        rows = [("A", 2.5), ("B", 4), ("C", 5), ("", 1.234), ("", 3)]
+        for row, (key, number) in enumerate(rows, 1):
+            sheet.write_string(row, 0, key)
+            sheet.write_number(row, 1, number)
+        book.close()
+        step = fixed_plan_step(plan_of(order_id="ID", weight="Weight"))
+        result = onboard(fields, path, mapping_step=step)
+        csv_path = report.rejected_csv_path(rejected_rows(result, tmp_path))
+        back = read_table(csv_path).df["Weight"].to_list()
+        assert back == ["1,2340", "3"]
+        fixed = pl.DataFrame({"ID": ["B", "C"], "Weight": back})
+        again = onboard(fields, fixed, name="fixed", mapping_step=step)
+        assert again.typed_df["weight"].to_list() == [1.234, 3.0]
+
+
+def test_only_amounts_in_rows_of_another_currency_are_named(tmp_path):
+    usd = FloatParser(currency_symbols=("$", "USD"))
+    fields = make_fields(order_id_spec(), spec("rent", usd), spec("fee", usd))
+    rows = []
+    for i in range(20):
+        rent, fee = ("10", "") if i < 10 else ("", "5")
+        rows.append(f"A{i},{rent},{fee},{'EUR' if i == 3 else 'USD'}\n")
+    path = write_file(tmp_path, "ID,Rent,Fee,Currency\n" + "".join(rows), "a.csv")
+    step = fixed_plan_step(plan_of(order_id="ID", rent="Rent", fee="Fee"))
+    [issue] = onboard(fields, path, mapping_step=step).plan.issues
+    assert issue.candidates == ["Currency", "Rent"]
+
+
+def test_day_and_month_of_formats_given_as_they_are():
+    from onboarding_arbiter.core.plan_validation import _comes_first
+
+    assert _comes_first("%d/%m/%Y %Hh%M")
+    assert not _comes_first("%m/%d/%Y %Hh%M")
+    assert _comes_first("%d-%b-%Y %Hh%M")
+    assert _comes_first("DD/MM/YYYY")
+
+
+def test_unreadable_and_empty_both_told(tmp_path):
+    visits = spec("visits", IntParser(), required=True, on_parse_error=Policy.SET_NULL)
+    fields = make_fields(order_id_spec(), visits)
+    values = ["3"] * 9 + ["many"] * 7 + [""] * 4
+    text = "ID,Visits\n" + "".join(f"A{i},{v}\n" for i, v in enumerate(values))
+    path = write_file(tmp_path, text, "a.csv")
+    step = fixed_plan_step(plan_of(order_id="ID", visits="Visits"))
+    [issue] = onboard(fields, path, mapping_step=step).plan.issues
+    assert "7 of the 16 written cannot be, and 4 rows are empty" in issue.sender_text
+    assert issue.suggestion.endswith("and fill in the 4 empty rows.")
+
+
+def test_a_run_that_loaded_everything_still_tells_of_values_left_empty(tmp_path):
+    visits = spec("visits", IntParser(), on_parse_error=Policy.SET_NULL)
+    fields = make_fields(order_id_spec(), visits)
+    text = "ID,Visits\n" + "".join(f"A{i},{i}\n" for i in range(9)) + "B,many\n"
+    path = write_file(tmp_path, text, "a.csv")
+    step = fixed_plan_step(plan_of(order_id="ID", visits="Visits"))
+    result = onboard(fields, path, mapping_step=step)
+    assert result.status == "success"
+    paths = make_report_paths(result, slug="t", output_dir=tmp_path / "out")
+    write_report(result, paths)
+    note = paths.sender_note.read_text()
+    assert "We loaded 10 of 10 rows" in note
+    assert "`many`" in note
+
+
+def test_a_rejected_file_tells_of_values_a_person_kept(tmp_path):
+    from onboarding_arbiter.api import confirm, save_plan
+
+    visits = spec("visits", IntParser(), required=True, on_parse_error=Policy.DROP_ROW)
+    note = spec("note", StrParser(), required=True)
+    fields = make_fields(order_id_spec(), visits, note)
+    values = ["3"] * 6 + ["many"] * 4
+    text = "ID,Visits\n" + "".join(f"A{i},{v}\n" for i, v in enumerate(values))
+    path = write_file(tmp_path, text, "a.csv")
+    step = fixed_plan_step(plan_of(order_id="ID", visits="Visits", note=None))
+    first = onboard(fields, path, mapping_step=step)
+    saved = save_plan(first, tmp_path / "a.plan.json")
+    result = confirm(fields, saved, {"visits": "Visits", "note": None})
+    assert result.status == "rejected"
+    paths = make_report_paths(result, slug="t", output_dir=tmp_path / "out")
+    write_report(result, paths)
+    told = paths.sender_note.read_text()
+    assert "### Visits, column `Visits`" in told

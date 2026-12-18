@@ -242,7 +242,7 @@ class TestAnswers:
         )
         assert answered.typed_df["net"].to_list() == [1239.5]
 
-    def test_no_decimal_comma_is_offered_for_excel_number_cells(self, tmp_path):
+    def test_a_decimal_comma_is_offered_for_text_beside_number_cells(self, tmp_path):
         import xlsxwriter
 
         path = tmp_path / "a.xlsx"
@@ -256,8 +256,29 @@ class TestAnswers:
         result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
         (issue,) = [i for i in result.plan.issues if i.kind == "unclear_values"]
         assert "1.101" in issue.message
+        assert "--read net=1.234,56" in issue.suggestion
+        saved = save_plan(result, tmp_path / "1.plan.json")
+        answered = confirm(
+            FIELDS, saved, {}, ["order_id", "sent"], readings={"net": "1.234,56"}
+        )
+        assert answered.typed_df["net"].to_list() == [1101.0, 2250.0]
+
+    def test_no_decimal_comma_is_offered_for_number_cells_among_text(self, tmp_path):
+        import xlsxwriter
+
+        path = tmp_path / "a.xlsx"
+        book = xlsxwriter.Workbook(path)
+        sheet = book.add_worksheet()
+        sheet.write_row(0, 0, ["ID", "Sent", "Net"])
+        sheet.write_row(1, 0, ["A", "10/25/2026", "1.101"])
+        sheet.write_row(2, 0, ["B", "10/25/2026", "2.250"])
+        sheet.write_row(3, 0, ["C", "10/25/2026", 4.125])
+        book.close()
+        plan = plan_of(order_id="ID", sent="Sent", back=None, net="Net")
+        result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
+        (issue,) = [i for i in result.plan.issues if i.kind == "unclear_values"]
         assert "--read" not in issue.suggestion
-        assert "--accept them" in issue.suggestion
+        assert "number cells among text" in issue.suggestion
 
 
 class TestOneWayForTheWholeFile:

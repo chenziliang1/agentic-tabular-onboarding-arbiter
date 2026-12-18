@@ -988,11 +988,15 @@ def _check_empty_column(
                 f"{filled} of {len(values)} rows, but {unread} of them cannot be read and would be "
                 "loaded empty"
             ),
-            suggestion=f"Write every {spec.display_name} value as {how}.",
+            suggestion=(
+                f"Write every {spec.display_name} value as {how}"
+                f"{f', and fill in the {blank} empty rows' if blank else ''}."
+            ),
             topic=f"filled: {column}",
             sender_text=(
-                f"Most of its values cannot be read: {unread} of the {len(values)} rows. "
-                f"Please write every value as {how}."
+                f"Too few of its values can be read: {unread} of the {filled} written cannot be"
+                f"{f', and {blank} rows are empty' if blank else ''}. Please write every value "
+                f"as {how}{' and fill in the empty ones' if blank else ''}."
             ),
         )
     if (filled - unread) / len(values) < rate:
@@ -1152,6 +1156,13 @@ def _check_currency_columns(
                 for column, own, rows in group
                 if not header_rules_out(own, raw_table, column, foreign.currencies)
             ]
+            if len(columns) > 1:
+                # Only the amounts in rows of another currency are in question.
+                columns = [
+                    (column, rows)
+                    for column, rows in columns
+                    if find_foreign_currency(parser, raw_table, [foreign.column], rows)
+                ]
             if not columns:
                 continue
             if len(columns) < len(group):
@@ -1232,13 +1243,24 @@ def _check_second_readings(
             suggestion = "Write the numbers without a mark for thousands, and say which mark is the decimal one."
         if first.against is not None:
             why = f"`{first.against}` makes sense only the other way"
-        # Excel number cells and typed numbers have a decimal point: no decimal
-        # comma for the file.
-        no_comma = kind == "numbers" and raw_table.number_cells
+
+        # Excel number cells among text and typed numbers among text have a
+        # decimal point: no decimal comma for their column, or for the file.
+        def no_comma_at(column: str, kind: str = kind) -> bool:
+            return (
+                kind == "numbers"
+                and raw_table.number_cells
+                and (
+                    raw_table.file_format != "excel"
+                    or column in raw_table.number_cells_among_text
+                )
+            )
+
+        no_comma = any(no_comma_at(r.column) for r in found)
         others = [
             f"--read {names[r.column]}={r.other}"
             for r in found
-            if r.other is not None and not no_comma
+            if r.other is not None and not no_comma_at(r.column)
         ]
         hint = suggestion
         ways = _ways(found, mapped, answered, raw_table)
@@ -1254,7 +1276,8 @@ def _check_second_readings(
         elif no_comma:
             hint = (
                 "If they are read right, --accept them; if not, ask for the file again: its "
-                f"number cells have a decimal point, so it cannot be read with a decimal comma. {suggestion}"
+                "number cells among text have a decimal point, so the column cannot be read "
+                f"with a decimal comma. {suggestion}"
             )
         in_words = " and ".join(map(raw_table.in_words, columns))
         issues.append(
@@ -1316,9 +1339,13 @@ def _one_way(ways: dict[str, tuple[str, str]], names: dict[str, str]) -> str:
 
 
 def _comes_first(way: str) -> bool:
-    """Whether the day comes before the month, or the comma is the decimal mark."""
-    if "DD" in way and "MM" in way:
-        return way.index("DD") < way.index("MM")
+    """
+    Whether the day comes before the month, also in a format given as it is,
+    such as %d/%m/%Y %Hh%M; or whether the comma is the decimal mark.
+    """
+    for day, month in (("DD", "MM"), ("%d", "%m"), ("%d", "%b"), ("%d", "%B")):
+        if day in way and month in way:
+            return way.index(day) < way.index(month)
     return way.endswith(",56")
 
 

@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import csv
 import datetime
-import decimal
 import math
 import re
 import typing as T
@@ -374,16 +373,17 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
     if why is not None:
         path = rejected_csv_path(path)
         # A CSV file has no number cells: under a % in the header, a cell of
-        # 12.5% goes as 12.5%, not as 0.125, which would read as 0.125%.
-        percent = {
-            index
+        # 12.5% goes as 12.5%, not as 0.125, which would read as 0.125%; read
+        # with a decimal comma, 1.234 goes as 1,2340.
+        texts = {
+            index: result.text_for_cells[column]
             for index, column in enumerate(rows.columns)
-            if column in result.percent_columns
+            if column in result.text_for_cells
         }
         for row, row_no in zip(cells, row_nos, strict=True):
-            for index in percent:
+            for index, text in texts.items():
                 if number_cell(index, row_no):
-                    row[index] = _as_percentage(row[index])
+                    row[index] = text.get(row[index], row[index])
         with path.open("w", encoding="utf-8-sig", newline="") as stream:
             writer = csv.writer(stream)
             writer.writerow(header)
@@ -455,17 +455,6 @@ def _check_paths(result: OnboardingResult, paths: ReportPaths) -> None:
                 "give the files of the report other names"
             )
         seen[path.resolve()] = repr(path.name)
-
-
-def _as_percentage(cell: str) -> str:
-    """A number cell's value as the percentage Excel shows: 0.125 as 12.5%."""
-    try:
-        share = decimal.Decimal(cell)
-    except decimal.InvalidOperation:
-        return cell
-    if not share.is_finite():
-        return cell
-    return f"{(share * 100).normalize():f}%"
 
 
 def _number(cell: str) -> float | None:

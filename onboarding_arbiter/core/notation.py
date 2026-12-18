@@ -715,7 +715,13 @@ def spec_for_text(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldSpe
 
 
 def written_for_field(
-    spec: FieldSpec, raw_table: RawTable, column: str, values: T.Iterable[str]
+    spec: FieldSpec,
+    raw_table: RawTable,
+    column: str,
+    values: T.Iterable[str],
+    *,
+    cells: bool = False,
+    declared_comma: bool = False,
 ) -> dict[str, str]:
     """
     How values of the column are to be written in a text cell so that the
@@ -724,14 +730,32 @@ def written_for_field(
     in the field's own format for a field that does not read 2026-10-05, and a
     number under a % in the header with its % sign, which no other value of
     the file has to explain. Only values written in another way are given.
-    The values must be text cells, not number cells of Excel.
+
+    Where a decimal comma is in question, in the field's reading or in its
+    declaration, a number with three digits behind its only mark is written
+    so that the other reading cannot read it: 1.234 as 1.2340, a thousand
+    without its mark. Loaded with the other reading, it fails to be read
+    rather than be read as another number.
+
+    :param cells: the values are number cells of Excel, as they would go to a
+        CSV file, which has none.
+    :param declared_comma: the field is declared with a decimal comma, which
+        a person's reading may have changed.
     """
     typed = spec_for_column(spec, raw_table, column).parser
     text = spec_for_text(spec, raw_table, column).parser
-    typed_number = raw_table.file_format != "excel" and (
-        column in raw_table.number_columns
+    typed_number = cells or (
+        raw_table.file_format != "excel" and column in raw_table.number_columns
     )
     typed_date = column in raw_table.date_columns
+    percent = False
+    if isinstance(text, FloatParser):
+        header = raw_table.renamed_columns.get(column, column)
+        # A number cell under % shows a percentage: 0.125 shows 12.5%.
+        percent = text.default_unit == PERCENT or (
+            cells and text.allow_percent and _find_stated(text, header).percent
+        )
+    comma = isinstance(text, FloatParser) and (text.decimal_comma or declared_comma)
     written = {}
     for value in dict.fromkeys(values):
         meant = typed.parse(value)
@@ -740,7 +764,7 @@ def written_for_field(
         other = None
         if isinstance(text, FloatParser):
             other = value.strip()
-            if text.default_unit == PERCENT and not other.endswith(PERCENT):
+            if percent and not other.endswith(PERCENT):
                 # The value read, as a percentage: 0.125 as 12.5%, also for
                 # text that was read as it stands.
                 share = decimal.Decimal(repr(meant.value))
@@ -753,12 +777,41 @@ def written_for_field(
             again = text.parse(value)
             if not (again.ok and _same(again.value, meant.value)) and text.formats:
                 other = meant.value.strftime(text.formats[0])
-        if other is None or other == value:
+        if other is None:
             continue
-        again = text.parse(other)
-        if again.ok and _same(again.value, meant.value):
-            written[value] = other
+        tries = [other]
+        if comma:
+            tries = [*_one_reading(other), other]
+        for each in tries:
+            again = text.parse(each)
+            if again.ok and _same(again.value, meant.value):
+                if each != value:
+                    written[value] = each
+                break
     return written
+
+
+#: A number with three digits behind its only mark, as in 1.234 or 1,234.
+_THREE_BEHIND = re.compile(r"(?<![\d.,])(\d+)([.,])(\d{3})(?![\d.,])")
+
+
+def _one_reading(text: str) -> list[str]:
+    """
+    A number of the text that the two decimal marks read in two ways, written
+    so that only one reads it: 1.234 as 1.2340 for a fraction, or as 1234 for
+    a thousand. Empty when there is no such number, or more than one number.
+    """
+    if len(re.findall(r"\d[\d.,]*", text)) != 1:
+        return []
+    match = _THREE_BEHIND.search(text)
+    if match is None:
+        return []
+    whole, _, behind = match.groups()
+    before, after = text[: match.start()], text[match.end() :]
+    return [
+        f"{before}{whole}{match[2]}{behind}0{after}",
+        f"{before}{whole}{behind}{after}",
+    ]
 
 
 def _same(one: T.Any, other: T.Any) -> bool:
