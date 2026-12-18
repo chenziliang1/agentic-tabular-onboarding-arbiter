@@ -338,7 +338,7 @@ class TestTools:
         assert [row[0] for row in result["rows"]] == list(range(1, shown + 1))
         assert all(len(row) == 81 for row in result["rows"])
         assert result["rows"][0][1] == clip_value("1:0:" + "x" * 400)
-        assert result["note"].startswith(f"Returned {shown} of 200 rows")
+        assert result["note"].startswith(f"Returned the first {shown} of 200 rows")
         assert "substr()" in result["note"]
         # The next row would not have fit.
         assert json_chars(result) + 2 + json_chars(next_row) > MAX_SQL_RESULT_CHARS
@@ -357,12 +357,20 @@ class TestTools:
         assert 0 < kept < 5
         assert cut["rows"] == result.rows[:kept]
         assert cut["truncated"] is True
-        assert cut["note"].startswith(f"Returned {kept} of 5 rows")
+        assert cut["note"].startswith(f"Returned the first {kept} of 5 rows")
         assert json_chars(cut) + 2 + json_chars(result.rows[kept]) > 1_000
         # A single row too long for a result: none comes back, and the note says why.
         none = fit_sql_result(result, max_chars=400)
         assert (none["rows"], none["truncated"]) == ([], True)
-        assert none["note"].startswith("Returned 0 of 5 rows")
+        assert none["note"].startswith("Returned no rows: even one would pass 400")
+        assert "substr()" in none["note"]
+        assert "OFFSET" not in none["note"]
+        # The query had more rows than it fetched: the note does not say that
+        # those were all.
+        more = result.model_copy(update={"truncated": True})
+        assert fit_sql_result(more, max_chars=1_000)["note"].startswith(
+            f"Returned the first {kept} of more than 5 rows"
+        )
         # Column names alone too long.
         wide = SqlResult(columns=["c" * 100] * 10, rows=[[1] * 10])
         error = fit_sql_result(wide, max_chars=500)["error"]

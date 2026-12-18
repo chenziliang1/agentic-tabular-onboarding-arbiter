@@ -77,6 +77,12 @@ class TestWorkspace:
         assert result.error
         assert workspace.query(f"SELECT COUNT(*) FROM {TABLE_NAME}").rows == [[300]]
 
+    def test_blob_values(self, workspace):
+        """A BLOB comes back as its UTF-8 text, or else as a hex literal."""
+        result = workspace.query("SELECT CAST('Qty' AS BLOB), X'FF00', zeroblob(0)")
+        assert result.error is None
+        assert result.rows == [["Qty", "X'FF00'", ""]]
+
     def test_statement_without_rows(self, workspace):
         assert workspace.query("") == SqlResult()
 

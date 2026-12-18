@@ -52,6 +52,21 @@ def _read_only_authorizer(action: int, *args: T.Any) -> int:
     return sqlite3.SQLITE_DENY
 
 
+def _as_value(value: T.Any) -> T.Any:
+    """
+    A result value the agent can read. Every source column is TEXT, but a query
+    can still make a BLOB (``randomblob()``, ``X'FF'``, ``CAST(... AS BLOB)``):
+    one holding UTF-8 comes back as that text, any other as a SQLite hex
+    literal, so it cannot make the whole result fail.
+    """
+    if not isinstance(value, bytes):
+        return value
+    try:
+        return value.decode("utf-8")
+    except UnicodeDecodeError:
+        return f"X'{value.hex().upper()}'"
+
+
 def _is_none(value: T.Any) -> bool:
     return value is None
 
@@ -137,7 +152,7 @@ class Workspace:
         if description is None:
             return SqlResult()
         columns = [item[0] for item in description]
-        rows = [list(row) for row in fetched[:limit]]
+        rows = [[_as_value(value) for value in row] for row in fetched[:limit]]
         return SqlResult(columns=columns, rows=rows, truncated=len(fetched) > limit)
 
     def close(self) -> None:

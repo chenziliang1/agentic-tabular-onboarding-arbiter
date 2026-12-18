@@ -332,11 +332,23 @@ def json_chars(value: T.Any) -> int:
     return len(json.dumps(value, ensure_ascii=False))
 
 
-def _rows_left_out(shown: int, available: int, max_chars: int) -> str:
+def _rows_left_out(shown: int, available: int, more: bool, max_chars: int) -> str:
+    """
+    The note of a result cut to ``shown`` of the ``available`` rows fetched;
+    ``more`` when the query has rows past those too.
+    """
+    if not shown:
+        return (
+            f"Returned no rows: even one would pass {max_chars} characters, the "
+            "most one result may hold. Select fewer columns or cut long values "
+            "with substr()."
+        )
+    total = f"more than {available}" if more else f"{available}"
     return (
-        f"Returned {shown} of {available} rows: more would pass {max_chars} "
-        "characters, the most one result may hold. Select fewer columns, cut "
-        "long values with substr(), or read the next rows with OFFSET."
+        f"Returned the first {shown} of {total} rows: the next would pass "
+        f"{max_chars} characters, the most one result may hold. Select fewer "
+        "columns, cut long values with substr(), or read the next rows with "
+        "OFFSET."
     )
 
 
@@ -351,9 +363,13 @@ def fit_sql_result(
     """
     if json_chars(result.model_dump()) <= max_chars:
         return result.model_dump()
-    rows = result.rows
-    # Room for the longest note: its counts can only get shorter.
-    note = _rows_left_out(len(rows), len(rows), max_chars)
+    rows, more = result.rows, result.truncated
+    # Room for the longest note the result can end with.
+    note = max(
+        _rows_left_out(len(rows), len(rows), more, max_chars),
+        _rows_left_out(0, len(rows), more, max_chars),
+        key=len,
+    )
     empty = result.model_copy(update={"rows": [], "truncated": True, "note": note})
     size = json_chars(empty.model_dump())
     if size > max_chars:
@@ -370,7 +386,7 @@ def fit_sql_result(
         if size > max_chars:
             break
         kept.append(row)
-    note = _rows_left_out(len(kept), len(rows), max_chars)
+    note = _rows_left_out(len(kept), len(rows), more, max_chars)
     return result.model_copy(
         update={"rows": kept, "truncated": True, "note": note}
     ).model_dump()
