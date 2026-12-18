@@ -52,17 +52,23 @@ def _read_only_authorizer(action: int, *args: T.Any) -> int:
     return sqlite3.SQLITE_DENY
 
 
+def _is_none(value: T.Any) -> bool:
+    return value is None
+
+
 class SqlResult(BaseModel):
     """
     The result of one query, truncated to the requested limit. The agent reads
-    it as the output of its ``run_sql`` tool.
+    it as the output of its ``run_sql`` tool, which may also leave rows out to
+    keep it short.
     """
 
     # fmt: off
     columns: list[str] = Field(default_factory=list, description="Result column names.")
     rows: list[list[str | int | float | None]] = Field(default_factory=list, description="Result rows, at most the limit.")
     truncated: bool = Field(default=False, description="True when more rows were available than returned.")
-    error: str | None = Field(default=None, description="The SQLite error message when the query failed; fix the query and try again.")
+    error: str | None = Field(default=None, description="The SQLite error message when the query failed, or why its result cannot be returned; fix the query and try again.")
+    note: str | None = Field(default=None, exclude_if=_is_none, description="Why fewer rows came back than asked for, and how to get the rest. Left out when nothing needs saying.")
     # fmt: on
 
 

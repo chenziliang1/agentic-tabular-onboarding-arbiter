@@ -11,7 +11,9 @@ from strands.types.exceptions import MaxTokensReachedException
 from onboarding_arbiter.core.agent import (
     DEFAULT_SYSTEM_PROMPT_TEMPLATE,
     DEFAULT_USER_PROMPT_TEMPLATE,
+    MAX_LISTED_NAMES,
     MAX_LOGGED_RESULT,
+    MAX_SQL_RESULT_CHARS,
     AgentAnswer,
     AgentConfig,
     DecisionIssueKind,
@@ -22,6 +24,8 @@ from onboarding_arbiter.core.agent import (
     build_agent,
     build_system_prompt,
     build_user_prompt,
+    fit_sql_result,
+    json_chars,
     model_id_of,
     plan_from_answer,
     run_mapping_agent,
@@ -37,11 +41,12 @@ from onboarding_arbiter.core.mapping_plan import IssueKind
 from onboarding_arbiter.core.plan_validation import (
     ValidationConfig,
 )
+from onboarding_arbiter.core.read_table import clip_value
 from onboarding_arbiter.core.templating import (
     describe_model,
     docstring_paragraph,
 )
-from onboarding_arbiter.core.workspace import Workspace
+from onboarding_arbiter.core.workspace import SqlResult, Workspace
 from tests.fixtures import (
     make_fields,
     note_spec,
@@ -308,6 +313,93 @@ class TestTools:
     )
     def test_compare_columns_errors(self, session, args, text):
         assert text in session.compare_columns(*args)["error"]
+
+    def test_run_sql_keeps_a_wide_result_short(self, tmp_path):
+        """200 rows of 80 long cells would be about 2 million characters."""
+        header = "\t".join(f"Column {i}" for i in range(80))
+        rows = [
+            "\t".join(f"{n}:{i}:" + "x" * 400 for i in range(80)) for n in range(1, 201)
+        ]
+        raw_table = write_table(tmp_path, "\n".join([header, *rows]) + "\n")
+        with Workspace(raw_table) as workspace:
+            session = OnboardingSession(FIELDS, raw_table, workspace)
+            result = session.run_sql("SELECT * FROM raw", limit=200)
+            shown = len(result["rows"])
+            after = f'SELECT * FROM raw WHERE "_row_no" = {shown + 1}'
+            next_row = session.run_sql(after)["rows"][0]
+            narrow = session.run_sql(
+                'SELECT "_row_no", substr("Column 3", 1, 20) FROM raw', limit=200
+            )
+        assert json_chars(result) <= MAX_SQL_RESULT_CHARS
+        assert result["truncated"] is True
+        assert result["columns"] == ["_row_no", *raw_table.columns]
+        # Whole rows, in order, each cell cut as usual.
+        assert 0 < shown < 200
+        assert [row[0] for row in result["rows"]] == list(range(1, shown + 1))
+        assert all(len(row) == 81 for row in result["rows"])
+        assert result["rows"][0][1] == clip_value("1:0:" + "x" * 400)
+        assert result["note"].startswith(f"Returned {shown} of 200 rows")
+        assert "substr()" in result["note"]
+        # The next row would not have fit.
+        assert json_chars(result) + 2 + json_chars(next_row) > MAX_SQL_RESULT_CHARS
+        # Fewer columns and shorter values: every row.
+        assert len(narrow["rows"]) == 200
+        assert narrow["truncated"] is False
+        assert "note" not in narrow
+
+    def test_fit_sql_result(self):
+        result = SqlResult(columns=["a", "b"], rows=[["x" * 200, n] for n in range(5)])
+        assert fit_sql_result(result) == result.model_dump()
+        assert "note" not in fit_sql_result(result)
+        cut = fit_sql_result(result, max_chars=1_000)
+        assert json_chars(cut) <= 1_000
+        kept = len(cut["rows"])
+        assert 0 < kept < 5
+        assert cut["rows"] == result.rows[:kept]
+        assert cut["truncated"] is True
+        assert cut["note"].startswith(f"Returned {kept} of 5 rows")
+        assert json_chars(cut) + 2 + json_chars(result.rows[kept]) > 1_000
+        # A single row too long for a result: none comes back, and the note says why.
+        none = fit_sql_result(result, max_chars=400)
+        assert (none["rows"], none["truncated"]) == ([], True)
+        assert none["note"].startswith("Returned 0 of 5 rows")
+        # Column names alone too long.
+        wide = SqlResult(columns=["c" * 100] * 10, rows=[[1] * 10])
+        error = fit_sql_result(wide, max_chars=500)["error"]
+        assert error.startswith(
+            "the result's 10 column names alone take 1040 characters"
+        )
+        assert fit_sql_result(SqlResult(error="no such table: x")) == {
+            "columns": [],
+            "rows": [],
+            "truncated": False,
+            "error": "no such table: x",
+        }
+
+    def test_run_sql_states_its_size_limit(self, session):
+        assert (
+            f"up to {MAX_SQL_RESULT_CHARS} characters"
+            in tool_summary(session.run_sql)["description"]
+        )
+
+    def test_unknown_column_of_many_lists_the_most_alike(self, tmp_path):
+        names = [f"Measurement number {i}" for i in range(400)]
+        raw_table = write_table(
+            tmp_path, "\t".join(names) + "\n" + "\t".join(["1"] * 400) + "\n"
+        )
+        with Workspace(raw_table) as workspace:
+            session = OnboardingSession(FIELDS, raw_table, workspace)
+            error = session.probe_field("measurement number 317", "quantity")["error"]
+        assert len(error) < MAX_LISTED_NAMES
+        assert "of the 400 columns, these are the most alike" in error
+        assert "'Measurement number 317'" in error
+
+    def test_unknown_column_of_few_lists_them_all(self, session):
+        error = session.probe_field("Nope", "quantity")["error"]
+        assert error == (
+            "unknown column 'Nope'; columns are "
+            "['ID', 'Order Date', 'Ship Date', 'Qty', 'Status']"
+        )
 
     def test_tools_list(self, session):
         names = [t.tool_name for t in session.tools()]

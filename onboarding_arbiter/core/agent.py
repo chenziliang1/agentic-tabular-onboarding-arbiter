@@ -18,6 +18,7 @@ Entry point: :func:`run_mapping_agent`, which builds the agent with the factory
 
 from __future__ import annotations
 
+import difflib
 import enum
 import json
 import typing as T
@@ -61,7 +62,7 @@ from .templating import (
     docstring_paragraph,
     render_template,
 )
-from .workspace import DEFAULT_LIMIT, TABLE_NAME, Workspace
+from .workspace import DEFAULT_LIMIT, TABLE_NAME, SqlResult, Workspace
 
 if T.TYPE_CHECKING:  # pragma: no cover
     from strands.models.model import Model
@@ -77,6 +78,14 @@ MAX_COLUMN_VALUES = 100
 MAX_VALUE_CHARS = 5_000
 #: Most characters of values it returns in one call.
 MAX_VALUES_TOTAL = 60_000
+#: Most characters of one :meth:`OnboardingSession.run_sql` result, as the
+#: agent receives it: JSON text. Each result stays in the conversation for
+#: every later turn, and 200 rows of a wide file run to hundreds of thousands.
+MAX_SQL_RESULT_CHARS = 60_000
+#: Most characters of column names an unknown-column error lists.
+MAX_LISTED_NAMES = 4_000
+#: Characters of a column name compared or shown in that error.
+MAX_LISTED_NAME_CHARS = 200
 
 #: Failed attempts at filling the answer in before the agent is stopped.
 MAX_ANSWER_ATTEMPTS = 3
@@ -315,6 +324,58 @@ def build_user_prompt(
     )
 
 
+def json_chars(value: T.Any) -> int:
+    """
+    Length of a tool result as the agent receives it: Strands sends a dict as
+    this JSON text.
+    """
+    return len(json.dumps(value, ensure_ascii=False))
+
+
+def _rows_left_out(shown: int, available: int, max_chars: int) -> str:
+    return (
+        f"Returned {shown} of {available} rows: more would pass {max_chars} "
+        "characters, the most one result may hold. Select fewer columns, cut "
+        "long values with substr(), or read the next rows with OFFSET."
+    )
+
+
+def fit_sql_result(
+    result: SqlResult, max_chars: int = MAX_SQL_RESULT_CHARS
+) -> dict[str, T.Any]:
+    """
+    A query result of at most ``max_chars`` characters of JSON. Rows are kept
+    whole and in order up to the last one that fits; then ``truncated`` is set
+    and the note says how many came back and how to read the rest. When the
+    column names alone do not fit, the result is an error.
+    """
+    if json_chars(result.model_dump()) <= max_chars:
+        return result.model_dump()
+    rows = result.rows
+    # Room for the longest note: its counts can only get shorter.
+    note = _rows_left_out(len(rows), len(rows), max_chars)
+    empty = result.model_copy(update={"rows": [], "truncated": True, "note": note})
+    size = json_chars(empty.model_dump())
+    if size > max_chars:
+        names = json_chars(result.columns)
+        error = (
+            f"the result's {len(result.columns)} column names alone take {names} "
+            f"characters, more than the {max_chars} one result may hold; select "
+            "fewer columns"
+        )
+        return SqlResult(error=error).model_dump()
+    kept = []
+    for row in rows:
+        size += json_chars(row) + (2 if kept else 0)  # rows are joined by ", "
+        if size > max_chars:
+            break
+        kept.append(row)
+    note = _rows_left_out(len(kept), len(rows), max_chars)
+    return result.model_copy(
+        update={"rows": kept, "truncated": True, "note": note}
+    ).model_dump()
+
+
 class OnboardingSession:
     """
     Holds what the agent's tools need: the Field Def Enum, the Raw Table, its
@@ -344,14 +405,29 @@ class OnboardingSession:
         self, column: str | None, field_name: str | None
     ) -> dict[str, str] | None:
         if column is not None and column not in self.raw_table.columns:
-            return {
-                "error": f"unknown column {column!r}; columns are {self.raw_table.columns}"
-            }
+            return {"error": f"unknown column {column!r}; {self._columns_like(column)}"}
         if field_name is not None and field_name not in self.specs:
             return {
                 "error": f"unknown field {field_name!r}; fields are {list(self.specs)}"
             }
         return None
+
+    def _columns_like(self, column: str) -> str:
+        """
+        The column names, for an error about a name the table does not have.
+        Of a table with many or long names, only those most like it.
+        """
+        columns = self.raw_table.columns
+        if json_chars(columns) <= MAX_LISTED_NAMES:
+            return f"columns are {columns}"
+        # Long names are compared and shown in part, so a few huge headers
+        # cannot make the error long or slow.
+        cut = {name[:MAX_LISTED_NAME_CHARS]: name for name in reversed(columns)}
+        like = difflib.get_close_matches(
+            column[:MAX_LISTED_NAME_CHARS], list(cut), n=10, cutoff=0.0
+        )
+        shown = [clip_value(cut[name], MAX_LISTED_NAME_CHARS) for name in like]
+        return f"of the {len(columns)} columns, these are the most alike: {shown}"
 
     @tool
     def run_sql(self, query: str, limit: int = DEFAULT_LIMIT) -> dict[str, T.Any]:
@@ -359,14 +435,15 @@ class OnboardingSession:
         Run one read-only SQLite query on the source table "raw". Every source
         column is TEXT and named exactly as in the file; quote names with
         double quotes. "_row_no" is the row number in the file. Long values are
-        cut; read the rest with substr().
+        cut; read the rest with substr(). A result holds whole rows up to
+        60000 characters; select only the columns you need.
 
         :param query: a single SELECT statement.
-        :param limit: rows to return, at most 200.
+        :param limit: rows to return, at most 200; fewer when they are long.
         """
         result = self.workspace.query(query, limit)
         result.rows = [[clip_value(value) for value in row] for row in result.rows]
-        return result.model_dump()
+        return fit_sql_result(result)
 
     @tool
     def get_column_values(
