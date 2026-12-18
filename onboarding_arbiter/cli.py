@@ -288,7 +288,11 @@ def load_suites(
         names = arguments.use_case or DEFAULT_USE_CASE
         names = [names] if isinstance(names, str) else names
         if "all" in names:
-            names = [name for name in USE_CASES if name not in LARGE_USE_CASES]
+            # A large example named as well is added, not dropped.
+            names = [
+                *(name for name in USE_CASES if name not in LARGE_USE_CASES),
+                *(name for name in names if name != "all"),
+            ]
         return [load_use_case(name) for name in dict.fromkeys(names)]
     if arguments.use_case:
         parser.error("give --use-case or your own --schema, not both")

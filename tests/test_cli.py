@@ -345,3 +345,13 @@ def test_all_leaves_out_large_examples():
     parser = cli.build_parser()
     arguments = parser.parse_args(["evaluate", "--use-case", "all"])
     assert sum(len(s.cases) for s in cli.load_suites(parser, arguments)) == 20
+
+
+def test_all_keeps_a_large_example_named_with_it():
+    parser = cli.build_parser()
+    arguments = parser.parse_args(
+        ["evaluate", "--use-case", "all", "--use-case", "tool_rentals"]
+    )
+    suites = cli.load_suites(parser, arguments)
+    assert len(suites) == len(cli.USE_CASES)
+    assert suites[-1].schema is cli.load_use_case("tool_rentals").schema
