@@ -7,6 +7,7 @@ from onboarding_arbiter.core.agent import AgentConfig, OnboardingSession
 from onboarding_arbiter.core.candidates import RankingConfig, build_mapping_context
 from onboarding_arbiter.core.dossier import Dossier
 from onboarding_arbiter.core.field_agent import (
+    LONG_SAME_ROWS,
     SAME_ROW_CHARS,
     SAME_ROWS,
     FieldAgentConfig,
@@ -428,6 +429,96 @@ class TestSameRows:
     def test_a_field_on_its_own_has_none(self, tmp_path):
         briefs = self.briefs(self.table(tmp_path))
         assert "same_rows" not in briefs["field:note"]
+
+
+class TestSameRowsOfLongText:
+    """
+    A group with a long text field sees its long text columns further, on fewer
+    rows; other groups see what they always saw.
+    """
+
+    FIELDS = make_fields(
+        order_date_spec(),
+        ship_date_spec(),
+        note_spec(is_long_text=True),
+        note_spec(field_name="reply", display_name="Reply", is_long_text=True),
+        note_spec(field_name="memo", display_name="Memo"),
+    )
+
+    @staticmethod
+    def table(tmp_path, n_rows=40, words=60):
+        lines = ["Ref\tPlaced\tShipped\tRemark\tCalled\tAnswer"]
+        for i in range(1, n_rows + 1):
+            date = f"2026-01-{i % 28 + 1:02}"
+            call_text = f"Call {i}: " + "the drill would not start " * (words // 5)
+            answer = f"Answer {i}: " + "we sent a new battery pack " * (words // 6)
+            # The remark is longer than a code but no long text.
+            remark = "word " * 30
+            lines.append(f"R{i}\t{date}\t{date}\t{remark}\t{call_text}\t{answer}")
+        return write_table(tmp_path, "\n".join(lines) + "\n")
+
+    def briefs(self, raw_table, **ranking):
+        agents = FieldAgentConfig(
+            groups={"steps": ("order_date", "memo"), "texts": ("note", "reply")}
+        )
+        config = RankingConfig(sample_size=5, **ranking)
+        context = build_mapping_context(self.FIELDS, raw_table, ranking_config=config)
+        texts = {
+            a.run_name: build_field_user_prompt(
+                a, context, agents, raw_table=raw_table, ranking_config=config
+            )
+            for a in assign_fields(self.FIELDS, agents.groups)
+        }
+        return {
+            name: json.loads(text.split("```json")[1].split("```")[0])
+            for name, text in texts.items()
+        }
+
+    def test_long_texts_of_one_row_are_shown_whole(self, tmp_path):
+        raw_table = self.table(tmp_path)
+        rows = self.briefs(raw_table)["group:texts"]["same_rows"]
+        assert len(rows) == LONG_SAME_ROWS < SAME_ROWS
+        cells = raw_table.df.to_dicts()
+        for row in rows:
+            cell = cells[row["row_no"] - 1]
+            assert len(cell["Called"]) > SAME_ROW_CHARS
+            assert row["values"]["Called"] == cell["Called"]
+            assert row["values"]["Answer"] == cell["Answer"]
+            # A column that is not long is cut as before.
+            assert row["values"]["Remark"].endswith("[150 characters in all]")
+
+    def test_long_texts_are_cut_where_their_profiles_are(self, tmp_path):
+        raw_table = self.table(tmp_path)
+        rows = self.briefs(raw_table, long_sample_chars=250)["group:texts"]["same_rows"]
+        called = rows[0]["values"]["Called"]
+        full = raw_table.df.to_dicts()[rows[0]["row_no"] - 1]["Called"]
+        assert called == f"{full[:250]}… [{len(full)} characters in all]"
+
+    def test_the_draw_is_seeded(self, tmp_path):
+        raw_table = self.table(tmp_path)
+
+        def drawn(**ranking):
+            rows = self.briefs(raw_table, **ranking)["group:texts"]["same_rows"]
+            return [r["row_no"] for r in rows]
+
+        assert drawn() == drawn()
+        assert drawn() == sorted(drawn())
+        assert drawn() != drawn(random_seed=7)
+
+    def test_a_group_without_long_text_is_unchanged(self, tmp_path):
+        # Its short text field lists the long columns too; they stay cut short.
+        raw_table = self.table(tmp_path)
+        rows = self.briefs(raw_table)["group:steps"]["same_rows"]
+        assert len(rows) == SAME_ROWS
+        for row in rows:
+            assert len(row["values"]["Called"]) < SAME_ROW_CHARS + 30
+            assert row["values"]["Called"].endswith("characters in all]")
+
+    def test_no_long_column_keeps_the_usual_rows(self, tmp_path):
+        # The texts are too short to count as long text.
+        raw_table = self.table(tmp_path, words=10)
+        rows = self.briefs(raw_table)["group:texts"]["same_rows"]
+        assert len(rows) == SAME_ROWS
 
 
 def test_a_report_without_a_reason_is_asked_for_again(run):

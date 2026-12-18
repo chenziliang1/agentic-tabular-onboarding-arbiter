@@ -180,6 +180,12 @@ class FieldBrief(BaseModel):
 SAME_ROWS = 8
 #: Characters shown of each of their values.
 SAME_ROW_CHARS = 60
+#: Rows of it instead when the group has a long text field and long text columns
+#: are on its shortlists: those columns are shown as far as their profiles show
+#: them (``long_sample_chars``), so that two texts of one record can be read side
+#: by side, and fewer rows keep the brief from growing much. The number is
+#: measured, see docs/01-architecture.md.
+LONG_SAME_ROWS = 3
 
 
 class SampledRow(BaseModel):
@@ -204,12 +210,20 @@ class GroupBrief(FieldBrief):
 
 
 def _same_rows(
-    raw_table: RawTable, columns: list[str], group: str, seed: int
+    raw_table: RawTable,
+    columns: list[str],
+    group: str,
+    seed: int,
+    *,
+    n_rows: int = SAME_ROWS,
+    chars: dict[str, int] | None = None,
 ) -> list[SampledRow]:
     """
-    :data:`SAME_ROWS` rows with a value in at least one of the columns, drawn
-    with a seed from ``seed`` and the group's name.
+    ``n_rows`` rows with a value in at least one of the columns, drawn with a
+    seed from ``seed`` and the group's name. Each value is cut at its column's
+    entry in ``chars``, else at :data:`SAME_ROW_CHARS`.
     """
+    chars = chars or {}
     df = raw_table.df.select(ROW_NO_COLUMN, *columns)
     filled = [
         row
@@ -220,17 +234,41 @@ def _same_rows(
         )
     ]
     rng = random.Random(f"{seed}:{group}")
-    chosen = sorted(rng.sample(range(len(filled)), min(SAME_ROWS, len(filled))))
+    chosen = sorted(rng.sample(range(len(filled)), min(n_rows, len(filled))))
     return [
         SampledRow(
             row_no=filled[i][0],
             values={
-                c: clip_value(v, SAME_ROW_CHARS)
+                c: clip_value(v, chars.get(c, SAME_ROW_CHARS))
                 for c, v in zip(columns, filled[i][1:], strict=True)
             },
         )
         for i in chosen
     ]
+
+
+def _long_text_rows(
+    assignment: Assignment, columns: list[ColumnProfile], ranking_config: RankingConfig
+) -> dict[str, T.Any]:
+    """
+    How a group with a long text field samples the same rows: its long text
+    columns (as profiled, ``long_text_chars``) are shown up to
+    ``long_sample_chars``, on :data:`LONG_SAME_ROWS` rows. Nothing changes for
+    other groups, nor where no column is long.
+    """
+    if not any(spec.is_long_text for spec in assignment.specs):
+        return {}
+    long_columns = [
+        p.column
+        for p in columns
+        if p.lengths is not None and p.lengths.median >= ranking_config.long_text_chars
+    ]
+    if not long_columns:
+        return {}
+    return {
+        "n_rows": LONG_SAME_ROWS,
+        "chars": dict.fromkeys(long_columns, ranking_config.long_sample_chars),
+    }
 
 
 class SubagentsFailedError(RuntimeError):
@@ -307,7 +345,11 @@ def build_field_user_prompt(
         if not shown:
             columns = [p.column for p in brief.columns]
             same_rows = _same_rows(
-                raw_table, columns, assignment.group, ranking_config.random_seed
+                raw_table,
+                columns,
+                assignment.group,
+                ranking_config.random_seed,
+                **_long_text_rows(assignment, brief.columns, ranking_config),
             )
         brief = GroupBrief(**dict(brief), same_rows=same_rows)
     return render_template(
