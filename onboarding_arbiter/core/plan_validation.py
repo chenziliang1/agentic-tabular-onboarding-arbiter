@@ -877,17 +877,34 @@ def _check_header(
     conflict = header_conflict(spec, raw_table, column)
     if conflict is None:
         return None
+    named = _currencies_named(conflict)
+    if named:
+        message = (
+            f"the header `{column}` names more than one currency ({', '.join(named)}), and "
+            f"{spec.field_name} is read {spec.parser.in_words()}; which one its numbers are in is "
+            "unclear, and they would be loaded as they stand"
+        )
+    else:
+        message = (
+            f"the header `{column}` says its numbers are {conflict}, which is not how {spec.field_name} "
+            f"is read ({spec.parser.in_words()}); they would be loaded as they stand"
+        )
     return MappingIssue(
         field_name=spec.field_name,
         kind="unclear_values",
         candidates=[column],
-        message=(
-            f"the header `{column}` says its numbers are {conflict}, which is not how {spec.field_name} "
-            f"is read ({spec.parser.in_words()}); they would be loaded as they stand"
-        ),
+        message=message,
         suggestion=f"Convert the values of {column!r} to what {spec.display_name} is kept in, and name the column accordingly.",
         sender_text=_header_words(conflict, spec, raw_table, column),
     )
+
+
+def _currencies_named(conflict: str) -> list[str]:
+    """The currency codes of a conflict such as "in KRW or USD", if several."""
+    named = conflict[3:].split(" or ") if conflict.startswith("in ") else []
+    if len(named) > 1 and all(len(c) == 3 and c.isupper() for c in named):
+        return named
+    return []
 
 
 def _header_words(
@@ -906,6 +923,9 @@ def _header_words(
         and all(unit in parser.units for unit in conflict[3:].split(" or "))
     ):
         return f"The header names more than one unit ({conflict[3:]}). Please tell us which one the numbers are in."
+    named = _currencies_named(conflict)
+    if named:
+        return f"The header names more than one currency ({', '.join(named)}). Please tell us which one the numbers are in."
     how = spec_for_column(spec, raw_table, column).parser.in_words()
     return (
         f"The header says that the numbers are {conflict}, but we need {how}. "

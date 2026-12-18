@@ -422,3 +422,45 @@ def test_a_scale_or_unit_word_for_another_currency_does_not_make_won(header, exp
         stated.currencies, notation._accepted_currencies(parser)
     )
     assert "conflict:in " + " or ".join(sorted(foreign)) == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "header", "expected"),
+    [
+        ("MONEY", "Amount (USD, EUR)", "conflict:in EUR"),
+        ("MONEY", "금액 ($, 만원 데이터)", "conflict:in KRW"),
+        ("EURO", "Total (USD/EUR)", "conflict:in USD"),
+        ("MONEY", "Amount (US$)", "none"),
+        ("MONEY", "Amount ($, USD)", "none"),
+    ],
+)
+def test_a_foreign_currency_beside_the_fields_own_is_asked_about(
+    field, header, expected
+):
+    assert outcome(field, header) == expected
+
+
+def test_a_sign_settled_by_a_code_is_not_another_currency():
+    parser = FloatParser(currency_symbols=("C$", "CAD"))
+    stated = notation._find_stated(parser, "Total (CAD $)")
+    assert notation._foreign(stated.currencies, {"CAD"}) == set()
+
+
+def test_the_question_names_both_currencies(tmp_path):
+    from onboarding_arbiter.core.field_spec import FieldSpec
+    from onboarding_arbiter.core.read_table import read_table
+
+    path = tmp_path / "t.tsv"
+    path.write_text("금액 ($, 만원 데이터)\n850\n")
+    spec = FieldSpec(
+        field_name="f",
+        display_name="F",
+        description="d",
+        parser=FIELDS["MONEY"],
+        required=True,
+    )
+    table = read_table(path)
+    assert (
+        notation.header_conflict(spec, table, "금액 ($, 만원 데이터)")
+        == "in KRW or USD"
+    )

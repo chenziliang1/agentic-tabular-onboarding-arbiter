@@ -642,13 +642,22 @@ def _accepted_currencies(parser: FloatParser) -> set[str]:
     return _settle(codes for codes in known if codes)
 
 
-def _foreign(currencies: list[frozenset[str]], accepted: set[str]) -> set[str]:
-    """What the currencies stand for, when none of it can be an accepted one."""
+def _meant(currencies: list[frozenset[str]]) -> list[frozenset[str]]:
+    """The currencies named, where a code settles a sign: CAD and ``$``."""
     clear = {code for codes in currencies if len(codes) == 1 for code in codes}
-    meant = [codes for codes in currencies if len(codes) == 1 or not codes & clear]
-    if not accepted or any(codes & accepted for codes in meant):
+    return [codes for codes in currencies if len(codes) == 1 or not codes & clear]
+
+
+def _foreign(currencies: list[frozenset[str]], accepted: set[str]) -> set[str]:
+    """
+    The currencies named that cannot be an accepted one. A header that names
+    an accepted one as well, such as ``(KRW, USD)``, still names a foreign one:
+    which the numbers are in is for a person to say.
+    """
+    if not accepted:
         return set()
-    return _settle(meant)
+    other = [codes for codes in _meant(currencies) if not codes & accepted]
+    return _settle(other) if other else set()
 
 
 def header_rules_out(
@@ -723,9 +732,12 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
     stated = _find_stated(parser, raw_table.renamed_columns.get(column, column))
     conflict = None
     if isinstance(parser, FloatParser):
-        foreign = _foreign(stated.currencies, _accepted_currencies(parser))
+        accepted = _accepted_currencies(parser)
+        foreign = _foreign(stated.currencies, accepted)
         if foreign:
-            return f"in {' or '.join(sorted(foreign))}"
+            # "in KRW or USD" when the header names one that fits as well
+            own = {c for codes in _meant(stated.currencies) for c in codes & accepted}
+            return f"in {' or '.join(sorted(foreign | own))}"
         if len({parser.units[unit] for unit in stated.units}) > 1:
             conflict = f"in {' or '.join(stated.units)}"
     if conflict is None and stated.foreign:

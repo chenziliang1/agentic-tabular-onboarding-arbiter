@@ -119,7 +119,7 @@ class TestConflict:
             (MONEY, "Total (pounds)", "in GBP"),
             (MONEY, "Total (USD)", None),
             (MONEY, "Total US$", None),
-            (MONEY, "Total (USD/EUR)", None),
+            (MONEY, "Total (USD/EUR)", "in EUR or USD"),  # which one is unclear
             (MONEY, "Total", None),
             (FloatParser(currency_symbols=()), "Total (EUR)", None),
             (MONEY, "TOT (USD k)", "in 'k'"),
@@ -639,7 +639,7 @@ class TestFoundOnASecondLook:
             net=header,
         )
         assert result.status == "needs_review"
-        assert "`Currency` says" in result.plan.issues[0].message
+        assert any("`Currency` says" in i.message for i in result.plan.issues)
 
     def test_each_amount_is_asked_for_in_its_own_currency(self, tmp_path):
         cad = FloatParser(currency_symbols=("C$", "CAD"))
