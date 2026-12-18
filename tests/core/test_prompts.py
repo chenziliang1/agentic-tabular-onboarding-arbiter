@@ -94,6 +94,16 @@ def test_long_text_is_explained_where_it_is_decided(prompts):
         assert ("## Long text" in text) == wanted, names
 
 
+def test_the_per_field_brief_fits_the_per_field_call(prompts):
+    for names, text in prompts[1].items():
+        if not (isinstance(names, tuple) and names[:1] == ("per_field",)):
+            continue
+        for heading in re.findall(r"described under (.+?) in the system prompt", text):
+            assert f"\n## {heading}\n" in text, (names, heading)
+        # It has no tools, so it knows the columns off its shortlist by name only.
+        assert "look at these" not in text, names
+
+
 @pytest.mark.parametrize(
     "name", ["system_prompt", "field_system_prompt", "arbiter_system_prompt"]
 )

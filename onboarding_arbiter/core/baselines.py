@@ -257,6 +257,18 @@ def one_shot_step(
     return step
 
 
+class PerFieldContext(FieldContext):
+    """
+    The shortlist of the field as the per-field call is shown it: the same
+    data, described for a call that has no tools and only one target field.
+    """
+
+    # fmt: off
+    field_name: str = Field(description="The target field, described under Target field in the system prompt.")
+    further: list[str] = Field(default_factory=list, description="Columns that could hold the field as well but did not fit on the shortlist, best first; of the last ones only a part of the values may parse. You are shown only their names, so you cannot check their values; keep that in mind before you conclude that the file has no column for the field.")
+    # fmt: on
+
+
 class PerFieldBrief(BaseModel):
     """
     What the per-field baseline is shown for its one target field: the part of
@@ -266,7 +278,7 @@ class PerFieldBrief(BaseModel):
 
     # fmt: off
     n_rows: int = Field(description="Number of data rows in the file, header excluded.")
-    field: FieldContext = Field(description="The shortlist of the field.")
+    field: PerFieldContext = Field(description="The shortlist of the field.")
     columns: list[ColumnProfile] = Field(description="A profile of every column on the shortlist, in file order.")
     other_columns: list[str] = Field(description="The names of the other source columns, in file order, without their values. One that is named under further could still be the right one; the values of the others do not fit.")
     # fmt: on
@@ -305,7 +317,7 @@ def per_field_brief(spec: FieldSpec, context: MappingContext) -> PerFieldBrief:
     listed = {c.column for c in field.candidates}
     return PerFieldBrief(
         n_rows=context.n_rows,
-        field=field,
+        field=PerFieldContext(**dict(field)),
         columns=[p for p in context.columns if p.column in listed],
         other_columns=[p.column for p in context.columns if p.column not in listed],
     )
