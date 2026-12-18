@@ -227,7 +227,11 @@ def test_a_needless_question_about_another_field_stays_wrong():
 
 
 def test_no_column_before_the_checks():
-    """Code asks when a required field has none, and never for an optional one."""
+    """
+    Code always asks when a required field has none. For an optional one, an
+    agent's doubt is a question only if the result holds one: plan validation
+    asks only when an unused column might hold the field.
+    """
     wanted = CLEAN.model_copy(update={"sources": {**CLEAN.sources, "note": "Memo"}})
     plan = MappingPlan(
         mappings=[
@@ -238,6 +242,15 @@ def test_no_column_before_the_checks():
     )
     score = score_case(FIELDS, wanted, result_of(plan))
     assert score.proposed_silent_errors == ["note"]
+    issue = MappingIssue(field_name="note", kind="ambiguous", message="m")
+    result = result_of(plan.model_copy(update={"issues": [issue]}), "needs_review")
+    result.proposed_plan = plan
+    assert score_case(FIELDS, wanted, result).proposed_silent_errors == []
+    sure = plan.model_copy(
+        update={"mappings": [*plan.mappings[:2], mapping("note", None)]}
+    )
+    result.proposed_plan = sure
+    assert score_case(FIELDS, wanted, result).proposed_silent_errors == ["note"]
 
 
 def test_a_wrong_field_says_what_was_chosen_and_why():

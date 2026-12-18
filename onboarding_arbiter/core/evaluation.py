@@ -286,7 +286,10 @@ def score_case(
     :param validation_config: the settings of the run. In the plan before the
         checks, a column answered with less confidence than they ask for counts
         as a question, not as an error, and so does a required field answered
-        with no column: plan validation always asks about both.
+        with no column: plan validation always asks about both. An optional
+        field answered with no column and that little confidence counts as a
+        question only if the result asks about it: plan validation asks only
+        when an unused column might hold it.
 
     :raises ValueError: if the case is about other fields than the schema's.
     """
@@ -299,10 +302,15 @@ def score_case(
     final = _compare(specs, case, result.plan)
     thresholds = validation_config or ValidationConfig()
 
+    final_questions = {issue.field_name for issue in result.plan.issues}
+
     def asked_about(spec: FieldSpec, mapping: ColumnMapping) -> bool:
+        doubted = mapping.confidence < thresholds.review_threshold_for(spec)
+        if mapping.source_column is None and not spec.required:
+            return doubted and spec.field_name in final_questions
         if mapping.source_column is None:
-            return spec.required
-        return mapping.confidence < thresholds.review_threshold_for(spec)
+            return True
+        return doubted
 
     proposed_plan = result.proposed_plan or result.plan
     proposed = _compare(specs, case, proposed_plan, asked_about)

@@ -25,8 +25,10 @@ from onboarding_arbiter.core.mapping_plan import (
 from onboarding_arbiter.core.parsers import (
     DateParser,
     DatetimeParser,
+    EnumParser,
     FloatParser,
     IntParser,
+    StrParser,
 )
 from onboarding_arbiter.core.plan_validation import (
     FieldDays,
@@ -1311,6 +1313,77 @@ class TestLeftOut:
         checked = validate(self.FIELDS, table, plan)
         assert checked.is_resolved
         assert [issue.kind for issue in checked.settled] == ["ambiguous"]
+
+
+class TestLeftOutByValues:
+    """
+    An optional field without a column, though an unused column holds values
+    that fit it under another name.
+    """
+
+    STATUS = note_spec(
+        field_name="status",
+        display_name="Status",
+        parser=EnumParser(values=("COMPLETED", "CANCELLED", "RETURNED")),
+    )
+    CODE = note_spec(
+        field_name="code", display_name="Code", parser=StrParser(regex=r"[A-Z]-\d+")
+    )
+    COUNT = note_spec(field_name="count", display_name="Count", parser=IntParser())
+    ROWS = "ID\tQty\tProgress\nA1\t1\tCOMPLETED\nA2\t2\tCANCELLED\nA3\t3\t\n"
+
+    def check(self, tmp_path, spec, rows=ROWS, confidence=0.95, issues=()):
+        fields = make_fields(order_id_spec(), quantity_spec(), spec)
+        plan = plan_of(order_id="ID", quantity="Qty")
+        plan.mappings.append(mapping(spec.field_name, None, confidence))
+        plan.issues = list(issues)
+        return validate(fields, write_table(tmp_path, rows), plan)
+
+    @pytest.mark.parametrize("confidence", [0.95, 0.5])
+    def test_choices(self, tmp_path, confidence):
+        (issue,) = self.check(tmp_path, self.STATUS, confidence=confidence).issues
+        assert (issue.field_name, issue.kind) == ("status", "ambiguous")
+        assert issue.candidates == ["Progress"]
+        assert issue.message.startswith(
+            "status would stay empty, although `Progress` has values that fit it and is not used."
+        )
+        assert issue.suggestion.startswith("Say whether `Progress` holds Status.")
+
+    def test_a_pattern(self, tmp_path):
+        rows = "ID\tQty\tRef\nA1\t1\tB-1\nA2\t2\tB-2\n"
+        (issue,) = self.check(tmp_path, self.CODE, rows).issues
+        assert issue.candidates == ["Ref"]
+
+    def test_a_sure_agent_only_for_values_that_could_hardly_be_else(self, tmp_path):
+        rows = "ID\tQty\tProgress\nA1\t1\tCOMPLETED\nA2\t2\tcompleted\n"
+        assert self.check(tmp_path, self.STATUS, rows).is_resolved  # one value
+        rows = self.ROWS.replace("\t\n", "\tlost\n")
+        assert self.check(tmp_path, self.STATUS, rows).is_resolved  # one fails
+        rows = "ID\tQty\tPacks\nA1\t1\t4\nA2\t2\t5\n"
+        assert self.check(tmp_path, self.COUNT, rows).is_resolved  # plain numbers
+        (issue,) = self.check(tmp_path, self.COUNT, rows, 0.5).issues
+        assert issue.candidates == ["Packs"]
+
+    def test_not_a_column_another_field_uses_or_asks_about(self, tmp_path):
+        rows = "ID\tQty\tProgress\nCOMPLETED\t1\tx\nCANCELLED\t2\ty\n"
+        assert self.check(tmp_path, self.STATUS, rows).is_resolved
+        other = MappingIssue(
+            field_name="quantity",
+            kind="ambiguous",
+            candidates=["Progress"],
+            message="m",
+        )
+        plan = self.check(tmp_path, self.STATUS, issues=[other])
+        assert kinds(plan) == [("quantity", "ambiguous")]
+
+    def test_with_a_column_that_has_its_name(self, tmp_path):
+        rows = "ID\tQty\tStatus\tProgress\nA1\t1\tCOMPLETED\tRETURNED\nA2\t2\tCOMPLETED\tCANCELLED\n"
+        (issue,) = self.check(tmp_path, self.STATUS, rows).issues
+        assert issue.candidates == ["Status", "Progress"]
+        assert (
+            "although `Status` has a name and values that fit it and `Progress` has values "
+            "that fit it, and none of them is used." in issue.message
+        )
 
 
 class TestSuggestions:

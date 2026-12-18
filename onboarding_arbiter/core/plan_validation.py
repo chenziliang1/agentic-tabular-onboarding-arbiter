@@ -54,7 +54,14 @@ from .notation import (
     spec_for_column,
     ways_of,
 )
-from .parsers import DateParser, DatetimeParser, FloatParser, IntParser
+from .parsers import (
+    DateParser,
+    DatetimeParser,
+    EnumParser,
+    FloatParser,
+    IntParser,
+    StrParser,
+)
 from .read_table import ROW_NO_COLUMN, RawTable
 from .reading import EXCEL_SERIAL, with_readings
 
@@ -142,7 +149,7 @@ class ValidationConfig(BaseModel):
     # fmt: off
     review_threshold: float = Field(default=0.7, ge=0.0, le=1.0)  #: A mapping below this confidence needs review; FieldSpec.review_threshold overrides it.
     allow_column_reuse: bool = Field(default=False)  #: Whether one source column may feed several fields.
-    review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another column has the same name tier (1 to 3) and parse rate, or when an optional field has no column although an unused one has its exact name.
+    review_ties: bool = Field(default=True)  #: Turn a mapping into an issue when another column has the same name tier (1 to 3) and parse rate, or when an optional field has no column although an unused one has its exact name or values that fit it (see _check_left_out).
     field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
     field_sums: list[FieldSum] = Field(default_factory=list)  #: Fields that add up to another field. One row that does not add up needs review.
     field_sizes: list[FieldSizes] = Field(default_factory=list)  #: Number fields whose sizes never decrease along a row, ignoring the sign. One row that breaks this needs review.
@@ -902,28 +909,50 @@ def _check_left_out(
     used_columns: set[str],
     threshold: float,
     ranking_config: RankingConfig,
+    asked_columns: set[str],
 ) -> MappingIssue | None:
     """
     An ambiguous issue when an optional field is left without a column although
     an unused one fits: one with its exact name, or, when the agent was not
     sure, one with a similar name. Nobody would notice the missing values.
+
+    A column may also fit by its values alone, whatever its name: when the
+    agent was not sure, any column whose values fit (see
+    :func:`_fits_by_values`); when it was, only one whose values could hardly
+    be anything else. A column that another issue already asks about is left
+    to that issue, as far as its values go.
     """
     if mapping.source_column is not None or spec.required:
         return None
     sure = mapping.confidence >= threshold
     fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
-    fitting = []
+    named: list[str] = []
+    by_values: list[str] = []
     for column in raw_table.columns:
+        if column in used_columns:
+            continue
         header = raw_table.renamed_columns.get(column, column)
         tier = match_name(spec, header, fuzzy_threshold)[0]
-        if column in used_columns or tier > (1 if sure else 3):
-            continue
-        candidate = assess_column(spec, raw_table, column, ranking_config)
-        if candidate.compatibility == "compatible":
-            fitting.append(column)
+        if tier <= (1 if sure else 3):
+            candidate = assess_column(spec, raw_table, column, ranking_config)
+            if candidate.compatibility == "compatible":
+                named.append(column)
+        elif column not in asked_columns and _fits_by_values(
+            spec, raw_table, column, ranking_config, sure
+        ):
+            by_values.append(column)
+    fitting = named + by_values
     if not fitting:
         return None
-    names = " and ".join(f"`{column}`" for column in fitting)
+    reasons = []
+    if named:
+        reasons.append(f"{_listed(named)} {_has(named)} a name and values that fit it")
+    if by_values:
+        reasons.append(f"{_listed(by_values)} {_has(by_values)} values that fit it")
+    unused = f"{'are' if len(fitting) > 1 else 'is'} not used"
+    if len(reasons) > 1:
+        unused = "none of them is used"
+    names = _listed(fitting)
     plural = len(fitting) > 1
     who = ""
     if not mapping.confirmed:
@@ -934,14 +963,59 @@ def _check_left_out(
         kind="ambiguous",
         candidates=fitting,
         message=(
-            f"{spec.field_name} would stay empty, although {names} {'have' if plural else 'has'} a name and values "
-            f"that fit it and {'are' if plural else 'is'} not used.{who}"
+            f"{spec.field_name} would stay empty, although {' and '.join(reasons)}"
+            f"{',' if len(reasons) > 1 else ''} and {unused}.{who}"
         ),
         suggestion=(
             f"Say whether {names} {'hold' if plural else 'holds'} {spec.display_name}. If not, the file can stay "
             "as it is: the field is optional."
         ),
     )
+
+
+def _listed(columns: list[str]) -> str:
+    return " and ".join(f"`{column}`" for column in columns)
+
+
+def _has(columns: list[str]) -> str:
+    return "have" if len(columns) > 1 else "has"
+
+
+def _fits_by_values(
+    spec: FieldSpec,
+    raw_table: RawTable,
+    column: str,
+    ranking_config: RankingConfig,
+    sure: bool,
+) -> bool:
+    """
+    Whether the values of a column say that it may hold a field, whatever its
+    name. Never for free text: every column parses as text.
+
+    When the agent was not sure, values that fit are enough. When it was, a
+    question has to be worth it: only a field that takes few values or values
+    of one pattern (choices, or text matching a regex) counts, and only a column
+    whose values all parse and are not all the same. Plain numbers and dates
+    fit far too many columns that hold something else.
+    """
+    parser = spec.parser
+    if isinstance(parser, StrParser) and parser.regex is None:
+        return False
+    if not sure:
+        candidate = assess_column(spec, raw_table, column, ranking_config)
+        return candidate.compatibility == "compatible"
+    if not isinstance(parser, (EnumParser, StrParser)):
+        return False
+    parser = spec_for_column(spec, raw_table, column).parser
+    values = set()
+    for raw in raw_table.df[column].to_list():
+        result = parser.parse(raw)
+        if result.is_null:
+            continue
+        if not result.ok:
+            return False
+        values.add(result.value)
+    return len(values) >= 2
 
 
 def _check_empty_column(
@@ -1647,7 +1721,8 @@ def validate_plan(
     - per mapping: a required field without a column, or with an empty one;
       confidence below the field's review threshold; then a rejected column (``review_rejected_columns``),
       or else a tie with another column, or an unused column that fits an
-      optional field without one (``review_ties``);
+      optional field without one, by its name or by its values alone, checked
+      after the other doubts (``review_ties``);
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
     - a header or a column that gives amounts another unit or currency, and
       dates and numbers that could be read in two ways;
@@ -1684,6 +1759,10 @@ def validate_plan(
     asked = {issue.field_name for issue in plan.issues}
     if not validation_config.allow_column_reuse:
         new_issues.extend(_check_reused_columns(plan, specs, raw_table))
+    # Optional fields without a column, checked once the other doubts are known.
+    left_out: list[
+        tuple[ColumnMapping, FieldSpec, set[str], float, list[MappingIssue]]
+    ] = []
     for mapping in plan.mappings:
         spec = specs.get(mapping.field_name)
         if spec is None:
@@ -1735,12 +1814,24 @@ def validate_plan(
                 if m.field_name != mapping.field_name and m.source_column
             }
             tie = _check_tie(mapping, spec, raw_table, context, used, ranking_config)
-            if mapping.field_name not in asked:
-                tie = tie or _check_left_out(
-                    mapping, spec, raw_table, used, threshold, ranking_config
-                )
             if tie is not None:
                 doubts.append(tie)
+            elif mapping.field_name not in asked:
+                left_out.append((mapping, spec, used, threshold, doubts))
+    # After the other questions about columns, so that what they ask about a
+    # column is not asked again for a field it might hold by its values.
+    for mapping, spec, used, threshold, doubts in left_out:
+        asked_columns = {
+            column
+            for issue in (*plan.issues, *new_issues)
+            if issue.field_name != mapping.field_name
+            for column in issue.candidates
+        }
+        issue = _check_left_out(
+            mapping, spec, raw_table, used, threshold, ranking_config, asked_columns
+        )
+        if issue is not None:
+            doubts.append(issue)
     new_issues.extend(_check_identifier(plan, field_def_enum, raw_table))
     conflicts: list[MappingIssue | None] = []
     for mapping in plan.mappings:
