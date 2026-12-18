@@ -221,8 +221,12 @@ KOREAN_CURRENCIES = (
     "위안화",
     "위안",
 )
-#: Currencies of one Korean syllable. Before another word 원 means "original":
-#: ``원 금액``, ``(원 가격)``. Outside brackets they count only as the last word;
-#: in brackets also before a "/", a comma or a word such as 기준: ``(원/kg)``,
-#: ``(원, VAT 포함)``, ``(공급가 원 기준)``.
+#: Currencies of one Korean syllable. Outside brackets they count only as the
+#: last word: ``원 금액`` is the original amount. In brackets they count unless
+#: a word for a price or amount follows: ``(원/kg)``, ``(원 VAT 별도)``.
 SHORT_CURRENCIES = frozenset({"원", "엔"})
+#: After these 원 means "original": ``(원 가격)``, ``(원 통화)``. Before any
+#: other word it is asked about as the won: ``(원 VAT 별도)``, ``(원 톤당)``.
+ORIGINAL_WHAT = frozenset(
+    "가격 통화 단가 금액 값 화폐 가 액 currency price amount value".split()
+)

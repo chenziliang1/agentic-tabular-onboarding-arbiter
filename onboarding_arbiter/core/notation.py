@@ -419,6 +419,7 @@ def _find_stated(parser: FloatParser | IntParser, header: str) -> _Stated:
     kinds = {kind for kind, _ in declared}
     stated: dict[str, str] = {}  # unit to its kind
     foreign: dict[str, str] = {}
+    spans: dict[str, list[tuple[int, int]]] = {}  # where each was found
     currencies = _find_currencies(tokens, pounds_are_money="weight" not in kinds)
     beside = {
         near
@@ -455,17 +456,32 @@ def _find_stated(parser: FloatParser | IntParser, header: str) -> _Stated:
             if (unit or meant) and _counts(
                 tokens, index, length, kind == "scale", unit is not None, by_currency
             ):
-                (foreign if unit is None else stated).setdefault(
-                    unit or re.sub(r" (\d)$", r"\1", " ".join(words)), kind
-                )
+                name = unit or re.sub(r" (\d)$", r"\1", " ".join(words))
+                (foreign if unit is None else stated).setdefault(name, kind)
+                spans.setdefault(name, []).append((index, index + length))
             break
         else:
             length = 1
         index += length
+    hours = declared.get(("time", "h"))
+
+    def across(word: str) -> bool:
+        """Whether a stated unit stands on the other side of a "/": "(h/min)"."""
+        ends = {end for unit in stated for _, end in spans[unit]}
+        starts = {start for unit in stated for start, _ in spans[unit]}
+        return any(
+            (end < len(tokens) and tokens[end].text == "/" and end + 1 in starts)
+            or (start > 0 and tokens[start - 1].text == "/" and start - 1 in ends)
+            for start, end in spans[word]
+        )
+
     others = [
         word
         for word, kind in foreign.items()
-        if kind not in stated.values() or word in header_words.TWO_MEANINGS
+        if kind not in stated.values()
+        or across(word)
+        # Std is hours or "standard": no question beside the field's hours.
+        or (word in header_words.TWO_MEANINGS and hours not in stated)
     ]
     percent = any(
         t.text in ("%", "percent", "percentage", "pct")
@@ -507,8 +523,8 @@ def _counts(
         behind = [token.text for token in tokens[around[0] : index]]
         while behind and behind[-1].isdigit():
             behind.pop()
-        # "($/ct)", "(USD/ct)": per carat
-        return group > 0 and not (behind and behind[-1] == "/")
+        if behind and behind[-1] == "/":
+            return False  # "($/ct)", "(USD/ct)": per carat
     across = None
     if after is not None and after.text == "/" and index + length + 1 < len(tokens):
         across = tokens[index + length + 1]
@@ -524,6 +540,8 @@ def _counts(
         return True
     if word in _IN or (len(word) == 1 and not _CJK.match(word)):
         return False
+    if is_scale and word in header_words.IN_BRACKETS:
+        return group > 0  # "Miles Driven" is a distance
     if is_scale and word in _SHORT_SCALES:
         return is_declared and not word.isdigit()
     # Outside brackets, or in brackets that say more: "(Week 1)", "(Mt. Vernon)".
@@ -560,10 +578,7 @@ def _find_currencies(
                 inside = run[0].group > 0 and (
                     after is None
                     or after.part != run[0].part
-                    or after.text == "/"
-                    or after.text in _FILLERS
-                    or after.text.isdigit()
-                    or (after.text,) in _SPELLINGS  # "(원 천)"
+                    or after.text not in header_words.ORIGINAL_WHAT
                 )
                 if after is not None and not inside:
                     index += 1

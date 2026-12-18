@@ -326,3 +326,41 @@ def test_korean_scale_joined_to_its_currency():
 def test_per_after_the_unit():
     words = [token.text for token in notation._read_header("kg当たり単価(ドル)")]
     assert "kg" not in words
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "단가 (원 VAT 별도)",
+        "금액 (원 포함)",
+        "금액 (원 세전)",
+        "시급 (원 시간당)",
+        "단가 (원 톤당)",
+    ],
+)
+def test_won_before_other_words_in_brackets_is_asked_about(header):
+    # Only a word for a price or amount makes 원 "original": "(원 가격)".
+    assert outcome("MONEY", header) == "conflict:in KRW"
+
+
+@pytest.mark.parametrize(
+    ("units", "header", "unit"),
+    [
+        ({"cents": 0.01, "dollars": 1}, "Price cts/lb", "cents"),
+        ({"ct": 0.01, "€": 1}, "Preis ct/kg", "ct"),
+    ],
+)
+def test_a_declared_cent_before_a_slash_is_applied(units, header, unit):
+    parser = FloatParser(currency_symbols=("$", "€"), units=units)
+    assert notation._find_stated(parser, header).units == [unit]
+
+
+@pytest.mark.parametrize("header", ["Cycle Time Std (h)", "Soll-Std (h)"])
+def test_std_beside_the_fields_hours_is_not_asked_about(header):
+    assert outcome("HOURS", header) == "unit:h"
+
+
+@pytest.mark.parametrize("units", [{"h": 1}, {"Std": 1}])
+def test_another_unit_of_the_kind_across_a_slash_is_asked_about(units):
+    stated = notation._find_stated(FloatParser(units=units), "Dauer (h/min)")
+    assert stated.foreign == ["min"]
