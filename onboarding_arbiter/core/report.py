@@ -12,7 +12,9 @@ only), with paths from :func:`make_report_paths`.
 
 from __future__ import annotations
 
+import csv
 import datetime
+import math
 import re
 import typing as T
 from pathlib import Path
@@ -39,8 +41,11 @@ DEFAULT_NORMALIZED_NAME = "{stem}-{slug}.tsv"
 #: Default file names for the sender: the note, and the rejected rows.
 DEFAULT_SENDER_NOTE_NAME = "{stem}-{slug}.for-sender.md"
 DEFAULT_REJECTED_NAME = "{stem}-{slug}.rejected.xlsx"
-#: Characters an Excel cell can hold.
+#: Characters an Excel cell can hold, and rows below the header a sheet can.
 EXCEL_MAX_CHARS = 32767
+EXCEL_MAX_ROWS = 1_048_575
+#: Characters an Excel file cannot keep.
+_NOT_IN_EXCEL = re.compile("[\ufffe\uffff\ud800-\udfff]")
 #: Prefix of :func:`default_slug`; generated files can be git-ignored by it.
 SLUG_PREFIX = "onboarded"
 
@@ -290,13 +295,20 @@ def render_report(
     )
 
 
-def _write_rejected(result: OnboardingResult, path: Path) -> None:
+def _write_rejected(result: OnboardingResult, path: Path) -> Path:
     """
     The rejected rows under the headers they came with, which may repeat. As an
     Excel workbook of text cells: the people who correct it are likely to open
     it in Excel, which would read 000123 in a CSV file as the number 123 and
     turn 1-2 into a date. Cells may hold quotes and line breaks, and one that
-    begins with = stays text, not a formula.
+    begins with = stays text, not a formula. Columns of number cells in an
+    Excel source stay number cells, so that a cell of 12.5% is not read as
+    0.125 percent when the file is loaded again.
+
+    When Excel cannot hold the rows as they are (too many, a cell too long, or
+    a character it cannot keep), they go to a CSV file next to it instead.
+
+    :returns: the path written.
     """
     rows = result.quarantine_df
     labels = {spec.field_name: spec.display_name for spec in result.fields}
@@ -316,6 +328,27 @@ def _write_rejected(result: OnboardingResult, path: Path) -> None:
         ours.get(column, title)
         for column, title in zip(rows.columns, headers, strict=True)
     ]
+    cells = [
+        ["" if cell is None else str(cell) for cell in row] for row in rows.iter_rows()
+    ]
+    for row in cells:
+        row[reason_at] = words_for_reasons(row[reason_at], labels)
+    if rows.height > EXCEL_MAX_ROWS or any(
+        len(cell) > EXCEL_MAX_CHARS or _NOT_IN_EXCEL.search(cell)
+        for row in cells
+        for cell in row
+    ):
+        path = path.with_suffix(".csv")
+        with path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(header)
+            writer.writerows(cells)
+        return path
+    numbers = {
+        index
+        for index, column in enumerate(rows.columns)
+        if column in result.number_columns
+    }
     book = xlsxwriter.Workbook(str(path), {"strings_to_numbers": False})
     sheet = book.add_worksheet("Rows not loaded")
     text = book.add_format({"num_format": "@"})
@@ -323,15 +356,25 @@ def _write_rejected(result: OnboardingResult, path: Path) -> None:
     sheet.set_column(0, len(header) - 1, 16, text)
     for index, title in enumerate(header):
         sheet.write_string(0, index, title, bold)
-    for row_index, row in enumerate(rows.iter_rows(), start=1):
-        cells = ["" if cell is None else str(cell) for cell in row]
-        cells[reason_at] = words_for_reasons(cells[reason_at], labels)
-        for index, cell in enumerate(cells):
-            if cell:
-                sheet.write_string(row_index, index, cell[:EXCEL_MAX_CHARS], text)
+    for row_index, row in enumerate(cells, start=1):
+        for index, cell in enumerate(row):
+            number = _number(cell) if index in numbers else None
+            if number is not None:
+                sheet.write_number(row_index, index, number)
+            elif cell:
+                sheet.write_string(row_index, index, cell, text)
     sheet.freeze_panes(1, 0)
     sheet.ignore_errors({"number_stored_as_text": f"A1:XFD{rows.height + 1}"})
     book.close()
+    return path
+
+
+def _number(cell: str) -> float | None:
+    try:
+        number = float(cell)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def write_report(
@@ -365,8 +408,7 @@ def write_report(
     rejected = None
     if paths.rejected is not None and result.quarantine_df is not None:
         if result.quarantine_df.height:
-            _write_rejected(result, paths.rejected)
-            rejected = paths.rejected
+            rejected = _write_rejected(result, paths.rejected)
             written.append(rejected)
     if paths.sender_note is not None:
         note = render_sender_note(

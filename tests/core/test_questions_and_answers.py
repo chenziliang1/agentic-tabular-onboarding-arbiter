@@ -483,3 +483,77 @@ class TestRejectedRowsInExcel:
         assert df.schema["Code"] == pl.String and df["Code"].to_list() == ["000123"]
         assert df["Note"].to_list() == ["=1+1"]
         assert read_table(flow.paths.rejected).df["Row"].to_list() == ["1"]
+
+    BAD = "A\t10/13/2026\tmany\t1.50\t{}\n"
+    GOOD = "".join(f"B{i}\t10/13/2026\t1\t1.50\tx\n" for i in range(9))
+
+    @pytest.mark.parametrize("note", ["y" * 40_000, "a\ufffeb"])
+    def test_what_excel_cannot_keep_goes_to_a_csv_file(self, flow, note):
+        text = "ID\tSent\tBoxes\tNet\tNote\n" + self.BAD.format(note) + self.GOOD
+        flow.start(text, plan_of(**PLAN), name="orders.tsv")
+        rejected = flow.paths.rejected.with_suffix(".csv")
+        assert not flow.paths.rejected.exists() and rejected.exists()
+        assert read_table(rejected).df["Note"].to_list() == [note]
+        assert f"`{rejected.name}`" in flow.note
+
+    def test_more_rows_than_a_sheet_holds_go_to_a_csv_file(self, flow, monkeypatch):
+        from onboarding_arbiter.core import report
+
+        monkeypatch.setattr(report, "EXCEL_MAX_ROWS", 1)
+        bad = self.BAD.format("a")
+        text = "ID\tSent\tBoxes\tNet\tNote\n" + bad + bad.replace("A", "C") + self.GOOD
+        flow.start(text, plan_of(**PLAN), name="orders.tsv")
+        rejected = flow.paths.rejected.with_suffix(".csv")
+        assert read_table(rejected).n_rows == 2
+
+    def test_number_cells_stay_number_cells(self, flow):
+        import fastexcel
+        import xlsxwriter
+
+        path = flow.dir / "orders.xlsx"
+        book = xlsxwriter.Workbook(str(path))
+        sheet = book.add_worksheet()
+        percent = book.add_format({"num_format": "0.0%"})
+        for column, title in enumerate(["ID", "Sent", "Boxes", "Net"]):
+            sheet.write_string(0, column, title)
+        for row in range(1, 11):
+            sheet.write_string(row, 0, f"B{row}")
+            sheet.write_string(row, 1, "10/13/2026")
+            sheet.write_string(row, 2, "many" if row == 1 else "1")
+            sheet.write_number(row, 3, 0.125, percent)
+        book.close()
+        result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan_of(**PLAN)))
+        paths = make_report_paths(path, output_dir=flow.dir / "out")
+        write_report(result, paths)
+        df = fastexcel.read_excel(paths.rejected).load_sheet(0).to_polars()
+        assert df["Net"].to_list() == [0.125]
+        assert read_table(paths.rejected).number_columns == ["Net"]
+
+
+class TestDecimalCommasAndExcel:
+    FIELDS = make_fields(order_id_spec(), spec("net", FloatParser(decimal_comma=True)))
+    PLAN = dict(order_id="ID", net="Net")
+
+    def test_the_rejected_rows_of_a_text_file_load_again(self, tmp_path):
+        text = "ID;Net\nA;many\n" + "".join(f"B{i};1.234,50\n" for i in range(9))
+        path = write_file(tmp_path, text, "orders.csv")
+        step = fixed_plan_step(plan_of(**self.PLAN))
+        result = onboard(self.FIELDS, path, mapping_step=step)
+        paths = make_report_paths(path, output_dir=tmp_path / "out")
+        write_report(result, paths)
+        again = onboard(self.FIELDS, paths.rejected, mapping_step=step)
+        assert again.source_path == str(paths.rejected)
+
+    def test_an_excel_file_with_number_cells_is_refused(self, tmp_path):
+        import xlsxwriter
+
+        path = tmp_path / "orders.xlsx"
+        book = xlsxwriter.Workbook(str(path))
+        sheet = book.add_worksheet()
+        sheet.write_row(0, 0, ["ID", "Net"])
+        sheet.write_string(1, 0, "A")
+        sheet.write_number(1, 1, 1.234)
+        book.close()
+        step = fixed_plan_step(plan_of(**self.PLAN))
+        with pytest.raises(ValueError, match="number cells"):
+            onboard(self.FIELDS, path, mapping_step=step)

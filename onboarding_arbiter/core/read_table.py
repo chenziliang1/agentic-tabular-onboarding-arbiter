@@ -21,6 +21,7 @@ import io
 import logging
 import re
 import typing as T
+import zipfile
 from pathlib import Path
 
 import fastexcel
@@ -82,6 +83,7 @@ class RawTable(BaseModel):
     renamed_columns: dict[str, str] = Field(default_factory=dict)  #: New name to original name, for renamed duplicates.
     unnamed_columns: list[str] = Field(default_factory=list)  #: Columns with an empty header, which are named after their position.
     number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file that hold number cells only: no text, so nothing about how numbers are written.
+    number_cells: bool = Field(default=False)  #: Whether an Excel file holds a number cell anywhere, also among text; such a cell keeps no thousands or decimal mark.
     # fmt: on
 
     @property
@@ -162,6 +164,37 @@ def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
         raise_if_empty=False,
     )
     return grid.cast(pl.String)
+
+
+#: A cell of an xlsx sheet with a value that is not text, a truth value or an error.
+_NUMBER_CELL = re.compile(
+    r'<c\b(?![^>]*\bt="(?:s|str|inlineStr|b|e)")[^>/]*>\s*(?:<f\b[^>]*/>\s*|<f\b[^>]*>[^<]*</f>\s*)?<v>'
+)
+
+
+def _has_number_cells(path: Path) -> bool:
+    """
+    Whether any sheet of an Excel file holds a number cell; True when that
+    cannot be told, as for .xls files.
+    """
+    try:
+        with zipfile.ZipFile(path) as book:
+            sheets = [
+                name
+                for name in book.namelist()
+                if name.startswith("xl/worksheets/") and name.endswith(".xml")
+            ]
+            for name in sheets:
+                with book.open(name) as stream:
+                    tail = ""
+                    while chunk := stream.read(1 << 20):
+                        text = tail + chunk.decode("utf-8", "replace")
+                        if _NUMBER_CELL.search(text):
+                            return True
+                        tail = text[-300:]
+            return not sheets
+    except (zipfile.BadZipFile, OSError):
+        return True
 
 
 def _number_columns(path: Path, sheet: str | None) -> list[int]:
@@ -398,4 +431,5 @@ def read_table(
         renamed_columns=renamed,
         unnamed_columns=unnamed,
         number_columns=numbers,
+        number_cells=file_format == "excel" and _has_number_cells(path),
     )

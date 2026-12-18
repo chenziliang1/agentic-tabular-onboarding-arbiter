@@ -323,7 +323,7 @@ class FloatParser(BaseParser):
     currency_symbols: tuple[str, ...] = Field(default=("$",))  #: Stripped from either end, case-insensitive. State it for a field of money, even if it is only the default: then a column that names another currency is asked about.
     allow_percent: bool = Field(default=False)  #: Accept ``12.5%`` as 0.125.
     allow_parentheses: bool = Field(default=False)  #: Accept ``(500)`` as -500, as accountants write it.
-    decimal_comma: bool = Field(default=False)  #: The comma is the decimal mark and the point separates thousands: ``1.234,56``. Not for Excel files, whose number cells have a decimal point.
+    decimal_comma: bool = Field(default=False)  #: The comma is the decimal mark and the point separates thousands: ``1.234,56``. Not for Excel files with number cells, which have a decimal point.
     units: dict[str, float] = Field(default_factory=dict)  #: Units that may follow the number, each with its worth in the field's own unit, such as ``{"kg": 1, "g": 0.001}`` or ``{"K": 1000, "M": 1000000}``. A number without one is in the field's own unit, unless the header names another.
     default_unit: str | None = Field(default=None)  #: Which of the units a number without one is in; None means the field's own. Code sets it for a column whose header names the unit.
     # fmt: on

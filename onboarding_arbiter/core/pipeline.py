@@ -213,8 +213,8 @@ def _check_no_decimal_comma(field_def_enum: type[enum.Enum]) -> None:
     ]
     if names:
         raise ValueError(
-            f"{', '.join(names)}: decimal_comma is for text files; number cells of an "
-            "Excel file have a decimal point. Use a schema without it for Excel files"
+            f"{', '.join(names)}: decimal_comma is for text; this Excel file has number "
+            "cells, which have a decimal point. Use a schema without it for this file"
         )
 
 
@@ -291,10 +291,10 @@ def onboard(
         separator=separator,
     )
     read_options = {name: value for name, value in given.items() if value is not None}
-    if given["file_format"] == "excel":
-        _check_no_decimal_comma(field_def_enum)
     source_sha256 = file_sha256(Path(path))
     raw_table = read_table(path, **read_options)
+    if raw_table.number_cells:
+        _check_no_decimal_comma(field_def_enum)
     context = build_mapping_context(
         field_def_enum, raw_table, ranking_config=ranking_config
     )
@@ -322,6 +322,7 @@ def onboard(
         result = needs_review_result(raw_table, plan)
     result.read_options = read_options
     result.fields = with_readings(iter_field_specs(field_def_enum), plan)
+    result.number_columns = list(raw_table.number_columns)
     result.original_headers = {
         **raw_table.renamed_columns,
         **dict.fromkeys(raw_table.unnamed_columns, ""),
