@@ -171,12 +171,16 @@ class _Run:
         """
         Say so when the header's unit changes what the numbers below it mean.
         """
-        if own is spec:
-            return
+        unit = getattr(own.parser, "default_unit", None)
+        if own is spec or unit == getattr(spec.parser, "default_unit", None):
+            return  # not the unit: Excel's number cells, read with their point
+        before = own.parser.model_copy(
+            update={"default_unit": spec.parser.default_unit}
+        )
         indexes = [
             index
             for index, raw in enumerate(raw_values)
-            if own.parser.parse(raw).value != spec.parser.parse(raw).value
+            if own.parser.parse(raw).value != before.parse(raw).value
         ]
         if indexes:
             unit = own.parser.default_unit

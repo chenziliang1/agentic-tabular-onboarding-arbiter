@@ -37,6 +37,7 @@ _PARTS = {
     "D": "%d",
     "hh": "%H",
     "HH": "%H",
+    "h": "%H",
     "mm": "%M",
     "ss": "%S",
 }
@@ -49,13 +50,17 @@ _WORDS = {
     "%m": "MM",
     "%d": "DD",
     "%H": "hh",
+    "%I": "hh",
+    "%p": "AM",
     "%M": "mm",
     "%S": "ss",
 }
 #: A date and time on which every part differs from the others.
 _PROBE = datetime.datetime(2026, 10, 25, 13, 45, 30)
 #: Settings that a reading may change.
-READING_SETTINGS = frozenset({"formats", "decimal_comma"})
+READING_SETTINGS = frozenset({"formats", "decimal_comma", "allow_thousands_sep"})
+#: Words for the half of the day, after a 12-hour clock.
+_HALF_DAY = re.compile(r"\b(?:AM|PM|am|pm|AM/PM|am/pm)\b")
 
 
 def format_in_words(fmt: str) -> str:
@@ -68,38 +73,48 @@ def format_in_words(fmt: str) -> str:
 def _format_of(text: str) -> str:
     if "%" in text:
         return text  # already a strptime format
-    return _PART_PATTERN.sub(lambda m: _PARTS[m[0]], text)
+    twelve = _HALF_DAY.search(text) is not None
+    text = _HALF_DAY.sub("\x00", text)
+    fmt = _PART_PATTERN.sub(lambda m: _PARTS[m[0]], text).replace("\x00", "%p")
+    return fmt.replace("%H", "%I") if twelve else fmt
 
 
 def _date_reading(parser: DateParser | DatetimeParser, text: str) -> dict[str, T.Any]:
     fmt = _format_of(text.strip())
     needed = [("%d",), ("%m", "%b", "%B"), ("%Y", "%y")]
-    if isinstance(parser, DatetimeParser):
-        needed.append(("%H",))
     if not all(any(part in fmt for part in parts) for parts in needed):
-        what = "a day, a month, a year" + (
-            " and an hour" if isinstance(parser, DatetimeParser) else ""
-        )
         raise ValueError(
-            f"{text!r} is no way to write a date here: it needs {what}, such as DD/MM/YYYY"
+            f"{text!r} is no way to write a date here: it needs a day, a month and "
+            "a year, such as DD/MM/YYYY or DD/MM/YYYY hh:mm"
         )
+    if ("%I" in fmt) != ("%p" in fmt):
+        raise ValueError(f"{text!r}: a 12-hour clock needs AM or PM, such as hh:mm AM")
     try:
         written = _PROBE.strftime(fmt)
         read = datetime.datetime.strptime(written, fmt)
-    except ValueError as e:
+    except (ValueError, re.error) as e:
         raise ValueError(f"{text!r} is no way to write a date: {e}") from e
     if read.date() != _PROBE.date():
         raise ValueError(
             f"{text!r} does not read {written!r} back as {_PROBE:%Y-%m-%d}"
         )
-    # The schema's formats whose day and month cannot be mixed up still hold.
-    kept = [
-        other
-        for other in parser.formats
-        if other != fmt
-        and (other.startswith(("%Y", "%y")) or not ("%d" in other and "%m" in other))
-    ]
-    return {"formats": (fmt, *kept)}
+    # The schema's other formats still hold, with day and month in the order
+    # the person said: a file is written in one way.
+    kept = [_in_order(other, day_first=_day_first(fmt)) for other in parser.formats]
+    return {"formats": tuple(dict.fromkeys([fmt, *kept]))}
+
+
+def _day_first(fmt: str) -> bool | None:
+    """Whether the day comes before the month; None when they cannot be mixed up."""
+    if fmt.startswith(("%Y", "%y")) or not ("%d" in fmt and "%m" in fmt):
+        return None
+    return fmt.index("%d") < fmt.index("%m")
+
+
+def _in_order(fmt: str, *, day_first: bool | None) -> str:
+    if day_first is None or _day_first(fmt) in (None, day_first):
+        return fmt
+    return fmt.replace("%d", "%_").replace("%m", "%d").replace("%_", "%m")
 
 
 def _number_reading(text: str) -> dict[str, T.Any]:
@@ -118,7 +133,10 @@ def _number_reading(text: str) -> dict[str, T.Any]:
         )
     if marks.count(decimal) > 1 or marks.index(decimal) != len(marks) - 1:
         raise ValueError(f"{text!r} has more than one decimal mark")
-    return {"decimal_comma": decimal == ","}
+    reading: dict[str, T.Any] = {"decimal_comma": decimal == ","}
+    if len(set(marks)) > 1:
+        reading["allow_thousands_sep"] = True  # 1.234,56 has a mark for thousands
+    return reading
 
 
 def parse_reading(spec: FieldSpec, text: str) -> dict[str, T.Any]:

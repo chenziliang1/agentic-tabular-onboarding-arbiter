@@ -1,3 +1,5 @@
+import typing as T
+
 import polars as pl
 import pytest
 
@@ -368,10 +370,25 @@ def date_spec(name, *formats):
     return spec_of(DateParser(formats=formats or ("%Y-%m-%d", "%m/%d/%Y")), name)
 
 
+#: What a second reading says, without the way it is read now.
+Found = T.NamedTuple(
+    "Found",
+    [
+        ("column", str),
+        ("raw", str),
+        ("read_as", str),
+        ("could_be", str),
+        ("against", T.Optional[str]),
+        ("other", T.Optional[str]),
+    ],
+)
+
+
 def second_readings(tmp_path, specs, *rows):
     names = "\t".join(spec.field_name for spec in specs)
     table = write_table(tmp_path, "\n".join([names, *rows]) + "\n")
-    return find_second_readings([(s.field_name, s) for s in specs], table)
+    found = find_second_readings([(s.field_name, s) for s in specs], table)
+    return [Found(*reading[:6]) for reading in found]
 
 
 class TestDatesWithTwoReadings:

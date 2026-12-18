@@ -40,6 +40,7 @@ from .mapping_plan import (
 from .notation import (
     SHARES,
     ForeignCurrency,
+    SecondReading,
     find_foreign_currency,
     find_second_readings,
     header_conflict,
@@ -1003,7 +1004,12 @@ def _check_second_readings(
             f"--read {names[r.column]}={r.other}" for r in found if r.other is not None
         ]
         hint = suggestion
-        if others:
+        ways = {r.column: r.way for r in found if r.way is not None}
+        if len(set(ways.values())) > 1:
+            now = ", ".join(f"`{column}` as {way}" for column, way in ways.items())
+            why = f"{why}; and they are now read in different ways: {now}"
+            hint = f"A file is written in one way: answer {_one_way(found, names)}. {suggestion}"
+        elif others:
             hint = (
                 f"If they are written the other way, answer {' '.join(others)}; if they are read "
                 f"right, --accept them. {suggestion}"
@@ -1027,6 +1033,28 @@ def _check_second_readings(
             )
         )
     return issues
+
+
+def _one_way(found: list[SecondReading], names: dict[str, str]) -> str:
+    """The same reading for every column, once one way round and once the other."""
+    choices = []
+    for first in (True, False):
+        answers = []
+        for reading in found:
+            if reading.way is None or reading.other is None:
+                continue
+            ways = (reading.way, reading.other)
+            pick = [way for way in ways if _comes_first(way) == first]
+            answers.append(f"--read {names[reading.column]}={(pick or ways)[0]}")
+        choices.append(" ".join(answers))
+    return " or ".join(dict.fromkeys(choices))
+
+
+def _comes_first(way: str) -> bool:
+    """Whether the day comes before the month, or the comma is the decimal mark."""
+    if "DD" in way and "MM" in way:
+        return way.index("DD") < way.index("MM")
+    return way.endswith(",56")
 
 
 def _with_reasons(

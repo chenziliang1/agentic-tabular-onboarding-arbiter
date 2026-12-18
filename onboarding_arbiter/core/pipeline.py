@@ -305,6 +305,18 @@ def onboard(
         outcome = mapping_step(session, context)
     if isinstance(outcome, MappingPlan):
         outcome = MappingOutcome(plan=outcome)
+    if raw_table.number_cells:
+        commas = [
+            mapping.field_name
+            for mapping in outcome.plan.mappings
+            if mapping.reading.get("decimal_comma")
+        ]
+        if commas:
+            raise ValueError(
+                f"{', '.join(commas)}: this Excel file has number cells, which have a "
+                "decimal point whatever they show, so they cannot be read with a "
+                "decimal comma. Answer without --read for numbers"
+            )
     plan = validate_plan(
         field_def_enum,
         raw_table,

@@ -13,7 +13,12 @@ from onboarding_arbiter.api import (
     save_plan,
 )
 from onboarding_arbiter.core.parsers import DateParser, DatetimeParser, StrParser
-from onboarding_arbiter.core.reading import parse_reading, reading_in_words
+from onboarding_arbiter.core.reading import (
+    format_in_words,
+    parse_reading,
+    read_as,
+    reading_in_words,
+)
 from onboarding_arbiter.core.report import render_report
 from tests.core.test_questions_and_answers import spec
 from tests.fixtures import make_fields, order_id_spec, plan_of, write_file
@@ -33,20 +38,30 @@ class TestWhatAPersonWrites:
         "text, formats",
         [
             ("DD/MM/YYYY", ("%d/%m/%Y", "%d-%b-%Y")),
-            ("D.M.YY", ("%d.%m.%y", "%d-%b-%Y")),
+            ("D.M.YY", ("%d.%m.%y", "%d/%m/%Y", "%d-%b-%Y")),  # the schema's, day first
             ("%d/%m/%Y", ("%d/%m/%Y", "%d-%b-%Y")),
         ],
     )
     def test_dates(self, text, formats):
         assert parse_reading(spec("sent", US_DATE), text) == {"formats": formats}
 
-    def test_a_timestamp_needs_its_hour(self):
-        stamp = spec("sent", DatetimeParser(formats=("%m/%d/%Y %H:%M",)))
-        assert (
-            parse_reading(stamp, "DD/MM/YYYY hh:mm")["formats"][0] == "%d/%m/%Y %H:%M"
-        )
-        with pytest.raises(ValueError, match="an hour"):
-            parse_reading(stamp, "DD/MM/YYYY")
+    def test_a_timestamp_keeps_its_other_formats_in_the_same_order(self):
+        stamp = spec("sent", DatetimeParser(formats=("%m/%d/%Y %H:%M", "%m/%d/%Y")))
+        assert parse_reading(stamp, "DD/MM/YYYY hh:mm") == {
+            "formats": ("%d/%m/%Y %H:%M", "%d/%m/%Y")
+        }
+        assert parse_reading(stamp, "DD/MM/YYYY") == {
+            "formats": ("%d/%m/%Y", "%d/%m/%Y %H:%M")
+        }
+
+    def test_a_12_hour_clock(self):
+        stamp = spec("sent", DatetimeParser(formats=("%m/%d/%Y %I:%M %p",)))
+        written = format_in_words("%d/%m/%Y %I:%M %p")
+        assert written == "DD/MM/YYYY hh:mm AM"
+        assert parse_reading(stamp, written) == {"formats": ("%d/%m/%Y %I:%M %p",)}
+        for text in ("DD/MM/YYYY hh:mm AMX", "DD/MM/YYYY %I:%M"):
+            with pytest.raises(ValueError):
+                parse_reading(stamp, text)
 
     @pytest.mark.parametrize("text", ["MM/YYYY", "DD/MM", "soon", "DD/DD/YYYY"])
     def test_no_date(self, text):
@@ -63,7 +78,17 @@ class TestWhatAPersonWrites:
         ],
     )
     def test_numbers(self, text, comma):
-        assert parse_reading(spec("net", MONEY), text) == {"decimal_comma": comma}
+        reading = parse_reading(spec("net", MONEY), text)
+        assert reading["decimal_comma"] == comma
+        # With both marks, the other one separates thousands.
+        assert reading.get("allow_thousands_sep") == (
+            True if "." in text and "," in text else None
+        )
+
+    def test_thousands_are_read_where_the_schema_had_none(self):
+        net = spec("net", FloatParser(allow_thousands_sep=False))
+        read = read_as(net, parse_reading(net, "1.234,56"))
+        assert read.parser.parse("1.234").value == 1234
 
     @pytest.mark.parametrize("text", ["1,234", "1.234", "1.234.567", "12", "1,2.3,4"])
     def test_a_number_that_does_not_say_which_mark(self, text):
@@ -178,10 +203,48 @@ class TestAnswers:
         plan = plan_of(order_id="ID", sent="Sent", back=None, net="Net")
         result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
         saved = save_plan(result, tmp_path / "1.plan.json")
-        result = confirm(
-            FIELDS, saved, {}, ["order_id", "sent"], readings={"net": "1.234,56"}
+        with pytest.raises(ValueError, match="number cells"):
+            confirm(
+                FIELDS, saved, {}, ["order_id", "sent"], readings={"net": "1.234,56"}
+            )
+
+
+class TestOneWayForTheWholeFile:
+    PLAN = dict(order_id="ID", sent="Sent", back="Back", net="Net")
+
+    def start(self, tmp_path, rows):
+        text = "ID,Sent,Back,Net\n" + "".join(
+            f"R{i},{sent},{back},1.50\n" for i, (sent, back) in enumerate(rows)
         )
-        assert result.typed_df["net"].to_list() == [1239.5]
+        path = write_file(tmp_path, text, "orders.csv")
+        result = onboard(
+            FIELDS, path, mapping_step=fixed_plan_step(plan_of(**self.PLAN))
+        )
+        return save_plan(result, tmp_path / "1.plan.json")
+
+    def test_a_reading_for_one_column_does_not_settle_the_others(self, tmp_path):
+        rows = [(f"0{day}/02/2026", f"2{day}/05/2026") for day in range(1, 7)]
+        saved = self.start(tmp_path, rows)
+        result = confirm(
+            FIELDS, saved, {}, ["order_id", "net"], readings={"back": "DD/MM/YYYY"}
+        )
+        assert result.status == "needs_review"
+        (issue,) = result.plan.issues
+        assert issue.kind == "unclear_values" and issue.candidates == ["Sent"]
+        assert "21/05/2026" in issue.message
+
+    def test_columns_read_two_ways_get_one_way_for_all(self, tmp_path):
+        rows = [(f"0{day}/02/2026", f"0{day}/05/2026") for day in range(1, 7)]
+        saved = self.start(tmp_path, rows)
+        result = confirm(
+            FIELDS, saved, {}, ["order_id", "net"], readings={"sent": "DD/MM/YYYY"}
+        )
+        (issue,) = result.plan.issues
+        assert "read in different ways" in issue.message
+        assert (
+            "--read sent=DD/MM/YYYY --read back=DD/MM/YYYY or "
+            "--read sent=MM/DD/YYYY --read back=MM/DD/YYYY"
+        ) in issue.suggestion
 
 
 def test_the_command_line(tmp_path):

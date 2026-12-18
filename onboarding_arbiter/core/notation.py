@@ -758,6 +758,9 @@ class Reading(T.NamedTuple):
     against: list[str]  # values that make sense only the other way
     either: tuple[str, str, str] | None  # one that does both ways, and both results
     other: str | None = None  # the other way, as a person writes it: DD/MM/YYYY
+    way: str | None = None  # the way it is read now, as a person writes it
+    order: T.Any = None  # which way: "day" or "month" first, or the decimal mark
+    sure: str | None = None  # a value that makes sense only as it is read
 
 
 class SecondReading(T.NamedTuple):
@@ -769,6 +772,7 @@ class SecondReading(T.NamedTuple):
     could_be: str
     against: str | None  # a value that speaks for the other reading, if any
     other: str | None = None  # the other reading, as a person writes it
+    way: str | None = None  # the reading now, as a person writes it
 
 
 def _swap_day_and_month(fmt: str) -> str | None:
@@ -795,7 +799,7 @@ def _strptime(text: str, formats: T.Iterable[str]) -> tuple[str, T.Any] | None:
 
 
 def _read_dates(parser: DateParser | DatetimeParser, values: list[str]) -> Reading:
-    n_for, against, either, other_way = 0, [], None, None
+    n_for, against, either, other_way, way, sure = 0, [], None, None, None, None
     swapped = {fmt: _swap_day_and_month(fmt) for fmt in parser.formats}
     others = [fmt for fmt in swapped.values() if fmt is not None]
     preferred = _preferred_order(parser)
@@ -812,11 +816,13 @@ def _read_dates(parser: DateParser | DatetimeParser, values: list[str]) -> Readi
         if other is None:
             if _first_part(fmt) == preferred:
                 n_for += 1
+                sure = sure or text
             else:
                 against.append(text)
         elif other[1] != value and either is None:
             either = (text, f"{value:%Y-%m-%d}", f"{other[1]:%Y-%m-%d}")
             other_way = format_in_words(swapped[fmt])
+            way = format_in_words(fmt)
     if either is None and against:
         # Only the other way makes sense of these: say how it is written.
         for text in against:
@@ -824,7 +830,7 @@ def _read_dates(parser: DateParser | DatetimeParser, values: list[str]) -> Readi
             if match is not None:
                 other_way = format_in_words(match[0])
                 break
-    return Reading(n_for, against, either, other_way)
+    return Reading(n_for, against, either, other_way, way, preferred, sure)
 
 
 def _preferred_order(parser: DateParser | DatetimeParser) -> str:
@@ -839,7 +845,7 @@ def _preferred_order(parser: DateParser | DatetimeParser) -> str:
 
 
 def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading:
-    n_for, against, either = 0, [], None
+    n_for, against, either, sure = 0, [], None, None
     whole = isinstance(parser, IntParser)
     point, comma = (",", ".") if not whole and parser.decimal_comma else (".", ",")
     for text in values:
@@ -854,10 +860,12 @@ def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading
                 against.append(text)
         elif whole or len(marks) > 1:
             n_for += 1
+            sure = sure or text
         elif marks[0] == comma:
             continue  # 1,234: the usual way to write thousands
         elif not _THREE_DIGITS.fullmatch(number):
             n_for += 1
+            sure = sure or text
         elif either is None:
             # As the file writes it, with its unit or sign: the other way round,
             # the point separates thousands.
@@ -865,8 +873,12 @@ def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading
             if parser.parse(text.replace(number, digits)).ok:
                 read_as = text.replace(number, number.replace(point, "."))
                 either = (text, read_as, text.replace(number, digits))
-    other_way = "1,234.56" if point == "," else "1.234,56"
-    return Reading(n_for, against, either, other_way if not whole else None)
+    other_way, way = (
+        ("1,234.56", "1.234,56") if point == "," else ("1.234,56", "1,234.56")
+    )
+    if whole:
+        return Reading(n_for, against, either, None, None, point, sure)
+    return Reading(n_for, against, either, other_way, way, point, sure)
 
 
 #: Share of its values that a column must hold in the notation in question to
@@ -928,17 +940,26 @@ def find_second_readings(
             if _is_telling(spec, raw_table, column):
                 evidence.append(_read_column(spec, raw_table, column))
                 break
-    anywhere = sum(reading.n_for for reading in evidence)
-    against_anywhere = [text for reading in evidence for text in reading.against]
     found = []
     for column, reading in readings.items():
         if reading.either is None:
             continue
-        own = bool(reading.n_for or reading.against)
-        n_for = reading.n_for if own else anywhere
-        against = reading.against if own else against_anywhere
+        if reading.n_for or reading.against:
+            n_for, against = reading.n_for, list(reading.against)
+        else:
+            # What makes sense only one way in another column speaks for that
+            # way: for this column if it is read so, against it if not.
+            n_for, against = 0, []
+            for other in evidence:
+                if other.order == reading.order:
+                    n_for += other.n_for
+                    against += other.against
+                else:
+                    against += [other.sure] * other.n_for if other.sure else []
         if n_for and len(against) <= MAX_CONTRARY_RATE * n_for:
             continue
         contrary = against[0] if against else None
-        found.append(SecondReading(column, *reading.either, contrary, reading.other))
+        found.append(
+            SecondReading(column, *reading.either, contrary, reading.other, reading.way)
+        )
     return found
