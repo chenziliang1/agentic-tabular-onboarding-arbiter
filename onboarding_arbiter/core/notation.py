@@ -525,6 +525,10 @@ def _counts(
             behind.pop()
         if behind and behind[-1] == "/":
             return False  # "($/ct)", "(USD/ct)": per carat
+        if group > 0:
+            return True  # "(ct/kg)", "(ct/Einheit)", "(miles de €)"
+        if word not in header_words.MONEY_ONLY:
+            return False  # "Miles Driven", "miles/hour": a distance
     across = None
     if after is not None and after.text == "/" and index + length + 1 < len(tokens):
         across = tokens[index + length + 1]

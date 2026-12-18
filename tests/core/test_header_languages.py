@@ -364,3 +364,19 @@ def test_std_beside_the_fields_hours_is_not_asked_about(header):
 def test_another_unit_of_the_kind_across_a_slash_is_asked_about(units):
     stated = notation._find_stated(FloatParser(units=units), "Dauer (h/min)")
     assert stated.foreign == ["min"]
+
+
+@pytest.mark.parametrize("header", ["Preis (ct/Einheit)", "Preis (ct/netto)"])
+def test_a_declared_cent_in_brackets_before_a_filler_is_applied(header):
+    parser = FloatParser(currency_symbols=("€", "EUR"), units={"ct": 0.01, "€": 1})
+    assert notation._find_stated(parser, header).units == ["ct"]
+
+
+@pytest.mark.parametrize("header", ["Rate miles/hour", "Fuel miles/gallon"])
+def test_miles_outside_brackets_is_a_distance(header):
+    parser = FloatParser(currency_symbols=("€", "EUR"), units={"miles": 1000})
+    assert notation._find_stated(parser, header).units == []
+
+
+def test_won_before_a_word_for_the_source_is_not_the_won():
+    assert outcome("MONEY", "금액 (원 데이터)") == "none"
