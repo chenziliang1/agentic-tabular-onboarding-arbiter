@@ -774,7 +774,9 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
     percent = isinstance(parser, FloatParser) and parser.allow_percent
     percent = percent and not _percent_cell(raw_table, column)
     if conflict is not None or (percent and stated.percent):
-        plain = _plain_numbers(parser, raw_table.df[column].to_list())
+        # As the column is read: number cells and typed numbers with a point.
+        read = spec_for_column(spec, raw_table, column).parser
+        plain = _plain_numbers(read, raw_table.df[column].to_list())
     if conflict is None and any(plain) and max(map(abs, plain)) <= 1:
         conflict = SHARES
     return conflict if plain else None  # else every value says its own unit

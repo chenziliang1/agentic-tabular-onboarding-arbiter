@@ -458,11 +458,11 @@ def _json_objects(
     )
     if file_format == "jsonl":
         values = []
-        # Lines end at \n only: splitlines() would also break at U+2028 and the
-        # like, which JSON allows inside a string. Old Mac files end at \r only.
-        end = "\n" if "\n" in text or "\r" not in text else "\r"
-        for number, line in enumerate(text.split(end), start=1):
-            line = line.removesuffix("\r")
+        # Lines end at \n, \r\n or \r, which JSON never has raw inside a
+        # string; splitlines() would also break at U+2028 and the like, which
+        # JSON allows there.
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for number, line in enumerate(lines, start=1):
             if not line.strip():
                 continue
             where = f"line {number} of {filename!r}"

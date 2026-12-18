@@ -17,7 +17,11 @@ from onboarding_arbiter.core.candidates import (
     compare_columns,
 )
 from onboarding_arbiter.core.field_spec import Policy
-from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
+from onboarding_arbiter.core.mapping_plan import (
+    ColumnMapping,
+    MappingIssue,
+    MappingPlan,
+)
 from onboarding_arbiter.core.parsers import (
     DateParser,
     DatetimeParser,
@@ -38,6 +42,7 @@ from onboarding_arbiter.core.plan_validation import (
     validate_plan,
 )
 from onboarding_arbiter.core.read_table import ROW_NO_COLUMN, RawTable
+from onboarding_arbiter.core.reading import parse_reading
 from onboarding_arbiter.core.sender_note import make_sender_note
 from tests.fixtures import (
     make_fields,
@@ -199,6 +204,22 @@ class TestIdentifier:
         assert kinds(validated) == [("order_id", "duplicate_identifier")]
         assert "A1" in validated.issues[0].message
 
+    def test_values_are_compared_as_read(self, tmp_path):
+        """1200 and 1,200 are one number, as the executor counts them."""
+        fields = make_fields(order_id_spec(parser=IntParser()), quantity_spec())
+        text = "ID\tQty\n1200\t3\n1,200\t4\n77\t5\n77\t6\n"
+        validated = validate(
+            fields, write_table(tmp_path, text), plan_of(order_id="ID", quantity="Qty")
+        )
+        [issue] = validated.issues
+        assert issue.kind == "duplicate_identifier"
+        assert issue.message.endswith("appear more than once: 1200 / 1,200, 77")
+        attached = attach_issue_evidence(fields, write_table(tmp_path, text), validated)
+        assert attached.issues[0].evidence.duplicate_values == {
+            "1200 / 1,200": [1, 2],
+            "77": [3, 4],
+        }
+
     def test_left_to_executor_unless_error(self, table):
         plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
         keep_first = make_fields(
@@ -307,6 +328,32 @@ class TestTieCheck:
         twice = write_table(tmp_path, "ID\tNote\tNote\nA1\tx\ty\n", name="b.tsv")
         validated = validate(fields, twice, plan_of(order_id="ID", note="Note"))
         assert kinds(validated) == [("note", "ambiguous")]
+
+    def test_a_tie_under_a_persons_reading(self, tmp_path):
+        """
+        Read as the schema says, `Placed` holds no dates and is in no list; as a
+        person said to read it, it ties with `Due`, which reads either way.
+        """
+        spec = order_date_spec(parser=DateParser(formats=("%m/%d/%Y",)))
+        fields = make_fields(order_id_spec(), spec)
+        text = "ID\tPlaced date\tDue date\nA1\t25/10/2026\t01/02/2026\n"
+        text += "A2\t26/10/2026\t03/04/2026\n"
+        reading = parse_reading(spec, "DD/MM/YYYY")
+        for confirmed in (False, True):
+            chosen = ColumnMapping(
+                field_name="order_date",
+                source_column="Placed date",
+                confidence=0.95,
+                rationale="test",
+                reading=reading,
+                confirmed=confirmed,
+            )
+            plan = MappingPlan(mappings=[mapping("order_id", "ID"), chosen])
+            validated = validate(fields, write_table(tmp_path, text), plan)
+            doubts = validated.settled if confirmed else validated.issues
+            assert [(i.kind, i.candidates) for i in doubts] == [
+                ("ambiguous", ["Placed date", "Due date"])
+            ]
 
     def test_no_tie_for_unlisted_column(self, dated_table):
         # Qty is not on order_date's shortlist at all.

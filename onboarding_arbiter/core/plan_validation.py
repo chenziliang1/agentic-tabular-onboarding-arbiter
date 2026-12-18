@@ -376,17 +376,14 @@ def _check_identifier(
     and its duplicate policy is ERROR. Empty values are left to the executor's
     null check. Other duplicate policies are left to the executor too.
     """
-    for spec in iter_field_specs(field_def_enum):
+    for spec in with_readings(iter_field_specs(field_def_enum), plan):
         if not spec.is_identifier or spec.on_duplicate != Policy.ERROR:
             continue
         mapping = plan.get_mapping(spec.field_name)
         if mapping is None or mapping.source_column not in raw_table.columns:
             return []
-        values = []
-        for raw in raw_table.df[mapping.source_column].to_list():
-            if not spec.parser.parse(raw).is_null:
-                values.append(raw.strip())
-        duplicates = [value for value, count in Counter(values).items() if count > 1]
+        groups = _repeated_values(spec, raw_table, mapping.source_column)
+        duplicates = list(groups)
         if not duplicates:
             return []
         examples = ", ".join(duplicates[:MAX_DUPLICATE_EXAMPLES])
@@ -737,7 +734,14 @@ def _check_tie(
     if field_context is None or mapping.source_column is None:
         return None
     candidates = list(field_context.candidates)
-    if field_context.further:
+    if mapping.reading:
+        # The context was measured before a person said how to read the
+        # field, which may have left out the chosen column as unreadable:
+        # measure the columns again as they are read now.
+        candidates = [
+            assess_column(spec, raw_table, mapping.source_column, ranking_config)
+        ]
+    if field_context.further or mapping.reading:
         listed = {candidate.column for candidate in candidates}
         fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
         for column in raw_table.columns:
@@ -982,18 +986,19 @@ def _check_header(
     conflict = header_conflict(spec, raw_table, column)
     if conflict is None:
         return None
+    read = spec_for_column(spec, raw_table, column).parser.in_words()
     named = _two_currencies(conflict, spec, raw_table, column)
     if named:
         also = conflict.partition(", and ")[2].removeprefix("in ")
         message = (
             f"the header `{column}` names more than one currency ({', '.join(named)}), and "
-            f"{spec.field_name} is read {spec.parser.in_words()}; which one its numbers are in is "
+            f"{spec.field_name} is read {read}; which one its numbers are in is "
             f"unclear{f' (it also names {also})' if also else ''}; they would be loaded as they stand"
         )
     else:
         message = (
             f"the header `{column}` says its numbers are {conflict}, which is not how {spec.field_name} "
-            f"is read ({spec.parser.in_words()}); they would be loaded as they stand"
+            f"is read ({read}); they would be loaded as they stand"
         )
     return MappingIssue(
         field_name=spec.field_name,
@@ -1774,6 +1779,37 @@ def _failed_rows(spec: FieldSpec, raw_table: RawTable, column: str) -> list[int]
     ]
 
 
+def _repeated_values(
+    spec: FieldSpec, raw_table: RawTable, column: str
+) -> dict[str, list[int]]:
+    """
+    The values of a column that repeat, with their rows, compared as the
+    executor compares them: as read, so that 1200 and 1,200 are one value. A
+    value is named as written, ``1200 / 1,200`` when it is written in several
+    ways. Values that do not read are left to the executor's parse check.
+    """
+    parser = spec_for_column(spec, raw_table, column).parser
+    rows: dict[T.Any, list[int]] = {}
+    texts: dict[T.Any, list[str]] = {}
+    for row_no, raw in zip(
+        raw_table.df[ROW_NO_COLUMN].to_list(),
+        raw_table.df[column].to_list(),
+        strict=True,
+    ):
+        result = parser.parse(raw)
+        if not result.ok or result.is_null:
+            continue
+        rows.setdefault(result.value, []).append(row_no)
+        written = texts.setdefault(result.value, [])
+        if raw.strip() not in written:
+            written.append(raw.strip())
+    return {
+        " / ".join(texts[value]): row_nos
+        for value, row_nos in rows.items()
+        if len(row_nos) > 1
+    }
+
+
 def _evidence_for_duplicates(
     spec: FieldSpec, raw_table: RawTable, column: str
 ) -> IssueEvidence:
@@ -1781,15 +1817,7 @@ def _evidence_for_duplicates(
     Evidence for a repeated identifier: each repeated value with its rows, and
     those rows in full.
     """
-    positions: dict[str, list[int]] = {}
-    for row_no, raw in zip(
-        raw_table.df[ROW_NO_COLUMN].to_list(),
-        raw_table.df[column].to_list(),
-        strict=True,
-    ):
-        if not spec.parser.parse(raw).is_null:
-            positions.setdefault(raw.strip(), []).append(row_no)
-    duplicates = {value: rows for value, rows in positions.items() if len(rows) > 1}
+    duplicates = _repeated_values(spec, raw_table, column)
     row_nos = sorted(row_no for rows in duplicates.values() for row_no in rows)
     header, rows = _sample_rows(
         raw_table, raw_table.columns, row_nos[:MAX_DUPLICATE_ROWS]

@@ -341,8 +341,16 @@ class TestFormatsEndToEnd:
         assert table.df["a"].to_list() == ["x\u2028y\u0085z", "w"]
 
     def test_json_lines_of_an_old_mac(self, tmp_path):
-        table = read_table(write_file(tmp_path, '{"a": 1}\r{"a": 2}\r', "a.jsonl"))
-        assert table.df["a"].to_list() == ["1", "2"]
+        for text in (
+            '{"a": 1}\r{"a": 2}\r',
+            '{"a": 1}\r{"a": 2}\n',
+            '{"a": 1}\r\n{"a": 2}',
+        ):
+            table = read_table(write_file(tmp_path, text, "a.jsonl"))
+            assert table.df["a"].to_list() == ["1", "2"]
+        bad = write_file(tmp_path, '{"a": 1}\r\n\r{"a": \n', "b.jsonl")
+        with pytest.raises(ValueError, match="line 3 of 'b.jsonl'"):
+            read_table(bad)
 
     def test_ods(self, tmp_path):
         header = ["ID", "Boxes", "Net", "Sent", "Paid", "", "net"]
@@ -538,6 +546,43 @@ class TestTypedNumbersHaveOneReading:
             session = OnboardingSession(fields, table, workspace)
             found = session.get_column_values("Net", field_name="net", only_failed=True)
         assert [v["row_no"] for v in found["values"]] == [4]
+
+    @pytest.mark.parametrize(
+        "header, values, conflict",
+        [
+            ("Amount (thousands)", [12.5, 3.2, 7.75], "in 'thousands'"),
+            ("Weight (kg or lb)", [12.5, 3.2, 7.75], "in kg or lb"),
+            ("Discount (%)", [0.1, 0.25, 0.5], "in '%'"),
+        ],
+    )
+    def test_a_header_is_asked_about_where_a_decimal_comma_is_declared(
+        self, header, values, conflict
+    ):
+        """Typed numbers read with a point, so what the header says counts."""
+        parser = FloatParser(
+            decimal_comma=True, units={"kg": 1.0, "lb": 0.45359237}, allow_percent=True
+        )
+        fields = make_fields(order_id_spec(), spec("net", parser))
+        df = pl.DataFrame({"ID": ["A", "B", "C"], header: values})
+        step = fixed_plan_step(plan_of(order_id="ID", net=header))
+        result = onboard(fields, df, name="o", mapping_step=step)
+        [issue] = result.plan.issues
+        assert issue.kind == "unclear_values"
+        assert f"says its numbers are {conflict}" in issue.message
+        assert "decimal comma" not in issue.message
+
+    def test_a_finding_names_how_the_column_was_read(self):
+        early = DateParser(formats=("%d/%m/%Y",), earliest=datetime.date(2000, 1, 1))
+        fields = make_fields(order_id_spec(), spec("sent", early))
+        # Nine good days and one placeholder: few enough to load the rest.
+        days = [datetime.date(2026, 10, d) for d in range(1, 10)]
+        days.append(datetime.date(1900, 1, 1))
+        df = pl.DataFrame({"ID": [f"A{i}" for i in range(10)], "Sent": days})
+        step = fixed_plan_step(plan_of(order_id="ID", sent="Sent"))
+        result = onboard(fields, df, name="o", mapping_step=step)
+        [finding] = [f for f in result.findings if f.kind == "parse_failure"]
+        assert "formats tried in order: %Y-%m-%d" in finding.message
+        assert "%d/%m/%Y" not in finding.message
 
     def test_zero_is_zero_whatever_its_exponent(self, tmp_path):
         text = '[{"ID": "A", "Qty": 0e-500}, {"ID": "B", "Qty": 0E+1000}]'

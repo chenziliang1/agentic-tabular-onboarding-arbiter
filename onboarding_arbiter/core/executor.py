@@ -19,7 +19,7 @@ from .candidates import ColumnReading, MappingContext
 from .field_spec import FieldSpec, Policy, iter_field_specs
 from .mapping_plan import AgentRun, FieldRuling, MappingPlan
 from .notation import spec_for_column
-from .parsers import ParseResult
+from .parsers import BaseParser, ParseResult
 from .read_table import ROW_NO_COLUMN, RawTable
 from .reading import reading_in_words, with_readings
 
@@ -140,12 +140,15 @@ class _Run:
         self.raw: dict[str, list[str | None]] = {}
         self.results: dict[str, list[ParseResult]] = {}
         self.typed: dict[str, list[T.Any]] = {}
+        #: By field, the parser its column was read with.
+        self.read_with: dict[str, BaseParser] = {}
         for spec in self.specs:
             mapping = plan.get_mapping(spec.field_name)
             if mapping is None or mapping.source_column is None:
                 continue
             raw_values = raw_table.df[mapping.source_column].to_list()
             own = spec_for_column(spec, raw_table, mapping.source_column)
+            self.read_with[spec.field_name] = own.parser
             results = [own.parser.parse(raw) for raw in raw_values]
             self.note_header_unit(spec, own, mapping.source_column, raw_values)
             if mapping.reading:
@@ -274,7 +277,8 @@ class _Run:
                 if not r.ok and self.live(i)
             ]
             errors = [self.results[spec.field_name][i].error for i in indexes[:1]]
-            message = f"values do not parse as {spec.parser.describe()}"
+            read_with = self.read_with.get(spec.field_name, spec.parser)
+            message = f"values do not parse as {read_with.describe()}"
             if errors:
                 message = f"{message}; e.g. {errors[0]}"
             self.apply(spec, "parse_failure", spec.on_parse_error, indexes, message)
