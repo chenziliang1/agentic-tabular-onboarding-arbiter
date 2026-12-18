@@ -1144,7 +1144,8 @@ def _check_second_readings(
             suggestion = "Write the numbers without a mark for thousands, and say which mark is the decimal one."
         if first.against is not None:
             why = f"`{first.against}` makes sense only the other way"
-        # Excel number cells have a decimal point: no decimal comma for the file.
+        # Excel number cells and typed numbers have a decimal point: no decimal
+        # comma for the file.
         no_comma = kind == "numbers" and raw_table.number_cells
         others = [
             f"--read {names[r.column]}={r.other}"
@@ -1206,7 +1207,10 @@ def _ways(
         elif column in answered:
             both = ways_of(spec)
             number = isinstance(spec.parser, FloatParser)
-            if both is not None and not (number and column in raw_table.number_columns):
+            typed = column in raw_table.date_columns or (
+                number and column in raw_table.number_columns
+            )
+            if both is not None and not typed:
                 ways[column] = both
     return ways
 

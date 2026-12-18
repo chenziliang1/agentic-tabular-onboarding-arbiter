@@ -32,6 +32,7 @@ from .core.evaluation import (
 )
 from .core.executor import OnboardingResult
 from .core.pipeline import DEFAULT_RUNS_DIR, Mode, OnboardingConfig, onboard
+from .core.read_table import FileFormat
 from .core.reading import EXCEL_SERIAL
 from .core.report import make_report_paths, write_report
 from .models.claude_api import claude_api_model
@@ -136,7 +137,7 @@ def parse_separator(text: str) -> str:
     return {"tab": "\t", "\\t": "\t"}.get(text, text)
 
 
-READ_OPTIONS = ("sheet", "encoding", "separator")
+READ_OPTIONS = ("file_format", "sheet", "encoding", "separator")
 
 
 def parse_answer(text: str) -> tuple[str, str | None]:
@@ -187,7 +188,20 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
 
     one = commands.add_parser("onboard", parents=[common], help="onboard one file")
-    one.add_argument("path", type=Path)
+    one.add_argument(
+        "path",
+        type=Path,
+        help="a CSV, TSV, Excel (.xlsx .xlsm .xls), OpenDocument (.ods), Parquet, "
+        "or JSON file: an array of objects (.json) or one object per line (.jsonl "
+        ".ndjson)",
+    )
+    one.add_argument(
+        "--format",
+        dest="file_format",
+        choices=T.get_args(FileFormat),
+        help="the file format, when the suffix does not tell; excel also reads "
+        ".ods, csv any text file",
+    )
     one.add_argument(
         "--use-case",
         choices=USE_CASES,
@@ -199,7 +213,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     one.add_argument("--sheet", help="Excel sheet, when several have data")
     one.add_argument(
-        "--encoding", help="of a text file that is not UTF-8, such as gb18030"
+        "--encoding", help="of a text or JSON file that is not UTF-8, such as gb18030"
     )
     one.add_argument(
         "--separator",

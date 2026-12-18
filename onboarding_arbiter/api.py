@@ -4,7 +4,8 @@ report on them, and evaluate the results. Helpers that only the framework uses
 stay in their modules.
 
 Start with :func:`~.core.pipeline.onboard`, :class:`~.core.field_spec.FieldSpec`,
-and :class:`~.core.pipeline.OnboardingConfig`.
+and :class:`~.core.pipeline.OnboardingConfig`. :func:`~.core.pipeline.onboard`
+takes a file, or a polars DataFrame that is in memory already.
 """
 
 from .core.agent import (
@@ -126,6 +127,7 @@ from .core.read_table import (
     FileFormat,
     RawTable,
     read_table,
+    table_from_frame,
 )
 from .core.report import (
     DEFAULT_TEMPLATE_PATH,
@@ -249,6 +251,7 @@ __all__ = [
     "score_case",
     "single_mapping_step",
     "summarize_scores",
+    "table_from_frame",
     "validate_plan",
     "write_report",
 ]

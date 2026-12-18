@@ -79,14 +79,15 @@ class OnboardingResult(BaseModel):
 
     # fmt: off
     status: Status = Field()  #: See the output contract.
-    source_path: str = Field()  #: Path of the source file.
+    source_path: str = Field()  #: Path of the source file; for a table in memory, its name.
+    in_memory: bool = Field(default=False)  #: Whether the table was handed over in memory, not read from a file; set by onboard.
     read_options: dict[str, str] = Field(default_factory=dict)  #: How it was read: file_format, and sheet, encoding, and separator as far as given to onboard.
-    source_sha256: str = Field(default="")  #: What the source file held when it was read, set by onboard.
+    source_sha256: str = Field(default="")  #: What the source file held when it was read, or the table in memory; set by onboard.
     settings: dict[str, T.Any] = Field(default_factory=dict)  #: The ranking and validation settings as JSON, set by onboard.
     fields: list[FieldSpec] = Field(default_factory=list)  #: The fields of the target schema, set by onboard.
     columns_in_words: dict[str, str] = Field(default_factory=dict)  #: How to point out a column to the people who made the file, for each one with a repeated or empty header; set by onboard.
     original_headers: dict[str, str] = Field(default_factory=dict)  #: The header in the file of each column that was given another name, set by onboard.
-    number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file with number cells only, set by onboard.
+    number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file with number cells only, set by onboard; empty for other formats, whose typed numbers go back to the sender as text.
     how_to_write: dict[str, str] = Field(default_factory=dict)  #: By field, how to write its values in the column it comes from, which may name a unit in its header; set by onboard.
     value_readings: dict[str, ColumnReading] = Field(default_factory=dict)  #: By field with a column, how the values of the column were read: as written, or converted and how; set by onboard.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.

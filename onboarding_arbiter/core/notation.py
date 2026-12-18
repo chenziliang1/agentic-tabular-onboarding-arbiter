@@ -698,13 +698,22 @@ def _plain_numbers(parser: FloatParser | IntParser, values: list[T.Any]) -> list
 def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldSpec:
     """
     The field's declaration for reading one column: where the header names one
-    unit that the parser declares, numbers without a unit are in that unit.
+    unit that the parser declares, numbers without a unit are in that unit. A
+    column of typed dates is read as the dates it holds, 2026-10-05, whatever
+    the field's formats.
     """
     parser = spec.parser
+    if isinstance(parser, (DateParser, DatetimeParser)) and (
+        column in raw_table.date_columns
+    ):
+        whole = "%Y-%m-%d" if isinstance(parser, DateParser) else "%Y-%m-%d %H:%M:%S"
+        parser = parser.model_copy(update={"formats": (whole,), "excel_serial": None})
+        return spec.model_copy(update={"parser": parser})
     if not isinstance(parser, FloatParser):
         return spec
     if parser.decimal_comma and column in raw_table.number_columns:
-        # A number cell of Excel has a decimal point, whatever a person chose.
+        # A number cell of Excel, or a typed number, has a decimal point,
+        # whatever a person chose.
         parser = parser.model_copy(update={"decimal_comma": False})
         spec = spec.model_copy(update={"parser": parser})
     if not (parser.units or parser.allow_percent):
@@ -717,7 +726,7 @@ def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldS
         stated.percent
         and parser.allow_percent
         and not stated.units
-        and column not in raw_table.number_columns  # a cell of 12.5% holds 0.125
+        and not _percent_cell(raw_table, column)
     ):
         # 12.5 under "Discount (%)" is 12.5%. With nothing above 1 the numbers
         # may be shares already: header_conflict reports that.
@@ -727,6 +736,14 @@ def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldS
         return spec  # none, or several: header_conflict reports those
     parser = parser.model_copy(update={"default_unit": unit})
     return spec.model_copy(update={"parser": parser})
+
+
+def _percent_cell(raw_table: RawTable, column: str) -> bool:
+    """
+    Whether the column holds number cells that may show percentages, which
+    hold shares already: a cell of 12.5% holds 0.125.
+    """
+    return raw_table.percent_cells and column in raw_table.number_columns
 
 
 def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | None:
@@ -755,7 +772,7 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
         conflict = f"in {stated.foreign[0]!r}"
     plain: list[float] = []
     percent = isinstance(parser, FloatParser) and parser.allow_percent
-    percent = percent and column not in raw_table.number_columns
+    percent = percent and not _percent_cell(raw_table, column)
     if conflict is not None or (percent and stated.percent):
         plain = _plain_numbers(parser, raw_table.df[column].to_list())
     if conflict is None and any(plain) and max(map(abs, plain)) <= 1:
@@ -1005,6 +1022,16 @@ def ways_of(spec: FieldSpec) -> tuple[str, str] | None:
     return None
 
 
+def _typed(spec: FieldSpec, raw_table: RawTable, column: str) -> bool:
+    """
+    Whether the column holds what the field reads as typed values, which have
+    one reading only: numbers for a number field, dates for a date field.
+    """
+    if isinstance(spec.parser, (FloatParser, IntParser)):
+        return column in raw_table.number_columns
+    return column in raw_table.date_columns
+
+
 def find_second_readings(
     columns: T.Iterable[tuple[str, FieldSpec]],
     raw_table: RawTable,
@@ -1015,20 +1042,15 @@ def find_second_readings(
     ways, while nothing in the file says which one is right. A file is written
     in one way, so a clear value in any of its columns, such as ``10/25/2026``
     or ``12.50``, settles it for all that have no contrary values of their own.
-    Number cells of an Excel file have no second reading, and say nothing about
-    numbers written as text.
+    Number cells of an Excel file, and typed numbers, have no second reading,
+    and say nothing about numbers written as text; neither have typed dates.
 
     :param columns: date columns only, or number columns only, with their fields.
     :param unused: columns that feed no field; they are evidence all the same,
         with day and month either way round.
     """
     specs = {
-        column: spec
-        for column, spec in columns
-        if not (
-            column in raw_table.number_columns
-            and isinstance(spec.parser, (FloatParser, IntParser))
-        )
+        column: spec for column, spec in columns if not _typed(spec, raw_table, column)
     }
     readings = {
         column: _read_column(spec, raw_table, column) for column, spec in specs.items()
@@ -1039,7 +1061,7 @@ def find_second_readings(
     # An unused column may make sense only with day and month the other way.
     swapped = [s for spec in specs.values() if (s := _other_order(spec)) is not None]
     for column in unused:
-        if column in raw_table.number_columns:
+        if column in (*raw_table.number_columns, *raw_table.date_columns):
             continue
         for spec in [*specs.values(), *swapped]:
             if _is_telling(spec, raw_table, column):

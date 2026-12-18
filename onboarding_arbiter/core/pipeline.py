@@ -10,7 +10,8 @@ The Mapping Step, which decides the plan, comes in three forms:
 - any function that returns a Mapping Plan, such as :func:`fixed_plan_step` with
   a golden plan in tests.
 
-Entry point: :func:`onboard`.
+Entry point: :func:`onboard`, for a file, or for a polars DataFrame that a
+caller has in memory already.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import time
 import typing as T
 from pathlib import Path
 
+import polars as pl
 from pydantic import BaseModel, Field
 
 from .agent import (
@@ -59,7 +61,13 @@ from .plan_validation import (
     check_field_relations,
     validate_plan,
 )
-from .read_table import FileFormat, detect_file_format, read_table
+from .read_table import (
+    FileFormat,
+    RawTable,
+    detect_file_format,
+    read_table,
+    table_from_frame,
+)
 from .reading import with_readings
 from .workspace import Workspace
 
@@ -206,10 +214,20 @@ def settings_of(config: OnboardingConfig) -> dict[str, T.Any]:
     return config.model_dump(mode="json", include={"ranking", "validation"})
 
 
-def _check_no_decimal_comma(field_def_enum: type[enum.Enum]) -> None:
+def _numbers_in_words(raw_table: RawTable) -> str:
+    """What holds the numbers that have a decimal point whatever they show."""
+    if raw_table.file_format == "excel":
+        return "this Excel file has number cells"
+    return "this table has typed numbers, like the number cells of Excel"
+
+
+def _check_no_decimal_comma(
+    field_def_enum: type[enum.Enum], raw_table: RawTable
+) -> None:
     """
     Excel keeps a number, not how it is written, and it is read with a decimal
-    point. A field with decimal commas would take 1.234 for 1234.
+    point; so are the typed numbers of Parquet and JSON. A field with decimal
+    commas would take 1.234 for 1234.
     """
     names = [
         spec.field_name
@@ -218,15 +236,17 @@ def _check_no_decimal_comma(field_def_enum: type[enum.Enum]) -> None:
     ]
     if names:
         raise ValueError(
-            f"{', '.join(names)}: decimal_comma is for text; this Excel file has number "
-            "cells, which have a decimal point. Use a schema without it for this file"
+            f"{', '.join(names)}: decimal_comma is for text; "
+            f"{_numbers_in_words(raw_table)}, which have a decimal point. Use a schema "
+            "without it for this file"
         )
 
 
 def onboard(
     field_def_enum: type[enum.Enum],
-    path: str | Path,
+    path: str | Path | pl.DataFrame,
     *,
+    name: str | None = None,
     model: ModelSource | None = None,
     arbiter_model: ModelSource | None = None,
     mode: Mode = "arbitrated",
@@ -246,6 +266,13 @@ def onboard(
 
     Give exactly one of ``model`` and ``mapping_step``.
 
+    A table already in memory is onboarded as it is, without a file: pass a
+    polars DataFrame as ``path``, and a ``name`` for it. Its values are written
+    as strings as those of a Parquet file; see :mod:`~.typed_cells`.
+
+    :param path: the source file, or a polars DataFrame.
+    :param name: of a DataFrame, where a file would be named: in the run folder,
+        the report, and the note for its sender. Only for a DataFrame.
     :param model: model of every agent; see :data:`~.agent.ModelSource`.
     :param arbiter_model: another model for the arbiter only.
     :param mode: "arbitrated" for subagents and an arbiter, "single" for one agent.
@@ -253,7 +280,8 @@ def onboard(
         values of the source file, so treat the folder like the file itself.
     :param mapping_step: a replacement for the agents, returning a plan.
     :param file_format, sheet, encoding, separator: how to read the file when
-        it does not say; see :func:`~.read_table.read_table`.
+        it does not say; see :func:`~.read_table.read_table`. Not for a
+        DataFrame.
     :param extra_tools: Strands tools added to every agent's tools; they must be
         safe to call from several threads at once.
     :raises ValueError: if the arguments contradict each other, or a rule
@@ -289,17 +317,41 @@ def onboard(
     check_field_def_enum(field_def_enum)
     check_field_relations(field_def_enum, onboarding_config.validation)
     check_field_groups(field_def_enum, onboarding_config.field_agent.groups)
-    given = dict(
-        file_format=file_format or detect_file_format(Path(path)),
-        sheet=sheet,
-        encoding=encoding,
-        separator=separator,
-    )
-    read_options = {name: value for name, value in given.items() if value is not None}
-    source_sha256 = file_sha256(Path(path))
-    raw_table = read_table(path, **read_options)
+    read_options: dict[str, str] = {}
+    if not isinstance(path, (str, Path, pl.DataFrame)):
+        raise ValueError(
+            f"path must be a file or a polars DataFrame, not {type(path).__name__}; "
+            "turn another table into a polars DataFrame first, such as with "
+            "pl.from_pandas"
+        )
+    if isinstance(path, pl.DataFrame):
+        if name is None:
+            raise ValueError(
+                "a table in memory needs a name, which stands where a file name would"
+            )
+        if any(
+            option is not None for option in (file_format, sheet, encoding, separator)
+        ):
+            raise ValueError(
+                "file_format, sheet, encoding and separator are for files, not a "
+                "table in memory"
+            )
+        raw_table = table_from_frame(path, name)
+        source_sha256 = raw_table.content_sha256
+    else:
+        if name is not None:
+            raise ValueError("name is for a table in memory; a file has its own")
+        given = dict(
+            file_format=file_format or detect_file_format(Path(path)),
+            sheet=sheet,
+            encoding=encoding,
+            separator=separator,
+        )
+        read_options = {k: value for k, value in given.items() if value is not None}
+        source_sha256 = file_sha256(Path(path))
+        raw_table = read_table(path, **read_options)
     if raw_table.number_cells:
-        _check_no_decimal_comma(field_def_enum)
+        _check_no_decimal_comma(field_def_enum, raw_table)
     context = build_mapping_context(
         field_def_enum, raw_table, ranking_config=ranking_config
     )
@@ -318,7 +370,7 @@ def onboard(
         ]
         if commas:
             raise ValueError(
-                f"{', '.join(commas)}: this Excel file has number cells, which have a "
+                f"{', '.join(commas)}: {_numbers_in_words(raw_table)}, which have a "
                 "decimal point whatever they show, so they cannot be read with a "
                 "decimal comma. Answer without --read for numbers"
             )
@@ -339,7 +391,12 @@ def onboard(
         result = needs_review_result(raw_table, plan)
     result.read_options = read_options
     result.fields = with_readings(iter_field_specs(field_def_enum), plan)
-    result.number_columns = list(raw_table.number_columns)
+    result.in_memory = raw_table.in_memory
+    if raw_table.percent_cells:
+        # Only these go back as number cells with the rejected rows; typed
+        # numbers go back as text, under which a % in the header means what
+        # it meant for them.
+        result.number_columns = list(raw_table.number_columns)
     result.original_headers = {
         **raw_table.renamed_columns,
         **dict.fromkeys(raw_table.unnamed_columns, ""),

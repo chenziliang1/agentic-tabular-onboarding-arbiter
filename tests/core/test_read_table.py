@@ -28,6 +28,11 @@ def write(path: Path, text: str) -> Path:
         ("a.tab", "tsv"),
         ("a.xlsx", "excel"),
         ("a.xls", "excel"),
+        ("a.ods", "excel"),
+        ("a.parquet", "parquet"),
+        ("a.json", "json"),
+        ("a.JSONL", "jsonl"),
+        ("a.ndjson", "jsonl"),
     ],
 )
 def test_detect_file_format(name, file_format):
@@ -36,7 +41,7 @@ def test_detect_file_format(name, file_format):
 
 def test_detect_file_format_unknown():
     with pytest.raises(ValueError):
-        detect_file_format(Path("a.json"))
+        detect_file_format(Path("a.xml"))
 
 
 class TestReadTable:

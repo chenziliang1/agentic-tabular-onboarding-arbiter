@@ -2,7 +2,7 @@
 
 ```mermaid
 flowchart TD
-    file[源文件] --> raw[Raw Table<br/>全字符串]
+    file[源文件或内存里的 DataFrame] --> raw[Raw Table<br/>全字符串]
     schema[Target Schema] --> ctx
     raw --> ctx[Mapping Context<br/>代码算出的候选列与列画像]
     ctx --> f1[Subagent: order_id]
@@ -124,7 +124,8 @@ Agent 看到的是一行字: 先是换算过的值占能读的值的比例 (全�
 
 | 模块 (`onboarding_arbiter/core/`) | 职责 |
 | --- | --- |
-| `parsers`, `field_spec`, `read_table` | 目标字段的声明与解析, 读文件 |
+| `parsers`, `field_spec`, `read_table` | 目标字段的声明与解析, 读文件 (CSV, TSV, Excel, ODS, Parquet, JSON) 或内存里的 DataFrame |
+| `typed_cells` | Parquet, JSON 和 DataFrame 里带类型的值写成什么文字, 哪些列整列是数字或日期 |
 | `notation`, `header_words` | 列名和别的列对数字的说明 (单位, 倍数, 币种), 以及有两种读法的日期和数字. 列名的词表分语言放在 `header_words`: 英文, 中文, 德语, 荷兰语, 法语, 意大利语, 西班牙语, 葡萄牙语, 日语, 韩语 |
 | `reading` | 人用 `--read` 说的日期和数字写法 (包括 Excel 的日序号 `excel-serial`), 转成解析器的设置 |
 | `confirmation` | 人决定之后从保存的方案接着跑, 不调用模型 |

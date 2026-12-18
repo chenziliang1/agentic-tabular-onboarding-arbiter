@@ -157,8 +157,9 @@ def contains_token_run(tokens: list[str], run: list[str]) -> bool:
 
 # An ISO date, with the midnight that Excel and databases put behind it.
 _ISO_DATE_PATTERN = re.compile(r"(\d{4}-\d{2}-\d{2})(?:[ T]00:00(?::00(?:\.0+)?)?)?")
+# With the offset of a time zone, as a typed value of Parquet may have.
 _ISO_DATETIME_PATTERN = re.compile(
-    r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?"
+    r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:[+-]\d{2}:\d{2})?"
 )
 
 
@@ -857,7 +858,7 @@ class DatetimeParser(_DatedParser):
     date there must lie within :attr:`earliest` to :attr:`latest`.
 
     ``2026-10-05 14:30:00`` is read after the formats even when it is not among
-    them, as for :class:`DateParser`.
+    them, as for :class:`DateParser`, also with an offset such as ``+02:00``.
     """
 
     # fmt: off

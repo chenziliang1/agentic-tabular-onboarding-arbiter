@@ -21,6 +21,7 @@ import enum
 import typing as T
 from pathlib import Path
 
+import polars as pl
 from pydantic import BaseModel, Field
 
 from .dossier import file_sha256, write_json
@@ -29,6 +30,7 @@ from .field_spec import iter_field_specs
 from .mapping_plan import ColumnMapping, MappingIssue, MappingPlan
 from .pipeline import OnboardingConfig, fixed_plan_step, onboard, settings_of
 from .plan_validation import rechecked
+from .read_table import table_from_frame
 from .reading import parse_reading
 
 
@@ -38,7 +40,8 @@ class SavedPlan(BaseModel):
     """
 
     # fmt: off
-    source_path: str = Field()  #: The source file.
+    source_path: str = Field()  #: The source file; for a table in memory, its name.
+    in_memory: bool = Field(default=False)  #: Whether the source was a table in memory, which has to be handed over again.
     source_sha256: str = Field()  #: Its content: a plan says nothing about another file.
     read_options: dict[str, str] = Field(default_factory=dict)  #: How it was read, so that it is read the same way again.
     settings: dict[str, T.Any] = Field()  #: The ranking and validation settings: with others, an open question could vanish.
@@ -58,8 +61,10 @@ def save_plan(result: OnboardingResult, path: str | Path) -> Path:
         raise ValueError("only the result of onboard can be saved")
     path = Path(path)
     proposed = result.proposed_plan.issues
+    source = result.source_path
     saved = SavedPlan(
-        source_path=str(Path(result.source_path).resolve()),
+        source_path=source if result.in_memory else str(Path(source).resolve()),
+        in_memory=result.in_memory,
         source_sha256=result.source_sha256,
         read_options=result.read_options,
         settings=result.settings,
@@ -191,6 +196,7 @@ def confirm(
     source_path: str | Path | None = None,
     onboarding_config: OnboardingConfig | None = None,
     readings: T.Mapping[str, str] | None = None,
+    frame: pl.DataFrame | None = None,
 ) -> OnboardingResult:
     """
     Finish a run with a person's answers: the plan is validated again and
@@ -201,6 +207,8 @@ def confirm(
     :param columns: field to its column, None for a field without one.
     :param accepted: fields whose column in the plan is right.
     :param source_path: where the source file is now, when it was moved.
+    :param frame: the table in memory again, when the first run had one; it
+        must hold what it held then.
     :param readings: field to how its column is written, where the schema reads
         it another way, such as ``DD/MM/YYYY`` or ``1.234,56``; an empty text
         goes back to the schema's way. See :mod:`.reading`.
@@ -211,11 +219,26 @@ def confirm(
     """
     text = Path(plan_path).read_text(encoding="utf-8")
     saved = SavedPlan.model_validate_json(text)
-    source = Path(source_path or saved.source_path)
-    if file_sha256(source) != saved.source_sha256:
+    source: Path | pl.DataFrame
+    if saved.in_memory:
+        if frame is None or source_path is not None:
+            raise ValueError(
+                f"this plan was made for a table in memory, {saved.source_path!r}, "
+                "which has no file: hand it over again as frame"
+            )
+        digest = table_from_frame(frame, saved.source_path).content_sha256
+        what = f"the table {saved.source_path!r}"
+        source, name = frame, saved.source_path
+    else:
+        if frame is not None:
+            raise ValueError("frame is for a plan made for a table in memory")
+        source, name = Path(source_path or saved.source_path), None
+        digest = file_sha256(source)
+        what = repr(source.name)
+    if digest != saved.source_sha256:
         raise ValueError(
-            f"{source.name!r} is not the file this plan was made for, or it was "
-            "changed since: onboard it again"
+            f"{what} is not the {'table' if saved.in_memory else 'file'} this plan "
+            "was made for, or it was changed since: onboard it again"
         )
     if [s.field_name for s in iter_field_specs(field_def_enum)] != saved.field_names:
         raise ValueError(
@@ -230,6 +253,7 @@ def confirm(
     return onboard(
         field_def_enum,
         source,
+        name=name,
         mapping_step=fixed_plan_step(
             apply_answers(saved, columns, accepted, _readings(field_def_enum, readings))
         ),

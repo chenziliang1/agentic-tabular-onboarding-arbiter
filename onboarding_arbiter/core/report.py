@@ -113,7 +113,7 @@ def default_slug(now: datetime.datetime | None = None) -> str:
 
 
 def make_report_paths(
-    source_path: str | Path,
+    source_path: str | Path | OnboardingResult,
     slug: str | None = None,
     output_dir: str | Path | None = None,
     report_name: str = DEFAULT_REPORT_NAME,
@@ -123,12 +123,23 @@ def make_report_paths(
 ) -> ReportPaths:
     """
     Output paths for one run. Names are format strings with ``{stem}`` (the
-    source file name without suffix) and ``{slug}``.
+    source file name without suffix, or the name of a table in memory) and
+    ``{slug}``.
 
+    :param source_path: the source file, or the result of the run.
     :param slug: defaults to :func:`default_slug`, with a number behind it when
         a run in the same second has written its report already.
-    :param output_dir: defaults to the folder of the source file.
+    :param output_dir: defaults to the folder of the source file. Needed for
+        the result of a table in memory, which has no folder.
+    :raises ValueError: if a table in memory has no output_dir.
     """
+    if isinstance(source_path, OnboardingResult):
+        if source_path.in_memory and output_dir is None:
+            raise ValueError(
+                f"{source_path.source_path!r} was a table in memory, which has no "
+                "folder: name the output_dir"
+            )
+        source_path = source_path.source_path
     source_path = Path(source_path)
     if output_dir is None:
         output_dir = source_path.parent
@@ -277,6 +288,7 @@ def render_report(
     if result.quarantine_df is not None and result.quarantine_df.height:
         quarantine = sample_table(result.quarantine_df, rows_per_segment)
     source_path = Path(result.source_path)
+    shown_path = f"{source_path} (in memory)" if result.in_memory else str(source_path)
     model_id = None
     if result.agent_run is not None:
         model_id = result.agent_run.model_id
@@ -284,7 +296,7 @@ def render_report(
         template_path,
         filters=_FILTERS,
         source_name=source_path.name,
-        source_path=str(source_path),
+        source_path=shown_path,
         model_id=model_id,
         result=result,
         context=result.context,
@@ -303,7 +315,9 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
     turn 1-2 into a date. Cells may hold quotes and line breaks, and one that
     begins with = stays text, not a formula. Columns of number cells in an
     Excel source stay number cells, not formatted as text, so that a cell of
-    12.5% is not read as 0.125 percent when the file is loaded again.
+    12.5% is not read as 0.125 percent when the file is loaded again. Typed
+    numbers of Parquet, JSON or a DataFrame are text cells, as written in the
+    Raw Table: a % in the header means for them what it meant at first.
 
     When Excel cannot hold the rows as they are (too many, a cell too long, or
     a character it cannot keep), all of them go to a CSV file next to it
@@ -401,7 +415,9 @@ def _check_paths(result: OnboardingResult, paths: ReportPaths) -> None:
     written = [paths.report, paths.normalized, paths.sender_note, paths.rejected]
     if paths.rejected is not None:
         written.append(rejected_csv_path(paths.rejected))
-    seen = {Path(result.source_path).resolve(): "the source file"}
+    seen: dict[Path, str] = {}
+    if not result.in_memory:  # a name, not a file
+        seen[Path(result.source_path).resolve()] = "the source file"
     for path in written:
         if path is None:
             continue

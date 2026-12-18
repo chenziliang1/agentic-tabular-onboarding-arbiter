@@ -229,6 +229,20 @@ def test_how_to_read_the_file(scripted, tmp_path, capsys):
     assert cli.parse_separator("tab") == cli.parse_separator("\\t") == "\t"
 
 
+def test_the_format_of_a_file(scripted, tmp_path, capsys):
+    header, *lines = [line.split("\t") for line in CASE.path.read_text().splitlines()]
+    rows = [dict(zip(header, line, strict=True)) for line in lines]
+    path = tmp_path / "a.dat"
+    path.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+    arguments = ["onboard", str(path), "--runs-dir", str(tmp_path / "runs")]
+    assert cli.main(arguments) == cli.EXIT_ERROR
+    assert "cannot tell the file format of 'a.dat'" in capsys.readouterr().err
+    assert cli.main([*arguments, "--format", "jsonl"]) == 0
+    assert "status: success" in capsys.readouterr().out
+    (plan,) = (tmp_path / "runs").glob("*/*.plan.json")
+    assert json.loads(plan.read_text())["read_options"] == {"file_format": "jsonl"}
+
+
 def test_confirm(monkeypatch, tmp_path, capsys):
     """Run, read the command that is printed, fill it in, and run that."""
     path = str(DATA_DIR / "04-ambiguous.tsv")

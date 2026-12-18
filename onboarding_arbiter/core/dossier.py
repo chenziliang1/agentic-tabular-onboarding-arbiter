@@ -395,7 +395,7 @@ class Dossier:
         manifest = {
             "run_id": root.name,
             "source_name": source.name,
-            "source_sha256": file_sha256(source),
+            "source_sha256": raw_table.content_sha256 or file_sha256(source),
             "n_rows": raw_table.n_rows,
             "columns": raw_table.columns,
             "fields": [spec.field_name for spec in specs],

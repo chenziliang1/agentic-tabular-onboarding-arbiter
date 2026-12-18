@@ -6,6 +6,12 @@ are named ``column_<position>`` and repeated names get ``__2``, ``__3``.
 A date cell of an Excel file has no written form of its own. It is read as
 ``2026-10-05 00:00:00``, which every date field accepts. A number cell is read
 with a decimal point, and a cell that shows an error, such as ``#N/A``, is empty.
+An OpenDocument spreadsheet (.ods) is read like an Excel file.
+
+Parquet files, JSON, and DataFrames handed over in memory keep a type with
+every value; :mod:`.typed_cells` says how each type is written as a string.
+JSON is either an array of objects (.json) or one object per line (.jsonl,
+.ndjson); every key is a column, in the order the keys first appear.
 
 What cannot be told from the file for sure, such as which of two filled sheets
 is meant, is an error that names the choices, never a guess.
@@ -17,7 +23,9 @@ from __future__ import annotations
 
 import codecs
 import csv
+import decimal
 import io
+import json
 import logging
 import re
 import typing as T
@@ -26,6 +34,8 @@ from pathlib import Path
 import fastexcel
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
+
+from .typed_cells import TypedGrid, frame_to_grid, json_text, json_to_grid
 
 #: Name of the source row number column added in front of every Raw Table.
 ROW_NO_COLUMN = "_row_no"
@@ -49,8 +59,14 @@ _BOMS = {
     codecs.BOM_UTF32_BE: "utf-32",
 }
 
-#: A supported source file format. "csv" is any text file with quotes.
-FileFormat = T.Literal["csv", "tsv", "excel"]
+#: A supported source file format. "csv" is any text file with quotes, "excel"
+#: also an OpenDocument spreadsheet, "json" an array of objects, and "jsonl" one
+#: object per line.
+FileFormat = T.Literal["csv", "tsv", "excel", "parquet", "json", "jsonl"]
+#: What :attr:`RawTable.file_format` says of a table handed over in memory.
+IN_MEMORY = "dataframe"
+#: Formats whose values have types, written as :mod:`.typed_cells` says.
+TYPED_FORMATS: tuple[str, ...] = ("parquet", "json", "jsonl", IN_MEMORY)
 
 _SUFFIX_TO_FORMAT: dict[str, FileFormat] = {
     ".csv": "csv",
@@ -60,6 +76,11 @@ _SUFFIX_TO_FORMAT: dict[str, FileFormat] = {
     ".xlsx": "excel",
     ".xlsm": "excel",
     ".xls": "excel",
+    ".ods": "excel",
+    ".parquet": "parquet",
+    ".json": "json",
+    ".jsonl": "jsonl",
+    ".ndjson": "jsonl",
 }
 
 
@@ -70,20 +91,41 @@ logging.getLogger("fastexcel").setLevel(logging.ERROR)
 class RawTable(BaseModel):
     """
     A source file read as strings. ``df`` has :data:`ROW_NO_COLUMN` (1 for the
-    first data row) followed by one string column per source column.
+    first data row) followed by one string column per source column. A table
+    handed over in memory has a name in place of the path of its file.
     """
 
     model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
 
     # fmt: off
-    source_path: str = Field()  #: Path of the source file.
+    source_path: str = Field()  #: Path of the source file; for a table in memory, the name it was given.
+    file_format: FileFormat | T.Literal["dataframe"] | None = Field(default=None)  #: How it was read: a file format, or "dataframe" for a table in memory.
     df: pl.DataFrame = Field()  #: The row number column plus every source column, all strings.
     columns: list[str] = Field()  #: Source column names, without the row number column.
     renamed_columns: dict[str, str] = Field(default_factory=dict)  #: New name to original name, for renamed duplicates.
     unnamed_columns: list[str] = Field(default_factory=list)  #: Columns with an empty header, which are named after their position.
-    number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file that hold number cells only: no text, so nothing about how numbers are written.
-    number_cells: bool = Field(default=False)  #: Whether the Excel sheet read holds a number cell below the header, also among text; such a cell keeps no thousands or decimal mark. Date cells do not count.
+    number_columns: list[str] = Field(default_factory=list)  #: Columns that hold number cells only, of an Excel file, or typed numbers, of Parquet, JSON or a DataFrame: no text, so nothing about how numbers are written.
+    number_cells: bool = Field(default=False)  #: Whether the Excel sheet read holds a number cell below the header, also among text, or the table a typed number; such a cell keeps no thousands or decimal mark. Date cells do not count.
+    date_columns: list[str] = Field(default_factory=list)  #: Columns of typed dates, or dates with times, of Parquet or a DataFrame: written as 2026-10-05, with nothing to mix up.
+    content_sha256: str = Field(default="")  #: For a table in memory, a digest of what it holds; a file has the digest of its bytes instead.
     # fmt: on
+
+    @property
+    def in_memory(self) -> bool:
+        """
+        Whether the table was handed over in memory, not read from a file.
+        """
+        return self.file_format == IN_MEMORY
+
+    @property
+    def percent_cells(self) -> bool:
+        """
+        Whether a number cell may show a percentage of what it holds, as in
+        Excel, where a cell of 12.5% holds 0.125: then a % in the header says
+        nothing about it. A typed number of Parquet or JSON has no such format,
+        so a % in the header means for it what it means for text.
+        """
+        return self.file_format == "excel"
 
     @property
     def n_rows(self) -> int:
@@ -366,6 +408,143 @@ def _clean_header(
     return names, renamed, unnamed
 
 
+def _read_parquet(path: Path) -> TypedGrid:
+    try:
+        df = pl.read_parquet(path)
+    except (pl.exceptions.PolarsError, OSError) as e:
+        raise ValueError(f"{path.name!r} cannot be read as a Parquet file: {e}") from e
+    return frame_to_grid(df)
+
+
+def _no_constant(name: str) -> T.NoReturn:
+    raise ValueError(f"{name} is not a value of JSON")
+
+
+def _one_value_per_key(pairs: list[tuple[str, T.Any]]) -> dict[str, T.Any]:
+    record: dict[str, T.Any] = {}
+    for key, value in pairs:
+        if key in record:
+            raise ValueError(f"the key {key!r} is in one object twice")
+        record[key] = value
+    return record
+
+
+def _check_object(value: T.Any, where: str) -> dict[str, T.Any]:
+    if not isinstance(value, dict):
+        raise ValueError(
+            f"{where} is {json_text(value)[:40]}, not an object; every row must be "
+            "an object of column names and values"
+        )
+    return value
+
+
+def _json_objects(
+    text: str, file_format: FileFormat, filename: str
+) -> list[dict[str, T.Any]]:
+    """
+    The rows of a JSON file: the objects of its array, or one per line; blank
+    lines are left out. Numbers are read as decimals, so that every digit stays
+    as written; NaN and Infinity, which JSON does not have, are refused, and so
+    is a key that one object has twice, since only one of its values could be
+    kept.
+
+    :raises ValueError: if the text is not JSON, not an array, or a row is not
+        an object.
+    """
+    options: dict[str, T.Any] = dict(
+        parse_float=decimal.Decimal,
+        parse_constant=_no_constant,
+        object_pairs_hook=_one_value_per_key,
+    )
+    if file_format == "jsonl":
+        values = []
+        for number, line in enumerate(text.splitlines(), start=1):
+            if not line.strip():
+                continue
+            where = f"line {number} of {filename!r}"
+            try:
+                value = json.loads(line, **options)
+            except ValueError as e:
+                raise ValueError(f"{where} is not JSON: {e}") from e
+            values.append(_check_object(value, where))
+        return values
+    try:
+        values = json.loads(text, **options)
+    except ValueError as e:
+        raise ValueError(f"{filename!r} is not JSON: {e}") from e
+    if not isinstance(values, list):
+        what = "an object" if isinstance(values, dict) else type(values).__name__
+        raise ValueError(
+            f"{filename!r} holds {what}; it must hold an array of objects, one per "
+            'row, such as [{"ID": "A1", "Qty": 2}]'
+        )
+    return [
+        _check_object(value, f"element {index} of {filename!r}")
+        for index, value in enumerate(values, start=1)
+    ]
+
+
+def _read_json(path: Path, file_format: FileFormat, encoding: str | None) -> TypedGrid:
+    return json_to_grid(_json_objects(_decode(path, encoding), file_format, path.name))
+
+
+def _from_grid(typed: TypedGrid, **fields: T.Any) -> RawTable:
+    """A Raw Table of a typed table, which has its header apart from the rows."""
+    name = fields["source_path"]
+    if not typed.header:
+        raise ValueError(f"{Path(name).name!r} has no columns: nothing to read")
+    if len(typed.header) > MAX_COLUMNS:
+        raise ValueError(
+            f"{Path(name).name!r} has {len(typed.header)} columns; at most "
+            f"{MAX_COLUMNS} are supported"
+        )
+    columns, renamed, unnamed = _clean_header(list(typed.header))
+    body = typed.body
+    body.columns = columns
+    df = body.with_row_index(ROW_NO_COLUMN, offset=1).with_columns(
+        pl.col(ROW_NO_COLUMN).cast(pl.Int64)
+    )
+    return RawTable(
+        df=df,
+        columns=columns,
+        renamed_columns=renamed,
+        unnamed_columns=unnamed,
+        number_columns=[columns[index] for index in typed.number_columns],
+        number_cells=typed.number_cells,
+        date_columns=[columns[index] for index in typed.date_columns],
+        **fields,
+    )
+
+
+def table_from_frame(df: pl.DataFrame, name: str) -> RawTable:
+    """
+    A table already in memory as a :class:`RawTable`, without writing a file.
+    Its values are written as strings as those of a Parquet file are; see
+    :mod:`.typed_cells`.
+
+    :param name: what to call the table where a file would be named: in the
+        run folder, the report, and the note for its sender, such as
+        "orders-week-42".
+    :raises ValueError: if the name is empty, the frame has no columns, or a
+        column holds values that have no written form, such as bytes.
+    """
+    if not isinstance(df, pl.DataFrame):
+        raise ValueError(
+            f"a table in memory must be a polars DataFrame, not {type(df).__name__}"
+        )
+    if not name.strip() or Path(name).name != name:
+        raise ValueError(
+            f"a table in memory needs a name without folders, such as 'orders', not {name!r}"
+        )
+    typed = frame_to_grid(df)
+    return _from_grid(
+        typed,
+        source_path=name,
+        file_format=IN_MEMORY,
+        content_sha256=typed.sha256(),
+    )
+
+
 def read_table(
     path: str | Path,
     file_format: FileFormat | None = None,
@@ -375,12 +554,13 @@ def read_table(
     separator: str | None = None,
 ) -> RawTable:
     """
-    Read a CSV, TSV, or Excel file into a :class:`RawTable`.
+    Read a CSV, TSV, Excel, OpenDocument, Parquet, or JSON file into a
+    :class:`RawTable`.
 
     :param file_format: inferred from the suffix when None.
     :param sheet: the Excel sheet; needed only when several have data.
-    :param encoding: of a text file, such as "gb18030"; needed only when it is
-        neither UTF-8 nor says so in its first bytes.
+    :param encoding: of a text or JSON file, such as "gb18030"; needed only
+        when it is neither UTF-8 nor says so in its first bytes.
     :param separator: between the cells of a text file. When None it is a tab
         in a .tsv or .tab file, and found from the first lines in any other.
     :raises ValueError: if the format is unknown, the file has no header row,
@@ -389,13 +569,24 @@ def read_table(
     path = Path(path)
     if file_format is None:
         file_format = detect_file_format(path)
+    if file_format not in T.get_args(FileFormat):
+        known = ", ".join(T.get_args(FileFormat))
+        raise ValueError(f"unknown file format {file_format!r}; use one of {known}")
+    if file_format != "excel" and sheet is not None:
+        raise ValueError(f"{path.name!r} is not an Excel file and has no sheets")
+    if file_format in ("excel", "parquet") and encoding is not None:
+        raise ValueError(f"encoding is for text files, not {file_format.title()}")
+    if file_format not in ("csv", "tsv") and separator is not None:
+        raise ValueError(f"separator is for text files, not {file_format.upper()}")
+    if file_format in TYPED_FORMATS:
+        if file_format == "parquet":
+            typed = _read_parquet(path)
+        else:
+            typed = _read_json(path, file_format, encoding)
+        return _from_grid(typed, source_path=str(path), file_format=file_format)
     if file_format == "excel":
-        if encoding is not None or separator is not None:
-            raise ValueError("encoding and separator are for text files, not Excel")
         grid = _read_excel(path, sheet)
     else:
-        if sheet is not None:
-            raise ValueError(f"{path.name!r} is not an Excel file and has no sheets")
         if separator is not None and len(separator.encode()) != 1:
             raise ValueError(f"separator must be one character, not {separator!r}")
         grid = _read_text(path, file_format, encoding, separator)
@@ -419,6 +610,7 @@ def read_table(
     )
     return RawTable(
         source_path=str(path),
+        file_format=file_format,
         df=df,
         columns=columns,
         renamed_columns=renamed,
