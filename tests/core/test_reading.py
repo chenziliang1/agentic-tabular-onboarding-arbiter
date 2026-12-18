@@ -237,10 +237,10 @@ class TestAnswers:
         plan = plan_of(order_id="ID", sent="Sent", back=None, net="Net")
         result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
         saved = save_plan(result, tmp_path / "1.plan.json")
-        with pytest.raises(ValueError, match="number cells"):
-            confirm(
-                FIELDS, saved, {}, ["order_id", "sent"], readings={"net": "1.234,56"}
-            )
+        answered = confirm(
+            FIELDS, saved, {}, ["order_id", "sent"], readings={"net": "1.234,56"}
+        )
+        assert answered.typed_df["net"].to_list() == [1239.5]
 
     def test_no_decimal_comma_is_offered_for_excel_number_cells(self, tmp_path):
         import xlsxwriter

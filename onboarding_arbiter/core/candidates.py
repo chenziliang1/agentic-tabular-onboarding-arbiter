@@ -176,14 +176,26 @@ class ColumnReading(BaseModel):
         return f"{share} converted: {_ways_in_words(self.conversions)}"
 
 
-def read_column(spec: FieldSpec, raw_table: RawTable, column: str) -> ColumnReading:
+def read_column(
+    spec: FieldSpec,
+    raw_table: RawTable,
+    column: str,
+    row_nos: T.Collection[int] | None = None,
+) -> ColumnReading:
     """
-    Read every value of a source column with the field's parser, as the column
+    Read the values of a source column with the field's parser, as the column
     is read for it, and count how they had to be converted.
+
+    :param row_nos: the rows (``_row_no``) to read, such as those loaded; all
+        when None.
     """
     parser = spec_for_column(spec, raw_table, column).parser
     tally = _Conversions()
-    for raw, count in Counter(raw_table.df[column].to_list()).items():
+    values = raw_table.df[column]
+    if row_nos is not None:
+        kept = raw_table.df[ROW_NO_COLUMN].is_in(list(row_nos))
+        values = values.filter(kept)
+    for raw, count in Counter(values.to_list()).items():
         result = parser.parse(raw)
         if result.ok and not result.is_null:
             tally.add(result, count)

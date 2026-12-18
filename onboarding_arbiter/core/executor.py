@@ -85,6 +85,7 @@ class OnboardingResult(BaseModel):
     columns_in_words: dict[str, str] = Field(default_factory=dict)  #: How to point out a column to the people who made the file, for each one with a repeated or empty header; set by onboard.
     original_headers: dict[str, str] = Field(default_factory=dict)  #: The header in the file of each column that was given another name, set by onboard.
     number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file with number cells only, set by onboard; empty for other formats, whose typed numbers go back to the sender as text.
+    percent_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file read under a % in the header, set by onboard: in a CSV file, their number cells are written as percentages, 12.5% for 0.125.
     number_cells_among_text: dict[str, list[int]] = Field(default_factory=dict)  #: The rows (``_row_no``) of the number cells of Excel columns that also hold text, set by onboard: they go back as number cells too.
     how_to_write: dict[str, str] = Field(default_factory=dict)  #: By field, how to write its values in the column it comes from, which may name a unit in its header; set by onboard.
     value_readings: dict[str, ColumnReading] = Field(default_factory=dict)  #: By field with a column, how the values of the column were read: as written, or converted and how; set by onboard.
@@ -429,8 +430,6 @@ def rows_left_for_duplicates(
     run = _Run(field_def_enum, raw_table, plan)
     run.check_parse_errors()
     run.check_nulls()
-    if run.failed:
-        return None  # the run fails before any duplicate is counted
     run.check_duplicates(until=field_name)
     return {index for index in range(raw_table.n_rows) if run.live(index)}
 

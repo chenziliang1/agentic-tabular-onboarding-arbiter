@@ -18,6 +18,7 @@ a field's parser goes through, and for plan validation :func:`header_conflict`,
 from __future__ import annotations
 
 import datetime
+import decimal
 import functools
 import re
 import typing as T
@@ -27,7 +28,7 @@ from . import header_words
 from .field_spec import CAMEL_TOKEN_PATTERN, FieldSpec
 from .parsers import PERCENT, DateParser, DatetimeParser, FloatParser, IntParser
 from .read_table import RawTable
-from .reading import format_in_words
+from .reading import format_as_reading
 
 #: Units by what they measure: one name for each, and the ways to write it. A
 #: header is held against a field only in what the field itself measures.
@@ -699,11 +700,17 @@ def spec_for_text(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldSpe
     """
     The field's declaration for reading the column as text, as it is read when
     its values come back in a text cell: what a header says still holds, but
-    a typed value of Parquet, JSON or a DataFrame is no longer typed.
+    a typed value of Parquet, JSON or a DataFrame, or a number cell of Excel,
+    is no longer typed.
     """
-    if raw_table.file_format == "excel":
-        return spec_for_column(spec, raw_table, column)
-    as_text = raw_table.model_copy(update={"number_columns": [], "date_columns": []})
+    as_text = raw_table.model_copy(
+        update={
+            "number_columns": [],
+            "date_columns": [],
+            "number_cell_columns": [],
+            "number_cells_among_text": {},
+        }
+    )
     return spec_for_column(spec, as_text, column)
 
 
@@ -711,38 +718,56 @@ def written_for_field(
     spec: FieldSpec, raw_table: RawTable, column: str, values: T.Iterable[str]
 ) -> dict[str, str]:
     """
-    How the typed values of a column of Parquet, JSON or a DataFrame are to be
-    written as text so that the field reads them as it read them typed: 1.234
-    with a decimal comma for a field that reads one, a date in the field's own
-    format for a field that does not read 2026-10-05. Only values written in
-    another way are given; the others stay as they are.
+    How values of the column are to be written in a text cell so that the
+    field reads them as it read them, also in a file of these rows alone:
+    a typed 1.234 with a decimal comma for a field that reads one, a typed date
+    in the field's own format for a field that does not read 2026-10-05, and a
+    number under a % in the header with its % sign, which no other value of
+    the file has to explain. Only values written in another way are given.
+    The values must be text cells, not number cells of Excel.
     """
-    if raw_table.file_format == "excel" or column not in (
-        *raw_table.number_columns,
-        *raw_table.date_columns,
-    ):
-        return {}
     typed = spec_for_column(spec, raw_table, column).parser
     text = spec_for_text(spec, raw_table, column).parser
+    typed_number = raw_table.file_format != "excel" and (
+        column in raw_table.number_columns
+    )
+    typed_date = column in raw_table.date_columns
     written = {}
     for value in dict.fromkeys(values):
         meant = typed.parse(value)
         if not meant.ok or meant.is_null:
             continue
-        again = text.parse(value)
-        if again.ok and again.value == meant.value:
-            continue
         other = None
-        if isinstance(text, FloatParser) and text.decimal_comma:
-            other = value.replace(".", ",")
-        elif isinstance(text, (DateParser, DatetimeParser)) and text.formats:
-            other = meant.value.strftime(text.formats[0])
-        if other is None:
+        if isinstance(text, FloatParser):
+            other = value.strip()
+            if text.default_unit == PERCENT and not other.endswith(PERCENT):
+                # The value read, as a percentage: 0.125 as 12.5%, also for
+                # text that was read as it stands.
+                share = decimal.Decimal(repr(meant.value))
+                other = f"{(share * 100).normalize():f}{PERCENT}"
+                if text.decimal_comma:
+                    other = other.replace(".", ",")
+            elif typed_number and text.decimal_comma:
+                other = other.replace(".", ",")
+        elif isinstance(text, (DateParser, DatetimeParser)) and typed_date:
+            again = text.parse(value)
+            if not (again.ok and _same(again.value, meant.value)) and text.formats:
+                other = meant.value.strftime(text.formats[0])
+        if other is None or other == value:
             continue
         again = text.parse(other)
-        if again.ok and again.value == meant.value:
+        if again.ok and _same(again.value, meant.value):
             written[value] = other
     return written
+
+
+def _same(one: T.Any, other: T.Any) -> bool:
+    """Equal values; for moments with a zone, the same instant, which an hour that comes twice may not be."""
+    if isinstance(one, datetime.datetime) and isinstance(other, datetime.datetime):
+        if one.tzinfo is not None and other.tzinfo is not None:
+            utc = datetime.UTC
+            return one.astimezone(utc) == other.astimezone(utc)
+    return one == other
 
 
 def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldSpec:
@@ -990,14 +1015,14 @@ def _read_dates(parser: DateParser | DatetimeParser, values: list[str]) -> Readi
                 against.append(text)
         elif other[1] != value and either is None:
             either = (text, f"{value:%Y-%m-%d}", f"{other[1]:%Y-%m-%d}")
-            other_way = format_in_words(swapped[fmt])
-            way = format_in_words(fmt)
+            other_way = format_as_reading(swapped[fmt])
+            way = format_as_reading(fmt)
     if either is None and against:
         # Only the other way makes sense of these: say how it is written.
         for text in against:
             match = _strptime(text, others)
             if match is not None:
-                other_way = format_in_words(match[0])
+                other_way = format_as_reading(match[0])
                 break
     return Reading(n_for, against, either, other_way, way, preferred, sure)
 
@@ -1098,7 +1123,7 @@ def ways_of(spec: FieldSpec) -> tuple[str, str] | None:
         for fmt in parser.formats:
             other = _swap_day_and_month(fmt)
             if other is not None:
-                return format_in_words(fmt), format_in_words(other)
+                return format_as_reading(fmt), format_as_reading(other)
     return None
 
 

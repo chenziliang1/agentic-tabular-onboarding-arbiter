@@ -974,7 +974,28 @@ def _check_empty_column(
             suggestion=f"fill in {column!r}, or add the column that holds {spec.display_name}",
             sender_text=f"The column {raw_table.in_words(column)} is there, but it is empty.",
         )
-    if (filled - unread) / len(values) < validation_config.min_filled_rate:
+    rate = validation_config.min_filled_rate
+    blank = len(values) - filled
+    if (filled - unread) / len(values) < rate and unread > blank:
+        # Written, but in a way the field cannot read: that is what to fix.
+        how = _how_to_write(spec, raw_table, column)
+        return MappingIssue(
+            field_name=spec.field_name,
+            kind="bad_values",
+            candidates=[column],
+            message=(
+                f"required field {spec.field_name} would be mostly empty: `{column}` has a value in "
+                f"{filled} of {len(values)} rows, but {unread} of them cannot be read and would be "
+                "loaded empty"
+            ),
+            suggestion=f"Write every {spec.display_name} value as {how}.",
+            topic=f"filled: {column}",
+            sender_text=(
+                f"Most of its values cannot be read: {unread} of the {len(values)} rows. "
+                f"Please write every value as {how}."
+            ),
+        )
+    if (filled - unread) / len(values) < rate:
         kept, unreadable = filled - unread, ""
         if unread:
             unreadable = f"; {unread} more cannot be read and would be loaded empty"
@@ -1108,29 +1129,41 @@ def _check_currency_columns(
     # Amounts kept in the same currencies are one question for each column of codes.
     amounts: dict[tuple[str, tuple[str, ...]], list[str]] = {}
     seen: dict[tuple[str, tuple[str, ...]], ForeignCurrency] = {}
+    # The amount columns by the currencies they are kept in, with the rows
+    # where each has an amount: an empty one is loaded in no currency.
+    groups: dict[tuple[str, ...], list[tuple[str, FloatParser, set[int]]]] = {}
     for column, name in mapped.items():
         parser = specs[name].parser if name in specs else None
         if column not in raw_table.columns or not isinstance(parser, FloatParser):
             continue
-        symbols = tuple(parser.currency_symbols)
-        # Only rows with an amount: an empty one is loaded in no currency.
         read = spec_for_column(specs[name], raw_table, column).parser
         cells = raw_table.df[column].to_list()
         empty = {raw for raw in set(cells) if read.parse(raw).is_null}
         rows = {index for index, raw in enumerate(cells) if raw not in empty}
-        for foreign in find_foreign_currency(parser, raw_table, free, rows):
-            if not header_rules_out(parser, raw_table, column, foreign.currencies):
-                key = (foreign.column, symbols)
-                amounts.setdefault(key, []).append(column)
-                # Amounts may be empty in other rows: one question all the same.
-                if key in seen:
-                    before = seen[key]
-                    foreign = ForeignCurrency(
-                        foreign.column,
-                        tuple(sorted({*before.currencies, *foreign.currencies})),
-                        max(before.n_rows, foreign.n_rows),
-                    )
-                seen[key] = foreign
+        groups.setdefault(tuple(parser.currency_symbols), []).append(
+            (column, parser, rows)
+        )
+    for symbols, group in groups.items():
+        parser = group[0][1]
+        every = set().union(*(rows for _, _, rows in group))
+        for foreign in find_foreign_currency(parser, raw_table, free, every):
+            columns = [
+                (column, rows)
+                for column, own, rows in group
+                if not header_rules_out(own, raw_table, column, foreign.currencies)
+            ]
+            if not columns:
+                continue
+            if len(columns) < len(group):
+                # Counted again on the rows of these amounts only.
+                rows = set().union(*(rows for _, rows in columns))
+                found = find_foreign_currency(parser, raw_table, [foreign.column], rows)
+                if not found:
+                    continue
+                foreign = found[0]
+            key = (foreign.column, symbols)
+            amounts[key] = [column for column, _ in columns]
+            seen[key] = foreign
     issues = []
     for key, columns in amounts.items():
         foreign, symbols = seen[key], key[1]

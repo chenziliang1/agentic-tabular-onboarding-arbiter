@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import decimal
 import math
 import re
 import typing as T
@@ -352,14 +353,6 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
     ]
     for row in cells:
         row[reason_at] = words_for_reasons(row[reason_at], labels)
-    why = _why_not_excel(rows.height, cells)
-    if why is not None:
-        path = rejected_csv_path(path)
-        with path.open("w", encoding="utf-8-sig", newline="") as stream:
-            writer = csv.writer(stream)
-            writer.writerow(header)
-            writer.writerows(cells)
-        return path, why
     numbers = {
         index
         for index, column in enumerate(rows.columns)
@@ -373,6 +366,29 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
         if column in result.number_cells_among_text
     }
     row_nos = rows[ROW_NO_COLUMN].to_list()
+
+    def number_cell(index: int, row_no: int) -> bool:
+        return index in numbers or row_no in among_text.get(index, ())
+
+    why = _why_not_excel(rows.height, cells)
+    if why is not None:
+        path = rejected_csv_path(path)
+        # A CSV file has no number cells: under a % in the header, a cell of
+        # 12.5% goes as 12.5%, not as 0.125, which would read as 0.125%.
+        percent = {
+            index
+            for index, column in enumerate(rows.columns)
+            if column in result.percent_columns
+        }
+        for row, row_no in zip(cells, row_nos, strict=True):
+            for index in percent:
+                if number_cell(index, row_no):
+                    row[index] = _as_percentage(row[index])
+        with path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(header)
+            writer.writerows(cells)
+        return path, why
     book = xlsxwriter.Workbook(str(path), {"strings_to_numbers": False})
     sheet = book.add_worksheet("Rows not loaded")
     text = book.add_format({"num_format": "@"})
@@ -385,9 +401,7 @@ def _write_rejected(result: OnboardingResult, path: Path) -> tuple[Path, str | N
         sheet.write_string(0, index, title, bold)
     for row_index, (row, row_no) in enumerate(zip(cells, row_nos, strict=True), 1):
         for index, cell in enumerate(row):
-            number = None
-            if index in numbers or row_no in among_text.get(index, ()):
-                number = _number(cell)
+            number = _number(cell) if number_cell(index, row_no) else None
             if number is not None:
                 sheet.write_number(row_index, index, number)
             elif cell:
@@ -441,6 +455,17 @@ def _check_paths(result: OnboardingResult, paths: ReportPaths) -> None:
                 "give the files of the report other names"
             )
         seen[path.resolve()] = repr(path.name)
+
+
+def _as_percentage(cell: str) -> str:
+    """A number cell's value as the percentage Excel shows: 0.125 as 12.5%."""
+    try:
+        share = decimal.Decimal(cell)
+    except decimal.InvalidOperation:
+        return cell
+    if not share.is_finite():
+        return cell
+    return f"{(share * 100).normalize():f}%"
 
 
 def _number(cell: str) -> float | None:

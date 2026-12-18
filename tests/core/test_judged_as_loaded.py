@@ -12,6 +12,7 @@ import xlsxwriter
 
 from onboarding_arbiter.api import (
     DateParser,
+    DatetimeParser,
     FieldSpec,
     FloatParser,
     IntParser,
@@ -168,6 +169,13 @@ class TestChecksCountLoadedRows:
         [issue] = result.plan.issues
         assert issue.kind == "bad_values"
         assert "only 9 of 20 rows; 2 more cannot be read" in issue.message
+        # Written in full, but not so that the field can read them.
+        values = ["3"] * 9 + ["many"] * 11
+        text = "ID,Visits\n" + "".join(f"A{i},{v}\n" for i, v in enumerate(values))
+        path = write_file(tmp_path, text, "b.csv")
+        [issue] = onboard(fields, path, mapping_step=step).plan.issues
+        assert "11 of them cannot be read" in issue.message
+        assert issue.suggestion.startswith("Write every Visits value as")
 
     def test_other_currencies_only_where_there_is_an_amount(self, tmp_path):
         amount = spec("amount", FloatParser(currency_symbols=("$", "USD")))
@@ -222,3 +230,115 @@ def test_an_agents_doubt_stays_settled_when_its_column_is_chosen(tmp_path):
     context = build_mapping_context(fields, table)
     validated = validate_plan(fields, table, plan, context)
     assert [i.message for i in validated.settled] == [doubt.message]
+
+
+class TestRoundTrips:
+    def test_numbers_under_a_percent_header_get_their_sign(self, tmp_path):
+        """Alone in the rejected file, 0.5 would raise the question whether they are shares."""
+        fields = make_fields(
+            order_id_spec(), spec("off", FloatParser(allow_percent=True))
+        )
+        text = "ID,Off (%)\n" + "".join(f"A{i},12.5\n" for i in range(9))
+        text += ",0.5\n"
+        path = write_file(tmp_path, text, "a.csv")
+        step = fixed_plan_step(plan_of(order_id="ID", off="Off (%)"))
+        result = onboard(fields, path, mapping_step=step)
+        back = read_table(rejected_rows(result, tmp_path))
+        assert back.df["Off (%)"].to_list() == ["0.5%"]
+        fixed = back.df.select("ID", "Off (%)").with_columns(pl.lit("B").alias("ID"))
+        again = onboard(fields, fixed, name="fixed", mapping_step=step)
+        assert again.status == "success"
+        assert again.typed_df["off"].to_list() == [0.005]
+
+    def test_excel_percentages_in_a_csv_file(self, tmp_path, monkeypatch):
+        from onboarding_arbiter.core import report
+
+        monkeypatch.setattr(report, "EXCEL_MAX_ROWS", 1)
+        rows = [("X1", "many", "15"), ("X2", "many", 0.1)]
+        rows += [(f"B{i}", "1", 0.2) for i in range(9)]
+        path = percent_book(tmp_path / "mix.xlsx", rows)
+        step = fixed_plan_step(PERCENT_PLAN)
+        first = onboard(PERCENT_FIELDS, path, mapping_step=step)
+        plan_path = save_plan(first, tmp_path / "mix.plan.json")
+        result = confirm(PERCENT_FIELDS, plan_path, {}, accepted=["discount"])
+        assert result.typed_df is not None
+        csv_path = report.rejected_csv_path(rejected_rows(result, tmp_path))
+        back = read_table(csv_path)
+        # As read: the text 15 as it stood, the cell of 10% as 0.1.
+        assert back.df["Discount (%)"].to_list() == ["1500%", "10%"]
+        fixed = back.df.select("ID", "Boxes", "Discount (%)").with_columns(
+            pl.lit("1").alias("Boxes")
+        )
+        again = onboard(PERCENT_FIELDS, fixed, name="fixed", mapping_step=step)
+        assert again.typed_df["discount"].to_list() == [15.0, 0.1]
+
+    def test_a_persons_reading_of_typed_numbers(self, tmp_path):
+        weight = FloatParser(decimal_comma=True, allow_thousands_sep=True)
+        fields = make_fields(order_id_spec(), spec("weight", weight))
+        df = pl.DataFrame({"ID": ["A", None], "Weight": [2.5, 1.234]})
+        plan = plan_of(order_id="ID", weight="Weight")
+        plan.mappings[1].reading = {"decimal_comma": False}
+        result = onboard(fields, df, name="o", mapping_step=fixed_plan_step(plan))
+        back = read_table(rejected_rows(result, tmp_path))
+        assert back.df["Weight"].to_list() == ["1.234"]  # as the person reads it
+
+    def test_an_hour_that_comes_twice_stays_as_it_was(self, tmp_path):
+        """Written in the field's format, 01:30 would load an hour off: it stays ISO, and fails visibly."""
+        moment = DatetimeParser(
+            formats=("%Y-%d-%m %H:%M:%S",), timezone="America/New_York"
+        )
+        fields = make_fields(order_id_spec(), spec("at", moment))
+        utc = datetime.UTC
+        times = [datetime.datetime(2026, 10, 5, 12, tzinfo=utc)] * 9
+        times.append(datetime.datetime(2026, 11, 1, 6, 30, tzinfo=utc))
+        ids = [f"A{i}" for i in range(9)] + [None]
+        df = pl.DataFrame({"ID": ids, "At": times})
+        step = fixed_plan_step(plan_of(order_id="ID", at="At"))
+        result = onboard(fields, df, name="o", mapping_step=step)
+        back = read_table(rejected_rows(result, tmp_path))
+        assert back.df["At"].to_list() == ["2026-11-01 06:30:00+00:00"]
+
+    def test_conversions_of_loaded_rows_only(self, tmp_path):
+        weight = FloatParser(units={"kg": 1, "lb": 0.45359237})
+        fields = make_fields(order_id_spec(), spec("weight", weight))
+        text = "ID,Weight\nA,2\nB,3\n,6 lb\n"
+        path = write_file(tmp_path, text, "a.csv")
+        step = fixed_plan_step(plan_of(order_id="ID", weight="Weight"))
+        result = onboard(fields, path, mapping_step=step)
+        reading = result.value_readings["weight"]
+        assert (reading.parsed, reading.converted) == (2, 0)
+
+
+def test_duplicates_as_a_failing_run_counts_them(tmp_path):
+    """execute() counts repeats on rows left also when another field fails the run."""
+    qty = spec("quantity", IntParser(), on_parse_error=Policy.ERROR)
+    note = spec(
+        "note", StrParser(), required=True, is_nullable=False, on_null=Policy.DROP_ROW
+    )
+    fields = make_fields(order_id_spec(), qty, note)
+    text = "ID,Qty,Note\nM1,1,a\nM1,2,\nM2,x,b\n"
+    path = write_file(tmp_path, text, "a.csv")
+    step = fixed_plan_step(plan_of(order_id="ID", quantity="Qty", note="Note"))
+    issues = onboard(fields, path, mapping_step=step).plan.issues
+    assert "duplicate_identifier" not in [issue.kind for issue in issues]
+
+
+def test_other_currencies_counted_over_all_amounts(tmp_path):
+    usd = FloatParser(currency_symbols=("$", "USD"))
+    fields = make_fields(order_id_spec(), spec("rent", usd), spec("fee", usd))
+    rows = []
+    for i in range(20):
+        rent, fee = ("10", "") if i < 10 else ("", "5")
+        rows.append(f"A{i},{rent},{fee},{'EUR' if i in (3, 13) else 'USD'}\n")
+    path = write_file(tmp_path, "ID,Rent,Fee,Currency\n" + "".join(rows), "a.csv")
+    step = fixed_plan_step(plan_of(order_id="ID", rent="Rent", fee="Fee"))
+    [issue] = onboard(fields, path, mapping_step=step).plan.issues
+    assert "says EUR in 2 of 20 rows" in issue.message
+
+
+def test_a_format_with_letters_is_answered_as_it_is():
+    from onboarding_arbiter.core.reading import format_as_reading
+
+    assert format_as_reading("%d/%m/%Y %H:%M") == "DD/MM/YYYY hh:mm"
+    assert format_as_reading("%d/%m/%Y %Hh%M") == "%d/%m/%Y %Hh%M"
+    assert format_as_reading("%d.%m.%Y %H:%M Uhr") == "%d.%m.%Y %H:%M Uhr"

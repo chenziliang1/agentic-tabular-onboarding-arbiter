@@ -54,7 +54,7 @@ from .field_agent import FieldAgentConfig, check_field_groups, run_field_agents
 from .field_spec import check_field_def_enum, iter_field_specs
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
 from .notation import spec_for_text, written_for_field
-from .parsers import FloatParser
+from .parsers import PERCENT, FloatParser
 from .plan_validation import (
     ValidationConfig,
     attach_issue_evidence,
@@ -62,6 +62,7 @@ from .plan_validation import (
     validate_plan,
 )
 from .read_table import (
+    ROW_NO_COLUMN,
     FileFormat,
     RawTable,
     detect_file_format,
@@ -214,36 +215,71 @@ def settings_of(config: OnboardingConfig) -> dict[str, T.Any]:
     return config.model_dump(mode="json", include={"ranking", "validation"})
 
 
-def _write_typed_for_fields(
-    field_def_enum: type[enum.Enum],
-    raw_table: RawTable,
-    plan: MappingPlan,
-    result: OnboardingResult,
+def _write_for_fields(
+    raw_table: RawTable, plan: MappingPlan, result: OnboardingResult
 ) -> None:
     """
-    Write the typed values of the rows not loaded as the field reading their
-    column reads text, as declared: they go back to the sender as text, and a
-    corrected file must load them as they were read.
+    Write the values of the rows not loaded so that the field reading their
+    column reads them as it did, with the readings a person gave: they go back
+    to the sender as text cells, and a corrected file, also one of these rows
+    alone, must load them as they were read. Number cells of Excel stay.
     """
     rows = result.quarantine_df
     if rows is None or rows.height == 0:
         return
-    for spec in iter_field_specs(field_def_enum):
+    excel = raw_table.file_format == "excel"
+    row_nos = rows[ROW_NO_COLUMN].to_list()
+    for spec in result.fields:
         mapping = plan.get_mapping(spec.field_name)
         column = None if mapping is None else mapping.source_column
         if column is None or column not in rows.columns:
             continue
-        values = [v for v in rows[column].to_list() if v is not None]
+        if excel and column in raw_table.number_columns:
+            continue
+        cells = (
+            set(raw_table.number_cells_among_text.get(column, ())) if excel else set()
+        )
+        values = [
+            value
+            for value, row_no in zip(rows[column].to_list(), row_nos, strict=True)
+            if value is not None and row_no not in cells
+        ]
         written = written_for_field(spec, raw_table, column, values)
-        if written:
-            rows = rows.with_columns(pl.col(column).replace(written).alias(column))
+        if not written:
+            continue
+        rows = rows.with_columns(
+            pl.Series(
+                column,
+                [
+                    value
+                    if row_no in cells or value is None
+                    else written.get(value, value)
+                    for value, row_no in zip(
+                        rows[column].to_list(), row_nos, strict=True
+                    )
+                ],
+                dtype=pl.String,
+            )
+        )
     result.quarantine_df = rows
+    if excel:
+        # Number cells under a % in the header, should they go to a CSV file.
+        result.percent_columns = [
+            column
+            for spec in result.fields
+            if (mapping := plan.get_mapping(spec.field_name)) is not None
+            and (column := mapping.source_column) in raw_table.columns
+            and getattr(
+                spec_for_text(spec, raw_table, column).parser, "default_unit", None
+            )
+            == PERCENT
+        ]
 
 
 def _numbers_in_words(raw_table: RawTable) -> str:
     """What holds the numbers that have a decimal point whatever they show."""
     if raw_table.file_format == "excel":
-        return "this Excel file has number cells"
+        return "its column holds number cells among text"
     return "this table has typed numbers among text, like the number cells of Excel"
 
 
@@ -376,7 +412,9 @@ def onboard(
         read_options = {k: value for k, value in given.items() if value is not None}
         source_sha256 = file_sha256(Path(path))
         raw_table = read_table(path, **read_options)
-    if raw_table.number_cells:
+    # Excel says which cells are numbers: only a column of both is refused,
+    # once the plan says which columns are read with a decimal comma.
+    if raw_table.number_cells and raw_table.file_format != "excel":
         _check_no_decimal_comma(field_def_enum, raw_table)
     context = build_mapping_context(
         field_def_enum, raw_table, ranking_config=ranking_config
@@ -389,16 +427,32 @@ def onboard(
     if isinstance(outcome, MappingPlan):
         outcome = MappingOutcome(plan=outcome)
     if raw_table.number_cells:
+        declared = {
+            spec.field_name
+            for spec in iter_field_specs(field_def_enum)
+            if isinstance(spec.parser, FloatParser) and spec.parser.decimal_comma
+        }
         commas = [
             mapping.field_name
             for mapping in outcome.plan.mappings
-            if mapping.reading.get("decimal_comma")
+            if (
+                mapping.reading.get("decimal_comma")
+                or (
+                    mapping.field_name in declared
+                    and mapping.reading.get("decimal_comma") is not False
+                )
+            )
+            and (
+                raw_table.file_format != "excel"
+                or mapping.source_column in raw_table.number_cells_among_text
+            )
         ]
         if commas:
             raise ValueError(
                 f"{', '.join(commas)}: {_numbers_in_words(raw_table)}, which have a "
                 "decimal point whatever they show, so they cannot be read with a "
-                "decimal comma. Answer without --read for numbers"
+                "decimal comma. Answer without --read for numbers, or send the column "
+                "as text only"
             )
     plan = validate_plan(
         field_def_enum,
@@ -433,7 +487,7 @@ def onboard(
         for column in raw_table.columns
         if raw_table.in_words(column) != f"`{column}`"
     }
-    _write_typed_for_fields(field_def_enum, raw_table, plan, result)
+    _write_for_fields(raw_table, plan, result)
     # For values written in a text cell: the rows not loaded go back as text.
     result.how_to_write = {
         spec.field_name: spec_for_text(spec, raw_table, column).parser.in_words()
@@ -441,8 +495,12 @@ def onboard(
         if (mapping := plan.get_mapping(spec.field_name)) is not None
         and (column := mapping.source_column) in raw_table.columns
     }
+    # Only the rows loaded, when some are.
+    loaded = None
+    if result.typed_df is not None:
+        loaded = result.typed_df[ROW_NO_COLUMN].to_list()
     result.value_readings = {
-        spec.field_name: read_column(spec, raw_table, column)
+        spec.field_name: read_column(spec, raw_table, column, loaded)
         for spec in result.fields
         if (mapping := plan.get_mapping(spec.field_name)) is not None
         and (column := mapping.source_column) in raw_table.columns

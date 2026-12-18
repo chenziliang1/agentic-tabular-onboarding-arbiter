@@ -79,6 +79,16 @@ def _format_of(text: str) -> str:
     return fmt.replace("%H", "%I") if twelve else fmt
 
 
+def format_as_reading(fmt: str) -> str:
+    """
+    A date format as a person answers with it: ``DD/MM/YYYY`` for ``%d/%m/%Y``;
+    the format itself where its words would read back as another, as the
+    letter h of ``14h30`` and of ``Uhr`` would.
+    """
+    words = format_in_words(fmt)
+    return words if _format_of(words) == fmt else fmt
+
+
 def _date_reading(parser: DateParser | DatetimeParser, text: str) -> dict[str, T.Any]:
     fmt = _format_of(text.strip())
     needed = [("%d",), ("%m", "%b", "%B"), ("%Y", "%y")]
@@ -176,7 +186,7 @@ def reading_in_words(reading: T.Mapping[str, T.Any]) -> str:
     if reading.get("excel_serial") in _EXCEL_READINGS:
         return _EXCEL_READINGS[reading["excel_serial"]]
     if "formats" in reading:
-        return format_in_words(reading["formats"][0])
+        return format_as_reading(reading["formats"][0])
     if "decimal_comma" in reading:
         return "1.234,56" if reading["decimal_comma"] else "1,234.56"
     return ""

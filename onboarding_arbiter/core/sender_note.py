@@ -231,7 +231,12 @@ def render_sender_note(
         n_rejected=rejected,
         rejected_name=rejected_name,
         rejected_why_csv=rejected_why_csv,
-        number_columns=[*result.number_columns, *result.number_cells_among_text],
+        # Those that go back as shares: under a % read by a field, as percentages.
+        number_columns=[
+            column
+            for column in [*result.number_columns, *result.number_cells_among_text]
+            if column not in result.percent_columns
+        ],
     )
 
 

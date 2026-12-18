@@ -690,7 +690,8 @@ class TestDecimalCommasAndExcel:
         again = onboard(self.FIELDS, paths.rejected, mapping_step=step)
         assert again.source_path == str(paths.rejected)
 
-    def test_an_excel_file_with_number_cells_is_refused(self, tmp_path):
+    def test_a_column_of_number_cells_keeps_its_point(self, tmp_path):
+        """A number cell has a decimal point, whatever the field writes."""
         import xlsxwriter
 
         path = tmp_path / "orders.xlsx"
@@ -701,8 +702,23 @@ class TestDecimalCommasAndExcel:
         sheet.write_number(1, 1, 1.234)
         book.close()
         step = fixed_plan_step(plan_of(**self.PLAN))
-        with pytest.raises(ValueError, match="number cells"):
-            onboard(self.FIELDS, path, mapping_step=step)
+        result = onboard(self.FIELDS, path, mapping_step=step)
+        assert result.typed_df["net"].to_list() == [1.234]
+
+    def test_a_text_column_beside_number_cells(self, tmp_path):
+        import xlsxwriter
+
+        path = tmp_path / "orders.xlsx"
+        book = xlsxwriter.Workbook(str(path))
+        sheet = book.add_worksheet()
+        sheet.write_row(0, 0, ["ID", "Net", "Boxes"])
+        for row, net in enumerate(["1.234,50", "17,25"], start=1):
+            sheet.write_row(row, 0, [f"A{row}", net])
+            sheet.write_number(row, 2, row)
+        book.close()
+        step = fixed_plan_step(plan_of(**self.PLAN))
+        result = onboard(self.FIELDS, path, mapping_step=step)
+        assert result.typed_df["net"].to_list() == [1234.5, 17.25]
 
     @pytest.mark.parametrize(
         "prefix, quote", [("", '"'), ("x:", '"'), ("", "'"), ("x:", "'")]
