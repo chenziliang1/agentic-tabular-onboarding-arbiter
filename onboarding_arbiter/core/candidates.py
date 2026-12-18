@@ -455,8 +455,10 @@ def match_name(
     return 4, 0.0
 
 
-#: A fraction behind a point that cannot be a group of thousands.
-_FRACTION = re.compile(r"\.(?:\d{1,2}|\d{4,})\s*$")
+#: A fraction behind a point, as money and measures are written (25.00,
+#: 12.5): not the lone .0 pandas gives whole numbers (12.0), and not three
+#: digits, which may be a group of thousands (1.200).
+_FRACTION = re.compile(r"\.(?:[1-9]|\d{2}|\d{4,})\s*$")
 
 
 def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
@@ -464,16 +466,16 @@ def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
     Whether a column's values are written as a field of this kind usually is:
     amounts with a decimal point, a currency, or a unit, whole numbers mostly
     without one, and codes and names in few characters. Contract numbers parse
-    as amounts too, whole amounts such as 25.00 as whole numbers, and any text
-    as a name, so without this they would fill a shortlist in the order of the
-    file.
+    as amounts too, and any text as a name, so without this they would fill a
+    shortlist in the order of the file. Whole numbers written mostly with a
+    fraction (25.00) are not typical, and :func:`assess_column` does not offer
+    them at all.
     """
     total = sum(counts.values())
     if spec.parser.kind == "float":
         amounts = sum(n for text, n in counts.items() if not text.isdecimal())
         return amounts >= MIN_AMOUNT_RATE * total
     if spec.parser.kind == "int":
-        # 25.00 has a fraction; 1.200 may have a point between thousands.
         pointed = sum(n for text, n in counts.items() if _FRACTION.search(text))
         return pointed <= total / 2
     if spec.parser.kind == "str" and not spec.is_long_text:
@@ -621,19 +623,19 @@ def assess_column(
     """
     Measure one source column against a field and say how well its type fits.
 
-    A column of whole numbers written mostly with a decimal point, as pandas
-    writes them, parses in full. One that does not holds decimals, such as
-    money whose whole amounts read as whole numbers, so it is no partial
-    candidate of a whole number field.
+    A column written mostly with a fraction (25.00, 12.5) holds money or
+    measures, so it is no candidate of a whole number field, even where its
+    whole amounts read as whole numbers. Whole numbers as pandas writes them
+    (12.0) and points between thousands (1.200) are not fractions.
     """
     threshold = ranking_config.fuzzy_threshold_for(spec)
     evidence = compute_evidence(spec, raw_table, column, threshold)
     compatibility: Compatibility = "incompatible"
     decimals = spec.parser.kind == "int" and not evidence.looks_typical
-    if evidence.null_rate < 1.0:
+    if evidence.null_rate < 1.0 and not decimals:
         if evidence.parse_rate >= ranking_config.min_parse_rate_for(spec):
             compatibility = "compatible"
-        elif evidence.parse_rate >= ranking_config.partial_parse_rate and not decimals:
+        elif evidence.parse_rate >= ranking_config.partial_parse_rate:
             compatibility = "partial"
     return Candidate(**dict(evidence), compatibility=compatibility)
 

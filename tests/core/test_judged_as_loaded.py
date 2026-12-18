@@ -8,6 +8,7 @@ import re
 import zipfile
 
 import polars as pl
+import pytest
 import xlsxwriter
 
 from onboarding_arbiter.api import (
@@ -533,3 +534,27 @@ def test_a_point_between_thousands_is_no_fraction_for_a_whole_number(tmp_path):
     quantity = spec("quantity", IntParser())
     candidate = assess_column(quantity, table, "Quantity", RankingConfig())
     assert candidate.compatibility == "partial"
+
+
+@pytest.mark.parametrize(
+    ("values", "compatibility"),
+    [
+        # Money: whole amounts read as whole numbers, but it is no count.
+        (["25.00", "30.00", "12.00", "8.50"], "incompatible"),
+        (["25.00", "30.00", "12.00", "40.00"], "incompatible"),
+        # As pandas writes whole numbers, some of them broken.
+        (["12.0", "3.0", "7.0", "oops", "oops", "5.0"], "partial"),
+        (["12.0", "3.0", "", "7.0"], "compatible"),
+    ],
+)
+def test_a_column_written_with_fractions_is_no_whole_number(
+    tmp_path, values, compatibility
+):
+    from onboarding_arbiter.core.candidates import RankingConfig, assess_column
+
+    text = "ID,Amount\n" + "".join(f"A{i},{v}\n" for i, v in enumerate(values))
+    table = read_table(write_file(tmp_path, text, "a.csv"))
+    candidate = assess_column(
+        spec("quantity", IntParser()), table, "Amount", RankingConfig()
+    )
+    assert candidate.compatibility == compatibility

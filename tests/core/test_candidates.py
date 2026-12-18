@@ -451,11 +451,11 @@ class TestZeroFraction:
             "all 7 converted: trailing .0 removed (7)"
         )
 
-    def test_whole_amounts_do_not_push_counts_off(self, tmp_path):
+    def test_whole_amounts_are_no_counts(self, tmp_path):
         """
-        Money of whole amounts, 25.00, reads as whole numbers, but whole
-        numbers written without a point come first, so the cut at the end of
-        the list does not go by the place in the file.
+        Money of whole amounts, 25.00, reads as whole numbers, but it is no
+        candidate of a whole number field: with no other column, code would
+        load it as a count.
         """
         fees = [f"Fee {i}" for i in range(9)]
         codes = [f"Code {i}" for i in range(7)]
@@ -471,9 +471,8 @@ class TestZeroFraction:
         table = write_table(tmp_path, "\n".join(lines) + "\n", "a.csv")
         field = rank_candidates(QUANTITY, table, RankingConfig())
         listed = [c.column for c in field.candidates]
-        assert listed[:8] == [*codes, "Span"]
-        # The others may still hold counts: none goes missing.
-        assert sorted(listed[8:] + field.further) == fees
+        assert listed == [*codes, "Span"]
+        assert not set(fees) & set(field.further)
 
     def test_money_is_no_partial_candidate(self, tmp_path):
         """Its whole amounts read as whole numbers, the others do not."""
