@@ -54,7 +54,7 @@ from .field_agent import FieldAgentConfig, check_field_groups, run_field_agents
 from .field_spec import FieldSpec, check_field_def_enum, iter_field_specs
 from .mapping_plan import AgentRun, MappingOutcome, MappingPlan
 from .notation import spec_for_column, spec_for_text, written_for_field
-from .parsers import FloatParser
+from .parsers import PERCENT, FloatParser
 from .plan_validation import (
     ValidationConfig,
     attach_issue_evidence,
@@ -507,6 +507,19 @@ def onboard(
         if (mapping := plan.get_mapping(spec.field_name)) is not None
         and (column := mapping.source_column) in raw_table.columns
     }
+    # Should the rows go to a CSV file, its number cells are text there, and
+    # each one under a % keeps its sign.
+    for spec in result.fields:
+        mapping = plan.get_mapping(spec.field_name)
+        column = None if mapping is None else mapping.source_column
+        if column not in result.text_for_cells:
+            continue
+        parser = spec_for_text(spec, raw_table, column).parser
+        if getattr(parser, "default_unit", None) == PERCENT:
+            parser = parser.model_copy(update={"default_unit": None})
+        in_text = parser.in_words()
+        if in_text != result.how_to_write.get(spec.field_name):
+            result.how_to_write_in_csv[spec.field_name] = in_text
     # Only the rows loaded, when some are.
     loaded = None
     if result.typed_df is not None:

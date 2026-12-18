@@ -470,3 +470,54 @@ def test_a_rejected_file_tells_of_values_a_person_kept(tmp_path):
     write_report(result, paths)
     told = paths.sender_note.read_text()
     assert "### Visits, column `Visits`" in told
+
+
+def test_a_symbol_ending_in_a_point_is_not_part_of_the_number():
+    from onboarding_arbiter.core.notation import _one_reading
+
+    assert _one_reading("kr.1,234") == ["kr.1,2340", "kr.1234"]
+    assert _one_reading("1,234 kr.") == ["1,2340 kr.", "1234 kr."]
+    assert _one_reading("1.234,5") == []
+
+
+def test_a_column_that_takes_no_comma_is_said_and_not_offered(tmp_path):
+    net = FloatParser(allow_thousands_sep=True)
+    fields = make_fields(order_id_spec(), spec("net", net), spec("fee", net))
+    path = tmp_path / "a.xlsx"
+    book = xlsxwriter.Workbook(str(path))
+    sheet = book.add_worksheet()
+    sheet.write_row(0, 0, ["ID", "Net", "Fee"])
+    rows = [("A", "1.101", "1.500"), ("B", "2.250", "3.250"), ("C", "3.125", 4.125)]
+    for row, (key, one, other) in enumerate(rows, 1):
+        sheet.write_string(row, 0, key)
+        sheet.write_string(row, 1, one)
+        sheet.write(row, 2, other)
+    book.close()
+    step = fixed_plan_step(plan_of(order_id="ID", net="Net", fee="Fee"))
+    [issue] = onboard(fields, path, mapping_step=step).plan.issues
+    assert "--read net=1.234,56" in issue.suggestion
+    assert "--read fee" not in issue.suggestion
+    assert "`Fee` cannot be read with a decimal comma" in issue.suggestion
+
+
+def test_a_csv_file_of_excel_cells_is_described_as_it_is_written(tmp_path, monkeypatch):
+    from onboarding_arbiter.core import report
+
+    monkeypatch.setattr(report, "EXCEL_MAX_ROWS", 1)
+    weight = FloatParser(decimal_comma=True, allow_thousands_sep=True)
+    fields = make_fields(order_id_spec(), spec("weight", weight))
+    path = tmp_path / "a.xlsx"
+    book = xlsxwriter.Workbook(str(path))
+    sheet = book.add_worksheet()
+    sheet.write_row(0, 0, ["ID", "Weight"])
+    for row, (key, number) in enumerate([("A", 2.5), ("B", 4), ("", 1.5), ("", 3)], 1):
+        sheet.write_string(row, 0, key)
+        sheet.write_number(row, 1, number)
+    book.close()
+    step = fixed_plan_step(plan_of(order_id="ID", weight="Weight"))
+    result = onboard(fields, path, mapping_step=step)
+    assert result.how_to_write["weight"] == "a number, such as 1234.50"
+    paths = make_report_paths(result, slug="t", output_dir=tmp_path / "out")
+    write_report(result, paths)
+    assert result.how_to_write_in_csv == {"weight": "a number, such as 1234,50"}
+    assert "held numbers" not in paths.sender_note.read_text()

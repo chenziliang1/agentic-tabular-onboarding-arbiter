@@ -792,7 +792,7 @@ def written_for_field(
 
 
 #: A number with three digits behind its only mark, as in 1.234 or 1,234.
-_THREE_BEHIND = re.compile(r"(?<![\d.,])(\d+)([.,])(\d{3})(?![\d.,])")
+_THREE_BEHIND = re.compile(r"(\d+)([.,])(\d{3})")
 
 
 def _one_reading(text: str) -> list[str]:
@@ -801,13 +801,15 @@ def _one_reading(text: str) -> list[str]:
     so that only one reads it: 1.234 as 1.2340 for a fraction, or as 1234 for
     a thousand. Empty when there is no such number, or more than one number.
     """
-    if len(re.findall(r"\d[\d.,]*", text)) != 1:
+    # A number begins with a digit: the point of kr.1,234 is the symbol's.
+    numbers = list(re.finditer(r"\d[\d.,]*", text))
+    if len(numbers) != 1:
         return []
-    match = _THREE_BEHIND.search(text)
+    match = _THREE_BEHIND.fullmatch(numbers[0][0])
     if match is None:
         return []
     whole, _, behind = match.groups()
-    before, after = text[: match.start()], text[match.end() :]
+    before, after = text[: numbers[0].start()], text[numbers[0].end() :]
     return [
         f"{before}{whole}{match[2]}{behind}0{after}",
         f"{before}{whole}{behind}{after}",

@@ -87,6 +87,7 @@ class OnboardingResult(BaseModel):
     number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file with number cells only, set by onboard; empty for other formats, whose typed numbers go back to the sender as text.
     text_for_cells: dict[str, dict[str, str]] = Field(default_factory=dict)  #: By column of an Excel file, number cells of the rows not loaded as they are written in a CSV file, which has none: 12.5% for 0.125 under a % read by a field, 1,2340 for 1.234 read with a decimal comma. Set by onboard.
     number_cells_among_text: dict[str, list[int]] = Field(default_factory=dict)  #: The rows (``_row_no``) of the number cells of Excel columns that also hold text, set by onboard: they go back as number cells too.
+    how_to_write_in_csv: dict[str, str] = Field(default_factory=dict)  #: By field, how to write its values where they differ when the rows not loaded go to a CSV file, which has no number cells; set by onboard.
     how_to_write: dict[str, str] = Field(default_factory=dict)  #: By field, how to write its values in the column it comes from, which may name a unit in its header; set by onboard.
     value_readings: dict[str, ColumnReading] = Field(default_factory=dict)  #: By field with a column, how the values of the column were read: as written, or converted and how; set by onboard.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.

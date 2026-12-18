@@ -1244,19 +1244,11 @@ def _check_second_readings(
         if first.against is not None:
             why = f"`{first.against}` makes sense only the other way"
 
-        # Excel number cells among text and typed numbers among text have a
-        # decimal point: no decimal comma for their column, or for the file.
         def no_comma_at(column: str, kind: str = kind) -> bool:
-            return (
-                kind == "numbers"
-                and raw_table.number_cells
-                and (
-                    raw_table.file_format != "excel"
-                    or column in raw_table.number_cells_among_text
-                )
-            )
+            return kind == "numbers" and _no_comma(raw_table, column)
 
         no_comma = any(no_comma_at(r.column) for r in found)
+        pointed = [r.column for r in found if no_comma_at(r.column)]
         others = [
             f"--read {names[r.column]}={r.other}"
             for r in found
@@ -1271,8 +1263,14 @@ def _check_second_readings(
         elif others:
             hint = (
                 f"If they are written the other way, answer {' '.join(others)}; if they are read "
-                f"right, --accept them. {suggestion}"
+                f"right, --accept them."
             )
+            if pointed:
+                hint += (
+                    f" {' and '.join(map(raw_table.in_words, pointed))} cannot be read with a "
+                    "decimal comma: its number cells among text have a decimal point."
+                )
+            hint += f" {suggestion}"
         elif no_comma:
             hint = (
                 "If they are read right, --accept them; if not, ask for the file again: its "
@@ -1323,7 +1321,22 @@ def _ways(
             )
             if both is not None and not typed:
                 ways[column] = both
-    return ways
+    # A column that can take no decimal comma has no other way to offer.
+    return {
+        column: both
+        for column, both in ways.items()
+        if not ("1.234,56" in both and _no_comma(raw_table, column))
+    }
+
+
+def _no_comma(raw_table: RawTable, column: str) -> bool:
+    """
+    Whether numbers of the column can only be read with a decimal point: Excel
+    number cells among text, or typed numbers among text, which keep no mark.
+    """
+    return raw_table.number_cells and (
+        raw_table.file_format != "excel" or column in raw_table.number_cells_among_text
+    )
 
 
 def _one_way(ways: dict[str, tuple[str, str]], names: dict[str, str]) -> str:

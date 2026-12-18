@@ -248,10 +248,8 @@ def render_sender_note(
         number_columns=[
             column
             for column in [*result.number_columns, *result.number_cells_among_text]
-            if not any(
-                text.endswith("%")
-                for text in result.text_for_cells.get(column, {}).values()
-            )
+            # Not those written for their field, with % or a decimal comma.
+            if column not in result.text_for_cells
         ],
     )
 

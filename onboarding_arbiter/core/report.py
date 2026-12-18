@@ -500,8 +500,19 @@ def write_report(
             rejected, why_csv = _write_rejected(result, paths.rejected)
             written.append(rejected)
     if paths.sender_note is not None:
+        told = result
+        if why_csv is not None and result.how_to_write_in_csv:
+            # The number cells are text in the CSV file.
+            told = result.model_copy(
+                update={
+                    "how_to_write": {
+                        **result.how_to_write,
+                        **result.how_to_write_in_csv,
+                    }
+                }
+            )
         note = render_sender_note(
-            result,
+            told,
             filters=_FILTERS,
             rejected_name=None if rejected is None else rejected.name,
             rejected_why_csv=why_csv,
