@@ -451,6 +451,46 @@ class TestZeroFraction:
             "all 7 converted: trailing .0 removed (7)"
         )
 
+    def test_whole_amounts_do_not_push_counts_off(self, tmp_path):
+        """
+        Money of whole amounts, 25.00, reads as whole numbers, but whole
+        numbers written without a point come first, so the cut at the end of
+        the list does not go by the place in the file.
+        """
+        fees = [f"Fee {i}" for i in range(9)]
+        codes = [f"Code {i}" for i in range(7)]
+        rows = [
+            [
+                *(f"{(r + i) * 25}.00" for i in range(9)),
+                *(str(100 + r * 3 + i) for i in range(7)),
+                str(r % 9 + 1),
+            ]
+            for r in range(20)
+        ]
+        lines = [",".join(cells) for cells in [[*fees, *codes, "Span"], *rows]]
+        table = write_table(tmp_path, "\n".join(lines) + "\n", "a.csv")
+        field = rank_candidates(QUANTITY, table, RankingConfig())
+        listed = [c.column for c in field.candidates]
+        assert listed[:8] == [*codes, "Span"]
+        # The others may still hold counts: none goes missing.
+        assert sorted(listed[8:] + field.further) == fees
+
+    def test_money_is_no_partial_candidate(self, tmp_path):
+        """Its whole amounts read as whole numbers, the others do not."""
+        rows = "".join(f"{i}.00\n{i}.50\n" for i in range(1, 6))
+        table = write_table(tmp_path, "Price\n" + rows, "a.csv")
+        assert compute_evidence(QUANTITY, table, "Price", 0.75).parse_rate == 0.5
+        field = rank_candidates(QUANTITY, table, RankingConfig())
+        assert field.candidates == []
+        assert field.further == []
+
+    def test_whole_numbers_with_some_fractions_are_one(self, tmp_path):
+        """Written mostly without a point, they are whole numbers with bad values."""
+        rows = "".join(f"{i}\n{i + 10}\n{i}.5\n" for i in range(1, 6))
+        table = write_table(tmp_path, "Units\n" + rows, "a.csv")
+        field = rank_candidates(QUANTITY, table, RankingConfig())
+        assert [c.compatibility for c in field.candidates] == ["partial"]
+
 
 class TestParsedValues:
     def test_dates(self, tmp_path):

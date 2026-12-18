@@ -457,14 +457,19 @@ def match_name(
 def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
     """
     Whether a column's values are written as a field of this kind usually is:
-    amounts with a decimal point, a currency, or a unit, and codes and names in
-    few characters. Contract numbers parse as amounts too, and any text does as
-    a name, so without this they would fill a shortlist in the order of the file.
+    amounts with a decimal point, a currency, or a unit, whole numbers mostly
+    without one, and codes and names in few characters. Contract numbers parse
+    as amounts too, whole amounts such as 25.00 as whole numbers, and any text
+    as a name, so without this they would fill a shortlist in the order of the
+    file.
     """
     total = sum(counts.values())
     if spec.parser.kind == "float":
         amounts = sum(n for text, n in counts.items() if not text.isdecimal())
         return amounts >= MIN_AMOUNT_RATE * total
+    if spec.parser.kind == "int":
+        pointed = sum(n for text, n in counts.items() if "." in text)
+        return pointed <= total / 2
     if spec.parser.kind == "str" and not spec.is_long_text:
         short = sum(n for text, n in counts.items() if len(text) <= MAX_SHORT_TEXT)
         return short >= total / 2
@@ -609,14 +614,20 @@ def assess_column(
 ) -> Candidate:
     """
     Measure one source column against a field and say how well its type fits.
+
+    A column of whole numbers written mostly with a decimal point, as pandas
+    writes them, parses in full. One that does not holds decimals, such as
+    money whose whole amounts read as whole numbers, so it is no partial
+    candidate of a whole number field.
     """
     threshold = ranking_config.fuzzy_threshold_for(spec)
     evidence = compute_evidence(spec, raw_table, column, threshold)
     compatibility: Compatibility = "incompatible"
+    decimals = spec.parser.kind == "int" and not evidence.looks_typical
     if evidence.null_rate < 1.0:
         if evidence.parse_rate >= ranking_config.min_parse_rate_for(spec):
             compatibility = "compatible"
-        elif evidence.parse_rate >= ranking_config.partial_parse_rate:
+        elif evidence.parse_rate >= ranking_config.partial_parse_rate and not decimals:
             compatibility = "partial"
     return Candidate(**dict(evidence), compatibility=compatibility)
 

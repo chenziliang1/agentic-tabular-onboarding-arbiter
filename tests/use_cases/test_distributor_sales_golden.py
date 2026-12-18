@@ -93,15 +93,10 @@ def test_ranking(case: GoldenCase):
             assert candidates[field_name][0].column == source
     for field_name, columns in case.issue_fields.items():
         ranked = candidates[field_name]
-        sure = {c.column for c in ranked if c.compatibility == "compatible"}
         if case.issue_kind(field_name) == "bad_values":
             # The right column's values fail too often, so it is never compatible.
+            sure = {c.column for c in ranked if c.compatibility == "compatible"}
             assert not set(columns) & sure
-            continue
-        if not columns:
-            # No column holds it. Whole amounts such as 24.00 read as whole
-            # numbers, so a column of money may be a partial candidate.
-            assert not sure
             continue
         # The columns tied at the best name tier are the ones the agent cannot tell apart.
         tied: list[str] = []
