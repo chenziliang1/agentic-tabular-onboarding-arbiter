@@ -218,7 +218,10 @@ def _numbers_in_words(raw_table: RawTable) -> str:
     """What holds the numbers that have a decimal point whatever they show."""
     if raw_table.file_format == "excel":
         return "this Excel file has number cells"
-    return "this table has typed numbers, like the number cells of Excel"
+    return (
+        "this table has typed numbers among text, like the number cells of "
+        "Excel, so some of them may once have been text"
+    )
 
 
 def _check_no_decimal_comma(

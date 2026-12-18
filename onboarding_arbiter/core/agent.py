@@ -46,6 +46,7 @@ from .mapping_plan import (
     MappingPlan,
     ToolUsage,
 )
+from .notation import spec_for_column
 from .plan_validation import (
     ValidationConfig,
     describe_field_days,
@@ -396,10 +397,15 @@ class OnboardingSession:
         limit = max(1, min(limit, MAX_COLUMN_VALUES, MAX_VALUES_TOTAL // max_chars))
         row_nos = self.raw_table.df[ROW_NO_COLUMN].to_list()
         values = self.raw_table.df[column].to_list()
+        if only_failed:
+            # As the column is read: number cells with a decimal point, typed dates.
+            parser = spec_for_column(
+                self.specs[field_name], self.raw_table, column
+            ).parser
         selected = []
         for row_no, raw in zip(row_nos, values, strict=True):
             if only_failed:
-                result = self.specs[field_name].parser.parse(raw)
+                result = parser.parse(raw)
                 if result.ok:
                     continue
                 error = clip_value(result.error)

@@ -1763,12 +1763,14 @@ def _evidence_for_missing(
 
 
 def _failed_rows(spec: FieldSpec, raw_table: RawTable, column: str) -> list[int]:
+    # As the column is read: number cells with a decimal point, typed dates.
+    parser = spec_for_column(spec, raw_table, column).parser
     row_nos = raw_table.df[ROW_NO_COLUMN].to_list()
     values = raw_table.df[column].to_list()
     return [
         row_no
         for row_no, raw in zip(row_nos, values, strict=True)
-        if not spec.parser.parse(raw).ok
+        if not parser.parse(raw).ok
     ]
 
 
@@ -1804,7 +1806,7 @@ def _excel_days(spec: FieldSpec, raw_table: RawTable, column: str) -> str | None
     but would read so; None otherwise. Only ever a hint: quantities in the
     40000s look the same, so code never reads them so of itself.
     """
-    parser = spec.parser
+    parser = spec_for_column(spec, raw_table, column).parser
     if not isinstance(parser, (DateParser, DatetimeParser)) or parser.excel_serial:
         return None
     as_days = parser.model_copy(update={"excel_serial": "1900"})

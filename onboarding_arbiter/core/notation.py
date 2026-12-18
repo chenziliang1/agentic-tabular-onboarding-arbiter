@@ -987,8 +987,9 @@ def _read_column(spec: FieldSpec, raw_table: RawTable, column: str) -> Reading:
 
 def _is_telling(spec: FieldSpec, raw_table: RawTable, column: str) -> bool:
     """Whether a column that feeds no field holds dates or numbers all the same."""
+    parser = spec_for_column(spec, raw_table, column).parser
     cells = dict.fromkeys(raw_table.df[column].to_list())
-    results = [spec.parser.parse(raw) for raw in cells]
+    results = [parser.parse(raw) for raw in cells]
     filled = [result.ok for result in results if not result.is_null]
     return bool(filled) and sum(filled) >= MIN_TELLING_RATE * len(filled)
 

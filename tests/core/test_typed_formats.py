@@ -32,9 +32,11 @@ from onboarding_arbiter.api import (
     write_report,
 )
 from onboarding_arbiter.cli import build_parser
+from onboarding_arbiter.core.agent import OnboardingSession
 from onboarding_arbiter.core.candidates import build_mapping_context
 from onboarding_arbiter.core.dossier import Dossier
 from onboarding_arbiter.core.typed_cells import frame_to_grid, plain_number
+from onboarding_arbiter.core.workspace import Workspace
 from tests.fixtures import make_fields, order_id_spec, plan_of, write_file
 
 
@@ -338,6 +340,10 @@ class TestFormatsEndToEnd:
         table = read_table(write_file(tmp_path, text, "a.jsonl"))
         assert table.df["a"].to_list() == ["x\u2028y\u0085z", "w"]
 
+    def test_json_lines_of_an_old_mac(self, tmp_path):
+        table = read_table(write_file(tmp_path, '{"a": 1}\r{"a": 2}\r', "a.jsonl"))
+        assert table.df["a"].to_list() == ["1", "2"]
+
     def test_ods(self, tmp_path):
         header = ["ID", "Boxes", "Net", "Sent", "Paid", "", "net"]
         rows = [[row.get(name) for name in header] for row in ROWS]
@@ -501,7 +507,7 @@ class TestTypedNumbersHaveOneReading:
             order_id_spec(), spec("net", FloatParser(decimal_comma=True))
         )
         rows = [{"ID": "A", "Net": "1.234,50", "Qty": 2}, {"ID": "B", "Qty": "two"}]
-        with pytest.raises(ValueError, match="this table has typed numbers"):
+        with pytest.raises(ValueError, match="this table has typed numbers among text"):
             self.onboard(tmp_path, rows, fields, net="Net")
         # Numbers in a column of their own are read with a point, text as said.
         rows = [{"ID": "A", "Net": "1.234,50", "Qty": 2, "Gross": 1.5}]
@@ -513,6 +519,31 @@ class TestTypedNumbersHaveOneReading:
         step = fixed_plan_step(plan_of(order_id="ID", net="Net"))
         result = onboard(fields, frame_, name="o", mapping_step=step)
         assert result.typed_df["net"].to_list() == [1234.5]
+
+    def test_only_bad_numbers_are_told_where_a_decimal_comma_is_declared(
+        self, tmp_path
+    ):
+        """Number cells are read with a point, also for the evidence and tools."""
+        fields = make_fields(
+            order_id_spec(), spec("net", FloatParser(decimal_comma=True))
+        )
+        frame_ = pl.DataFrame({"ID": list("ABCD"), "Net": [1.5, 2.25, 3.75, math.inf]})
+        step = fixed_plan_step(plan_of(order_id="ID", net="Net"))
+        result = onboard(fields, frame_, name="o", mapping_step=step)
+        [issue] = result.plan.issues
+        assert issue.kind == "bad_values"
+        assert issue.evidence.failed_rows == [4]
+        table = table_from_frame(frame_, "o")
+        with Workspace(table) as workspace:
+            session = OnboardingSession(fields, table, workspace)
+            found = session.get_column_values("Net", field_name="net", only_failed=True)
+        assert [v["row_no"] for v in found["values"]] == [4]
+
+    def test_zero_is_zero_whatever_its_exponent(self, tmp_path):
+        text = '[{"ID": "A", "Qty": 0e-500}, {"ID": "B", "Qty": 0E+1000}]'
+        table = read_table(write_file(tmp_path, text, "a.json"))
+        assert table.df["Qty"].to_list() == ["0", "0"]
+        assert plain_number(decimal.Decimal("-0E-900")) == "0"
 
     def test_numbers_beyond_a_float_are_bad_values(self, tmp_path):
         # As written in the file: Python would make 1e400 an infinity at once.

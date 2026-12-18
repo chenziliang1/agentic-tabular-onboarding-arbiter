@@ -4,11 +4,13 @@ every value: Parquet files, JSON, and DataFrames handed over in memory. Every
 value is written so that the default parsers read back exactly what it was:
 
 - a whole number as its digits: ``1200``, ``-7``;
-- any other number in plain digits with a decimal point, never with an
+- any other number in plain digits with a decimal point, without an
   exponent, as short as reads back the same number: ``0.1``, ``0.0000001``,
   ``10000000000000000``. A number with nothing behind the point loses it:
   ``12.0`` is ``12``, as Excel writes it. A decimal keeps its digits but not
-  zeros at the end: ``1234.50`` is ``1234.5``;
+  zeros at the end: ``1234.50`` is ``1234.5``. Only a number whose exponent
+  is beyond 400, such as ``1e999999999`` in JSON, which no float holds, keeps
+  one: ``1E+999999999``. Zero is ``0`` whatever its exponent;
 - NaN as an empty cell, like a null; infinity as ``inf`` or ``-inf``, which no
   number field reads;
 - a truth value as ``true`` or ``false``;
@@ -83,6 +85,8 @@ def plain_number(text: str | decimal.Decimal | float) -> str | None:
         return None
     if number.is_infinite():
         return "-inf" if number < 0 else "inf"
+    if number.is_zero():
+        return "0"
     if abs(number.adjusted()) > _MOST_DIGITS:
         # Not in full: 1e999999999 would be a gigabyte of zeros. No float
         # holds it, so it is a bad value either way.
