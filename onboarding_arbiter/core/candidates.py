@@ -457,8 +457,11 @@ def match_name(
 
 #: A fraction behind a point, as money and measures are written (25.00,
 #: 12.5): not the lone .0 pandas gives whole numbers (12.0), and not three
-#: digits, which may be a group of thousands (1.200).
+#: digits, which may be a group of thousands (1.200). A whole number field
+#: reads none of them.
 _FRACTION = re.compile(r"\.(?:[1-9]|\d{2}|\d{4,})\s*$")
+#: The lone .0 too: pandas writes money 25.0 next to 12.5.
+_POINTED = re.compile(r"\.(?:\d{1,2}|\d{4,})\s*$")
 
 
 def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
@@ -467,17 +470,18 @@ def _looks_typical(spec: FieldSpec, counts: T.Mapping[str, int]) -> bool:
     amounts with a decimal point, a currency, or a unit, whole numbers mostly
     without one, and codes and names in few characters. Contract numbers parse
     as amounts too, and any text as a name, so without this they would fill a
-    shortlist in the order of the file. Whole numbers written mostly with a
-    fraction (25.00) are not typical, and :func:`assess_column` does not offer
-    them at all.
+    shortlist in the order of the file.
     """
     total = sum(counts.values())
     if spec.parser.kind == "float":
         amounts = sum(n for text, n in counts.items() if not text.isdecimal())
         return amounts >= MIN_AMOUNT_RATE * total
     if spec.parser.kind == "int":
-        pointed = sum(n for text, n in counts.items() if _FRACTION.search(text))
-        return pointed <= total / 2
+        # A column of 12.0, as pandas writes whole numbers, has no other
+        # fraction; one of 25.0 and 12.5 is money.
+        pointed = sum(n for text, n in counts.items() if _POINTED.search(text))
+        fraction = any(_FRACTION.search(text) for text in counts)
+        return not fraction or pointed <= total / 2
     if spec.parser.kind == "str" and not spec.is_long_text:
         short = sum(n for text, n in counts.items() if len(text) <= MAX_SHORT_TEXT)
         return short >= total / 2
@@ -624,18 +628,18 @@ def assess_column(
     Measure one source column against a field and say how well its type fits.
 
     A column written mostly with a fraction (25.00, 12.5) holds money or
-    measures, so it is no candidate of a whole number field, even where its
-    whole amounts read as whole numbers. Whole numbers as pandas writes them
-    (12.0) and points between thousands (1.200) are not fractions.
+    measures, so it is no partial candidate of a whole number field, whatever
+    share of it parses. Whole numbers as pandas writes them (12.0) and points
+    between thousands (1.200) are not fractions.
     """
     threshold = ranking_config.fuzzy_threshold_for(spec)
     evidence = compute_evidence(spec, raw_table, column, threshold)
     compatibility: Compatibility = "incompatible"
     decimals = spec.parser.kind == "int" and not evidence.looks_typical
-    if evidence.null_rate < 1.0 and not decimals:
+    if evidence.null_rate < 1.0:
         if evidence.parse_rate >= ranking_config.min_parse_rate_for(spec):
             compatibility = "compatible"
-        elif evidence.parse_rate >= ranking_config.partial_parse_rate:
+        elif evidence.parse_rate >= ranking_config.partial_parse_rate and not decimals:
             compatibility = "partial"
     return Candidate(**dict(evidence), compatibility=compatibility)
 

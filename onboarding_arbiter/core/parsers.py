@@ -42,9 +42,12 @@ _ASCII_TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 _INT_PLAIN_PATTERN = re.compile(r"^[+-]?\d+$")
 # No number in thousands begins with 0: 0,123 has a decimal comma.
 _INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+$")
-#: A whole number with a fraction of zeros only, as pandas writes the numbers
-#: of a whole number column with an empty cell: 12.0, 1,200.00.
-_INT_ZERO_FRACTION_PATTERN = re.compile(r"^(?P<whole>.+)\.0+$")
+#: A whole number with the one zero behind the point that pandas writes for
+#: the numbers of a whole number column with an empty cell: 12.0, 1,200.0.
+#: Two zeros or more, 25.00, is how money is written, so it is no count.
+_INT_ZERO_FRACTION_PATTERN = re.compile(r"^(?P<whole>.+)\.0$")
+#: Any other fraction, 25.00 or 12.5.
+_INT_FRACTION_PATTERN = re.compile(r"^[^.]*\d\.\d+$")
 #: 1.000 and 12.000, which are 1000 and 12000 where the point separates
 #: thousands; 1,000.000 or 1000.000 cannot be read so.
 _INT_POINT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}\.000$")
@@ -410,12 +413,13 @@ class StrParser(BaseParser):
 
 class IntParser(BaseParser):
     """
-    A whole number. One written with a fraction of zeros only, such as
-    ``12.0`` or ``1,200.00``, is that number, as pandas writes the numbers of
-    a whole number column with an empty cell; any other fraction, such as
-    ``12.5``, is rejected rather than silently truncated. So is ``1.000``,
-    which is a thousand where the point separates thousands, and ``12,0``:
-    a whole number field has no decimal comma.
+    A whole number. One written with a single zero behind the point, such
+    as ``12.0`` or ``1,200.0``, is that number, as pandas writes the numbers
+    of a whole number column with an empty cell. Any other fraction is
+    rejected: ``12.5`` rather than silently truncated, and ``25.00`` because
+    that is how money is written, not counts. So is ``1.000``, which is a
+    thousand where the point separates thousands, and ``12,0``: a whole
+    number field has no decimal comma.
     """
 
     # fmt: off
@@ -427,12 +431,12 @@ class IntParser(BaseParser):
         digits = None
         conversions = []
         whole = text
+        if _INT_POINT_THOUSANDS_PATTERN.match(text):
+            return ParseResult.failure(
+                f"{text!r} is not a whole number: the point may separate thousands"
+            )
         zero_fraction = _INT_ZERO_FRACTION_PATTERN.match(text)
         if zero_fraction is not None:
-            if _INT_POINT_THOUSANDS_PATTERN.match(text):
-                return ParseResult.failure(
-                    f"{text!r} is not a whole number: the point may separate thousands"
-                )
             whole = zero_fraction["whole"]
         if _INT_PLAIN_PATTERN.match(whole):
             digits = whole
@@ -440,6 +444,10 @@ class IntParser(BaseParser):
             digits = whole.replace(",", "")
             conversions.append(THOUSANDS)
         if digits is None:
+            if _INT_FRACTION_PATTERN.match(text):
+                return ParseResult.failure(
+                    f"{text!r} is not a whole number: it has a fraction, as money or a measure"
+                )
             return ParseResult.failure(f"{text!r} is not a whole number")
         if zero_fraction is not None:
             conversions.append(ZERO_FRACTION)

@@ -112,12 +112,11 @@ class TestIntParser:
         "raw, value, conversions",
         [
             ("12.0", 12, ("trailing .0 removed",)),
-            ("12.00", 12, ("trailing .0 removed",)),
             ("-3.0", -3, ("trailing .0 removed",)),
-            ("0.000", 0, ("trailing .0 removed",)),
-            ("1000.000", 1000, ("trailing .0 removed",)),
+            ("0.0", 0, ("trailing .0 removed",)),
+            ("1000.0", 1000, ("trailing .0 removed",)),
             (
-                "1,200.00",
+                "1,200.0",
                 1200,
                 ("thousands separators removed", "trailing .0 removed"),
             ),
@@ -135,6 +134,13 @@ class TestIntParser:
     def test_no_other_fraction(self, raw):
         """12,0 too: a whole number field has no decimal comma."""
         assert_failed(IntParser().parse(raw))
+
+    @pytest.mark.parametrize("raw", ["25.00", "12.00", "1,200.00", "0.000", "1000.000"])
+    def test_no_money(self, raw):
+        """Two zeros or more is how money is written, not counts."""
+        result = IntParser().parse(raw)
+        assert_failed(result)
+        assert "money" in result.error
 
     @pytest.mark.parametrize("raw", ["1.000", "12.000", "-100.000"])
     def test_point_that_may_separate_thousands(self, raw):

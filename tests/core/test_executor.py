@@ -61,7 +61,7 @@ class TestExecute:
 
     def test_whole_numbers_with_a_zero_fraction(self, tmp_path):
         """As pandas writes a whole number column with an empty cell."""
-        text = 'ID,Qty\nA1,2.0\nA2,12.5\nA3,"1,200.00"\n'
+        text = 'ID,Qty\nA1,2.0\nA2,12.5\nA3,"1,200.0"\n'
         table = write_table(tmp_path, text, "a.csv")
         result = execute(make_fields(), table, make_plan(note=None))
         assert result.typed_df["quantity"].to_list() == [2, 1200]

@@ -453,9 +453,8 @@ class TestZeroFraction:
 
     def test_whole_amounts_are_no_counts(self, tmp_path):
         """
-        Money of whole amounts, 25.00, reads as whole numbers, but it is no
-        candidate of a whole number field: with no other column, code would
-        load it as a count.
+        Money of whole amounts, 25.00, does not read as whole numbers: with
+        no other column, code would load it as a count.
         """
         fees = [f"Fee {i}" for i in range(9)]
         codes = [f"Code {i}" for i in range(7)]
@@ -475,8 +474,8 @@ class TestZeroFraction:
         assert not set(fees) & set(field.further)
 
     def test_money_is_no_partial_candidate(self, tmp_path):
-        """Its whole amounts read as whole numbers, the others do not."""
-        rows = "".join(f"{i}.00\n{i}.50\n" for i in range(1, 6))
+        """Some of its amounts may read as whole numbers, as pandas writes them."""
+        rows = "".join(f"{i}.0\n{i}.50\n" for i in range(1, 6))
         table = write_table(tmp_path, "Price\n" + rows, "a.csv")
         assert compute_evidence(QUANTITY, table, "Price", 0.75).parse_rate == 0.5
         field = rank_candidates(QUANTITY, table, RankingConfig())
