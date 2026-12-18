@@ -66,6 +66,41 @@ flowchart TD
 
 **长文本** (`is_long_text=True`) 任何列都能解析, 解析率说明不了问题, 所以按长度的中位数排, 长的在前, 并给出更长的样本. 长的列最多再多留 8 个. 是描述问题还是记录处理, 要 Agent 读了才知道. 这一步代码检查不了, 见 [实测](04-evaluation.md#代码检查拦不住什么).
 
+### 值是照原样用的, 还是换算过的
+
+`1000`, `1,000`, `$1,000`, 用 `--read 1.234,56` 读的 `1.000,00`, 以及列名写着 `(K)` 时的 `1`, 读出来都是 1000. 换算本身没错, 但换算得多的列证据弱一些, 按列名里的单位或倍数换算的, 数字变化很大. 所以每个候选列都说明它能读的值里有多少是换算过的, 怎么换算的 (`converted`).
+
+**照原样** 指值去掉前后空白之前就已经是这个类型最朴素的写法: 普通数字 (`1200`, `-12.5`, `1e3`), ISO 日期 (`2026-10-05`, 也包括 Excel 日期单元格读出的 `2026-10-05 00:00:00`), ISO 日期时间 (`2026-10-05 14:30`, `T` 也行), `true` 或 `false`, 和标准值一字不差的枚举值, 前后没有空白的文本. 其他能读的值都算换算过. 每种换算由解析器在读的时候自己记下 (`ParseResult.conversions`), 不另外猜, 解析出的值不变. 说法是固定的:
+
+| 说法 | 例子 |
+| --- | --- |
+| `whitespace trimmed` | ` A1 ` |
+| `thousands separators removed` | `1,200` |
+| `currency removed` | `$12`, `12 USD` |
+| `percent sign read as /100` | `12.5%` |
+| `header % read as /100` | 列名写着 `%` 时的 `12.5` |
+| `decimal comma read` | 用 `--read 1.234,56` 读的 `12,5` |
+| `parentheses read as a minus` | `(500)` |
+| `unit kg removed` | 字段单位是 kg 时的 `12 kg` |
+| `unit lb converted to kg (x0.45359237)` | `10 lb` |
+| `scale K applied (x1000)` | 字段的单位里没有值为 1 的, 只有倍数时, `1.1 K` |
+| `header unit lb converted to kg (x0.45359237)`, `header scale K applied (x1000)` | 列名写着单位或倍数, 单元格里没写 |
+| `written as MM/DD/YYYY` | 按 `formats` 里的这个格式读的日期, 不是 ISO 写法 |
+| `Excel day number read as a date` | 用 `excel-serial` 读的 `46300` |
+| `time converted to the field's time zone` | 带时差的时间换到字段的时区后钟点变了 |
+| `word read as true or false` | `yes`, `Y`, `1`, `TRUE` |
+| `case or spacing changed` | 枚举值 `cash` 读成 `CASH` |
+| `synonym mapped` | 按 `value_map` 读的 `credit card` |
+| `keyword in a phrase mapped` | 按 `keyword_map` 读的 `paid by card` |
+
+列名写着字段自己的单位 (值为 1 的那个) 时, 数字不变, 不算换算. 一个值可以有几种换算, 都算上.
+
+Agent 看到的是一行字: 先是换算过的值占能读的值的比例 (全部是 `all`), 再是每种换算和值的个数, 例如 `"converted": "all: currency removed (6000)"`, `"40%: thousands separators removed (120)"`. 都照原样的列不写这一项. 它只是记录: 解析出的值, 解析率, 档和排序都不变. 在所有样例文件上逐字段比较过 (26 个文件, 277 个字段, 1496 个候选列的顺序和测量值, 每个字段读每一列的全部解析结果), 没有一处不同.
+
+提示词变长的量: `tool_rentals` 6 个文件和 `repair_requests` 7 个文件, 单个 Agent 的输入 (提示词里的上下文) 合计多 1.5% (每个文件 0% 到 3.6%), 全部 subagent 的输入合计多 0.9% (0% 到 2.3%); 系统提示词里多了这一项的说明, 每份多 286 字节. 金额列多, 每列都带 `$` 的文件多得最多.
+
+`mapping_context.json` 和 `evidence.json` 里也有这一项. 报告里每个映射了的字段写明选中的列怎么读的: "as written", 或者 "120 of 300 converted: thousands separators removed (120)"; 问题里的证据表也有一列. 给数据方的说明不变.
+
 ## 两种 Mapping Step
 
 | 模式 | 说明 |

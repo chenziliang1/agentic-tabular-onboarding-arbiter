@@ -32,7 +32,12 @@ from .agent import (
     run_mapping_agent,
 )
 from .arbiter import ArbiterConfig, run_arbiter
-from .candidates import MappingContext, RankingConfig, build_mapping_context
+from .candidates import (
+    MappingContext,
+    RankingConfig,
+    build_mapping_context,
+    read_column,
+)
 from .dossier import (
     Dossier,
     FieldReport,
@@ -346,6 +351,12 @@ def onboard(
     }
     result.how_to_write = {
         spec.field_name: spec_for_column(spec, raw_table, column).parser.in_words()
+        for spec in result.fields
+        if (mapping := plan.get_mapping(spec.field_name)) is not None
+        and (column := mapping.source_column) in raw_table.columns
+    }
+    result.value_readings = {
+        spec.field_name: read_column(spec, raw_table, column)
         for spec in result.fields
         if (mapping := plan.get_mapping(spec.field_name)) is not None
         and (column := mapping.source_column) in raw_table.columns

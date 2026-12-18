@@ -50,9 +50,9 @@ All {{ view.total_rows }} rows.
 {%- macro evidence_table(columns) -%}
 {% set rows = [] %}
 {% for c in columns %}
-{% set _ = rows.append([c.column | code, c.name_tier, c.parse_rate | pct, c.null_rate | pct, "" if c.distinct_rate is none else c.distinct_rate | pct, c.failed_examples | map("plain") | join(", ")]) %}
+{% set _ = rows.append([c.column | code, c.name_tier, c.parse_rate | pct, c.null_rate | pct, "" if c.distinct_rate is none else c.distinct_rate | pct, c.read_in_words() | plain, c.failed_examples | map("plain") | join(", ")]) %}
 {% endfor %}
-{{ table(["column", "name tier", "parses", "empty", "distinct", "values that failed"], rows) }}
+{{ table(["column", "name tier", "parses", "empty", "distinct", "values read", "values that failed"], rows) }}
 {%- endmacro -%}
 
 {%- set issue_titles = {
@@ -188,10 +188,15 @@ Noticed in the file; nothing was loaded.
 
 {% set rows = [] %}
 {% for m in result.plan.mappings %}
-{% set _ = rows.append([m.field_name, "(none)" if m.source_column is none else m.source_column | code, "decided" if m.confirmed else m.confidence | num, m.rationale | prose]) %}
+{% set read = result.value_readings.get(m.field_name) %}
+{% set _ = rows.append([m.field_name, "(none)" if m.source_column is none else m.source_column | code, "decided" if m.confirmed else m.confidence | num, "" if read is none else read.in_words() | plain, m.rationale | prose]) %}
 {% endfor %}
 {% if rows %}
-{{ table(["field", "source column", "confidence", "rationale"], rows) }}
+Values read: "as written" when every value that parses is a plain number, an
+ISO date, true or false, a standard value exactly, or text without spaces
+around it; otherwise how many had to be converted, and how.
+
+{{ table(["field", "source column", "confidence", "values read", "rationale"], rows) }}
 {% else %}
 No field was mapped.
 {% endif %}

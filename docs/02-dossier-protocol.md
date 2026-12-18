@@ -7,13 +7,13 @@ runs/<时间>-<源文件名>-<随机后缀>/
 ├── manifest.json                  代码写: 源文件名, sha256, 行数, 列, 字段
 ├── context/
 │   ├── schema.md                  代码写: 全部目标字段的声明
-│   └── mapping_context.json       代码写: 候选列与列画像
+│   └── mapping_context.json       代码写: 候选列与列画像, 每个候选列的值有多少要换算才能读
 ├── fields/
 │   └── <field_name>/              一个目标字段一个文件夹
 │       ├── notes/*.md             Agent 写: 用 write_note 工具边查边记的笔记
 │       ├── analysis.json          Agent 的结论 (结构化, 必有)
 │       ├── analysis.md            同一结论, 给人读
-│       ├── evidence.json          代码写: 相关列的实测证据和两两比较
+│       ├── evidence.json          代码写: 相关列的实测证据 (含换算, 见架构) 和两两比较
 │       ├── tool_calls.jsonl       代码写: 每次工具调用的参数和结果
 │       └── run.json               代码写: 轮数, token, 耗时, 错误
 ├── groups/                        只在设置了分组时才有

@@ -15,6 +15,8 @@ from onboarding_arbiter.api import (
     read_table,
 )
 from onboarding_arbiter.cli import LARGE_USE_CASES, USE_CASES, load_use_case
+from onboarding_arbiter.core.field_spec import iter_field_specs
+from onboarding_arbiter.core.notation import spec_for_column
 
 CASES = [
     (suite, case)
@@ -79,3 +81,43 @@ def test_the_same_data_from_excel(suite, case, tmp_path):
     assert results[1].status == results[0].status == case.expected_status
     if results[0].typed_df is not None:
         assert results[1].typed_df.equals(results[0].typed_df)
+    # A date cell is an ISO date with Excel's midnight: as written, as in the file.
+    assert results[1].value_readings == results[0].value_readings
+
+
+def _plainly(kind: str, text: str):
+    """A text read the plainest way of its type, as written."""
+    if kind == "int":
+        return int(text)
+    if kind == "float":
+        return float(text)
+    if kind == "bool":
+        return {"true": True, "false": False}[text]
+    if kind == "date":
+        return datetime.date.fromisoformat(text[:10])
+    if kind == "datetime":
+        return datetime.datetime.fromisoformat(text)
+    return text
+
+
+@pytest.mark.parametrize("suite, case", CASES, ids=[case.filename for _, case in CASES])
+def test_values_used_as_written_read_plainly(suite, case):
+    """
+    A value without conversions reads the plainest way of its type, and one
+    with conversions is not written as the Normalized Table writes it.
+    """
+    table = read_table(case.path)
+    for spec in iter_field_specs(suite.schema):
+        for column in table.columns:
+            parser = spec_for_column(spec, table, column).parser
+            for raw in set(table.df[column].to_list()):
+                result = parser.parse(raw)
+                if not result.ok or result.is_null:
+                    continue
+                if result.conversions:
+                    assert parser.to_canonical(result.value) != raw
+                    continue
+                plain = _plainly(parser.kind, raw)
+                if isinstance(plain, datetime.datetime) and plain.tzinfo is None:
+                    plain = plain.replace(tzinfo=result.value.tzinfo)
+                assert plain == result.value, (spec.field_name, column, raw)

@@ -24,6 +24,7 @@ from onboarding_arbiter.core.dossier import (
     written_by,
 )
 from onboarding_arbiter.core.mapping_plan import AgentRun
+from onboarding_arbiter.core.parsers import DateParser
 from tests.fixtures import (
     make_fields,
     order_date_spec,
@@ -254,6 +255,33 @@ def test_measure_evidence(raw_table):
     # Without a report, code's own shortlist is measured.
     evidence = measure_evidence(spec, raw_table, context, None, RankingConfig())
     assert [c.column for c in evidence.columns] == ["Date 1", "Date 2"]
+
+
+def test_files_say_how_values_were_read(tmp_path):
+    """Converted values are named in the files; values used as written are not."""
+    table = write_table(
+        tmp_path, "ID\tDate 1\tDate 2\nA1\t2026-10-01\t10/01/2026\n", name="a.tsv"
+    )
+    fields = make_fields(
+        order_id_spec(),
+        order_date_spec(parser=DateParser(formats=("%Y-%m-%d", "%m/%d/%Y"))),
+    )
+    context = build_mapping_context(fields, table)
+    dossier = Dossier.create(tmp_path / "runs", fields, table, context)
+    saved = json.loads((dossier.root / "context/mapping_context.json").read_text())
+    dates = {f["field_name"]: f for f in saved["fields"]}["order_date"]
+    converted = {c["column"]: c.get("converted") for c in dates["candidates"]}
+    assert converted == {"Date 1": None, "Date 2": "all: written as MM/DD/YYYY (1)"}
+    writer = dossier.open_field("order_date")
+    spec = fields.order_date.value
+    evidence = measure_evidence(spec, table, context, None, RankingConfig())
+    finish_with = FieldAnalysis(field_name="order_date", status="ok", report=report())
+    writer.finish([(finish_with, evidence)], [], AgentRun(name="x"))
+    written = json.loads((writer.folder / "evidence.json").read_text())
+    assert [c.get("converted") for c in written["columns"]] == [
+        None,
+        "all: written as MM/DD/YYYY (1)",
+    ]
 
 
 @pytest.mark.parametrize("blank", ["", "  ", "\n"])

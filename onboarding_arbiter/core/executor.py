@@ -15,7 +15,7 @@ from pathlib import Path
 import polars as pl
 from pydantic import BaseModel, ConfigDict, Field
 
-from .candidates import MappingContext
+from .candidates import ColumnReading, MappingContext
 from .field_spec import FieldSpec, Policy, iter_field_specs
 from .mapping_plan import AgentRun, FieldRuling, MappingPlan
 from .notation import spec_for_column
@@ -88,6 +88,7 @@ class OnboardingResult(BaseModel):
     original_headers: dict[str, str] = Field(default_factory=dict)  #: The header in the file of each column that was given another name, set by onboard.
     number_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file with number cells only, set by onboard.
     how_to_write: dict[str, str] = Field(default_factory=dict)  #: By field, how to write its values in the column it comes from, which may name a unit in its header; set by onboard.
+    value_readings: dict[str, ColumnReading] = Field(default_factory=dict)  #: By field with a column, how the values of the column were read: as written, or converted and how; set by onboard.
     plan: MappingPlan = Field()  #: The validated plan, with evidence on its issues.
     proposed_plan: MappingPlan | None = Field(default=None)  #: The plan as the last agent answered it, before the gate and plan validation; set by onboard.
     mapped_df: pl.DataFrame | None = Field(default=None)  #: Accepted rows, target fields, raw strings.

@@ -21,7 +21,13 @@ import re
 import typing as T
 
 from .field_spec import FieldSpec
-from .parsers import DateParser, DatetimeParser, ExcelDateSystem, FloatParser
+from .parsers import (
+    DateParser,
+    DatetimeParser,
+    ExcelDateSystem,
+    FloatParser,
+    format_in_words,
+)
 
 if T.TYPE_CHECKING:
     from .mapping_plan import MappingPlan
@@ -44,19 +50,6 @@ _PARTS = {
     "ss": "%S",
 }
 _PART_PATTERN = re.compile("|".join(sorted(_PARTS, key=len, reverse=True)))
-_WORDS = {
-    "%Y": "YYYY",
-    "%y": "YY",
-    "%B": "MMMM",
-    "%b": "MMM",
-    "%m": "MM",
-    "%d": "DD",
-    "%H": "hh",
-    "%I": "hh",
-    "%p": "AM",
-    "%M": "mm",
-    "%S": "ss",
-}
 #: A date and time on which every part differs from the others.
 _PROBE = datetime.datetime(2026, 10, 25, 13, 45, 30)
 #: Settings that a reading may change.
@@ -75,13 +68,6 @@ _EXCEL_SYSTEMS = {text: system for system, text in _EXCEL_READINGS.items()} | {
 }
 #: Words for the half of the day, after a 12-hour clock.
 _HALF_DAY = re.compile(r"(?:AM|PM|am|pm)(?:/(?:AM|PM|am|pm))?\b")
-
-
-def format_in_words(fmt: str) -> str:
-    """``%d/%m/%Y`` as people write it: ``DD/MM/YYYY``."""
-    return re.sub(r"%[A-Za-z]", lambda m: _WORDS.get(m[0], m[0]), fmt).replace(
-        "%%", "%"
-    )
 
 
 def _format_of(text: str) -> str:

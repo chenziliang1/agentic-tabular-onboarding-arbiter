@@ -29,6 +29,7 @@ from .core.candidates import (
     CandidateEvidence,
     ColumnComparison,
     ColumnProfile,
+    ColumnReading,
     ComparisonExample,
     FieldContext,
     LengthStats,
@@ -38,6 +39,7 @@ from .core.candidates import (
     build_mapping_context,
     compare_columns,
     compute_evidence,
+    read_column,
 )
 from .core.confirmation import (
     SavedPlan,
@@ -163,6 +165,7 @@ __all__ = [
     "ColumnComparison",
     "ColumnMapping",
     "ColumnProfile",
+    "ColumnReading",
     "ComparisonExample",
     "DEFAULT_NULL_TOKENS",
     "DEFAULT_SYSTEM_PROMPT_TEMPLATE",
@@ -238,6 +241,7 @@ __all__ = [
     "iter_field_specs",
     "make_report_paths",
     "onboard",
+    "read_column",
     "read_table",
     "render_report",
     "render_template",

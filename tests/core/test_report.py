@@ -160,6 +160,33 @@ class TestRenderReport:
         assert lines[-1] == "</details>"
         assert "\n\n\n" not in text
 
+    def test_how_the_values_were_read(self, tmp_path):
+        text_in = (
+            "ID\tOrder Date\tQty\tMemo\n"
+            "A1\t2026-10-01\t1,200\tx\n"
+            "A2\t2026-10-02\t7\t y\n"
+        )
+        path = write_file(tmp_path, text_in, "sales.tsv")
+        result = onboard(FIELDS, path, mapping_step=fixed_plan_step(PLAN))
+        readings = result.value_readings
+        assert readings["quantity"].conversions == {"thousands separators removed": 1}
+        assert readings["order_date"].converted == 0
+        assert "note" in readings
+        lines = lines_of(render_report(result))
+        rows = [
+            line
+            for line in lines
+            if line.startswith(("| quantity | `", "| order_date | `"))
+        ]
+        assert rows == [
+            "| order_date | `Order Date` | 0.95 | as written | test |",
+            "| quantity | `Qty` | 0.95 | 1 of 2 converted: thousands separators removed (1) | test |",
+        ]
+        assert (
+            "| note | `Memo` | 0.95 | 1 of 2 converted: whitespace trimmed (1) | test |"
+            in lines
+        )
+
     def test_partial(self, tmp_path):
         text = report_of(tmp_path, DIRTY, fixed_plan_step(PLAN))
         lines = lines_of(text)
@@ -207,7 +234,7 @@ class TestRenderReport:
         assert headings(text)[0] == "## What needs your decision"
         assert "### 1. `order_date`: which column holds it?" in lines
         assert "**The columns in question**" in lines
-        assert "| `Date 1` | 2 | 100% | 0% |  |  |" in lines
+        assert "| `Date 1` | 2 | 100% | 0% |  | as written |  |" in lines
         assert (
             "- `Date 1` is earlier than `Date 2` in 1 rows, the same in 0, and later in 1."
             in lines

@@ -751,3 +751,172 @@ class TestExcelDayNumbers:
         assert adapter.validate_json(adapter.dump_json(self.STAMP)) == self.STAMP
         with pytest.raises(ValidationError):
             DateParser(formats=("%m/%d/%Y",), excel_serial="1901")
+
+
+MONEY = FloatParser(
+    currency_symbols=("$", "USD"), allow_parentheses=True, allow_percent=True
+)
+WEIGHT = FloatParser(units={"kg": 1, "t": 1000, "lb": 0.45359237})
+THOUSANDS_OF = FloatParser(units={"K": 1000, "M": 1000000})
+BOOKED = DateParser(formats=("%Y-%m-%d", "%m/%d/%Y"), excel_serial="1900")
+STAMPED = DatetimeParser(
+    formats=("%d/%m/%Y %H:%M", "%Y-%m-%dT%H:%M:%S%z"), timezone="Europe/London"
+)
+
+
+class TestConversions:
+    """Every parser says how it had to convert a text, in fixed words."""
+
+    @pytest.mark.parametrize(
+        "parser, raw, value",
+        [
+            (StrParser(), "A1", "A1"),
+            (IntParser(), "1200", 1200),
+            (IntParser(), "-7", -7),
+            (MONEY, "1000", 1000.0),
+            (MONEY, "-12.50", -12.5),
+            (MONEY, "1e3", 1000.0),
+            (FloatParser(decimal_comma=True), "1000", 1000.0),
+            (WEIGHT, "12.5", 12.5),
+            (BoolParser(), "true", True),
+            (BoolParser(), "false", False),
+            (BOOKED, "2026-10-05", datetime.date(2026, 10, 5)),
+            (BOOKED, "2026-10-05 00:00:00", datetime.date(2026, 10, 5)),
+            (STATUS_PARSER, "RETURNED", "RETURNED"),
+        ],
+    )
+    def test_used_as_written(self, parser, raw, value):
+        result = parser.parse(raw)
+        assert_ok(result, value)
+        assert result.conversions == ()
+
+    @pytest.mark.parametrize(
+        "parser, raw, value, conversions",
+        [
+            (StrParser(), " A1\n", "A1", ("whitespace trimmed",)),
+            (IntParser(), "1,200", 1200, ("thousands separators removed",)),
+            (
+                MONEY,
+                " $1,234.50",
+                1234.5,
+                (
+                    "whitespace trimmed",
+                    "currency removed",
+                    "thousands separators removed",
+                ),
+            ),
+            (MONEY, "12 USD", 12.0, ("currency removed",)),
+            (MONEY, "12.5%", 0.125, ("percent sign read as /100",)),
+            (MONEY, "(500)", -500.0, ("parentheses read as a minus",)),
+            (
+                MONEY,
+                "($500)",
+                -500.0,
+                ("currency removed", "parentheses read as a minus"),
+            ),
+            (
+                FloatParser(decimal_comma=True),
+                "1.234,56",
+                1234.56,
+                ("decimal comma read", "thousands separators removed"),
+            ),
+            (FloatParser(decimal_comma=True), "12,5", 12.5, ("decimal comma read",)),
+            (
+                FloatParser(decimal_comma=True),
+                "1.000",
+                1000.0,
+                ("thousands separators removed",),
+            ),
+            (WEIGHT, "12 kg", 12.0, ("unit kg removed",)),
+            (WEIGHT, "2 t", 2000.0, ("unit t converted to kg (x1000)",)),
+            (
+                WEIGHT,
+                "10 lb",
+                4.5359237,
+                ("unit lb converted to kg (x0.45359237)",),
+            ),
+            (THOUSANDS_OF, "1.1 K", 1100.0, ("scale K applied (x1000)",)),
+            (THOUSANDS_OF, "2 M", 2000000.0, ("scale M applied (x1000000)",)),
+            (BoolParser(), "yes", True, ("word read as true or false",)),
+            (BoolParser(), "TRUE", True, ("word read as true or false",)),
+            (BoolParser(), "0", False, ("word read as true or false",)),
+            (
+                BOOKED,
+                "10/05/2026",
+                datetime.date(2026, 10, 5),
+                ("written as MM/DD/YYYY",),
+            ),
+            (
+                BOOKED,
+                "46300",
+                datetime.date(2026, 10, 5),
+                ("Excel day number read as a date",),
+            ),
+            (STATUS_PARSER, "returned", "RETURNED", ("case or spacing changed",)),
+            (
+                STATUS_PARSER,
+                "  Returned ",
+                "RETURNED",
+                ("whitespace trimmed", "case or spacing changed"),
+            ),
+            (STATUS_PARSER, "done", "COMPLETED", ("synonym mapped",)),
+            (
+                STATUS_PARSER,
+                "item was shipped",
+                "COMPLETED",
+                ("keyword in a phrase mapped",),
+            ),
+        ],
+    )
+    def test_converted(self, parser, raw, value, conversions):
+        result = parser.parse(raw)
+        assert_ok(result, value)
+        assert result.conversions == conversions
+
+    def test_a_unit_named_by_the_header(self):
+        pounds = WEIGHT.model_copy(update={"default_unit": "lb"})
+        assert pounds.parse("10").conversions == (
+            "header unit lb converted to kg (x0.45359237)",
+        )
+        # A unit in the cell is its own.
+        assert pounds.parse("10 kg").conversions == ("unit kg removed",)
+        # The field's own unit changes nothing.
+        kilos = WEIGHT.model_copy(update={"default_unit": "kg"})
+        assert kilos.parse("10").conversions == ()
+
+    def test_a_scale_named_by_the_header(self):
+        thousands = THOUSANDS_OF.model_copy(update={"default_unit": "K"})
+        assert_ok(thousands.parse("1.5"), 1500.0)
+        assert thousands.parse("1.5").conversions == ("header scale K applied (x1000)",)
+
+    def test_percent_named_by_the_header(self):
+        shares = MONEY.model_copy(update={"default_unit": "%"})
+        assert shares.parse("12.5").conversions == ("header % read as /100",)
+        assert shares.parse("12.5%").conversions == ("percent sign read as /100",)
+
+    def test_datetimes(self):
+        london = zoneinfo.ZoneInfo("Europe/London")
+        result = STAMPED.parse("2026-10-05 14:30")
+        assert_ok(result, datetime.datetime(2026, 10, 5, 14, 30, tzinfo=london))
+        assert result.conversions == ()
+        assert STAMPED.parse("05/10/2026 14:30").conversions == (
+            "written as DD/MM/YYYY hh:mm",
+        )
+        moved = STAMPED.parse("2026-10-05T14:30:00+02:00")
+        assert moved.value.hour == 13
+        assert "time converted to the field's time zone" in moved.conversions
+        # The same time in the zone of the field is not moved.
+        same = STAMPED.parse("2026-10-05T14:30:00+01:00")
+        assert "time converted to the field's time zone" not in same.conversions
+
+    def test_nulls_and_failures_have_none(self):
+        assert IntParser().parse(" N/A ").conversions == ()
+        assert IntParser().parse("1,2").conversions == ()
+        assert MONEY.parse("$abc").ok is False
+
+    def test_each_kind_once(self):
+        # The currency on both sides of the parentheses is one kind.
+        assert MONEY.parse("$($500)").conversions == (
+            "currency removed",
+            "parentheses read as a minus",
+        )

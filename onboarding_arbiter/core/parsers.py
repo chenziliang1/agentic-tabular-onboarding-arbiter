@@ -47,6 +47,86 @@ _FLOAT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$")
 #: Turns 1.234,56 into 1,234.56.
 _SWAP_MARKS = str.maketrans(".,", ",.")
 
+# How a parser converted a text to read it, in fixed words; a value read with
+# none of them was used as written. See ParseResult.conversions.
+#: Spaces or line breaks around the value.
+TRIMMED = "whitespace trimmed"
+#: 1,200 read as 1200.
+THOUSANDS = "thousands separators removed"
+#: A currency symbol or code: $12 or 12 USD read as 12.
+CURRENCY = "currency removed"
+#: 12.5% read as 0.125.
+PERCENT_SIGN = "percent sign read as /100"
+#: 12.5 read as 0.125 under a header that says "%".
+HEADER_PERCENT = "header % read as /100"
+#: 12,5 read as 12.5, after a reading such as 1.234,56.
+DECIMAL_COMMA = "decimal comma read"
+#: (500) read as -500.
+PARENTHESES = "parentheses read as a minus"
+#: 46300 read as 2026-10-05, after the reading excel-serial.
+EXCEL_DAY = "Excel day number read as a date"
+#: yes, Y, 1 or TRUE read as true; no, N, 0 or FALSE as false.
+BOOLEAN_WORD = "word read as true or false"
+#: cash read as the standard value CASH.
+ENUM_CASE = "case or spacing changed"
+#: credit card read as CARD, by the value map.
+ENUM_SYNONYM = "synonym mapped"
+#: paid by card read as CARD, by a keyword.
+ENUM_KEYWORD = "keyword in a phrase mapped"
+#: 14:30+02:00 read as 13:30 in a field kept in Europe/London.
+TIMEZONE = "time converted to the field's time zone"
+
+_WORDS = {
+    "%Y": "YYYY",
+    "%y": "YY",
+    "%B": "MMMM",
+    "%b": "MMM",
+    "%m": "MM",
+    "%d": "DD",
+    "%H": "hh",
+    "%I": "hh",
+    "%p": "AM",
+    "%M": "mm",
+    "%S": "ss",
+}
+
+
+def format_in_words(fmt: str) -> str:
+    """``%d/%m/%Y`` as people write it: ``DD/MM/YYYY``."""
+    return re.sub(r"%[A-Za-z]", lambda m: _WORDS.get(m[0], m[0]), fmt).replace(
+        "%%", "%"
+    )
+
+
+def written_as(fmt: str) -> str:
+    """The conversion of a date read with a format: ``written as DD/MM/YYYY``."""
+    return f"written as {format_in_words(fmt)}"
+
+
+def _times(worth: float) -> str:
+    return f"x{worth:.10g}"
+
+
+def unit_conversion(
+    units: T.Mapping[str, float], unit: str, *, from_header: bool
+) -> str | None:
+    """
+    The conversion of a number read in one of a field's units: from the cell,
+    such as ``unit lb converted to kg (x0.45359237)``, or from the header, as
+    ``header unit lb converted to kg (x0.45359237)``. A unit worth 1 changes
+    nothing when the header names it, and in a cell it is removed. Without
+    a unit worth 1, the units are scales: ``header scale K applied (x1000)``.
+    None when nothing changed.
+    """
+    worth = units[unit]
+    where = "header " if from_header else ""
+    if worth == 1:
+        return None if from_header else f"unit {unit} removed"
+    own = next((name for name, value in units.items() if value == 1), None)
+    if own is None:
+        return f"{where}scale {unit} applied ({_times(worth)})"
+    return f"{where}unit {unit} converted to {own} ({_times(worth)})"
+
 
 def _normalize_text(text: str) -> str:
     """
@@ -179,14 +259,15 @@ class ParseResult(BaseModel):
     value: T.Any = Field(default=None)  #: The typed value; None when null or failed.
     is_null: bool = Field(default=False)  #: True when the raw cell is recognized as empty.
     error: str | None = Field(default=None)  #: Why parsing failed, for the agent and humans.
+    conversions: tuple[str, ...] = Field(default=())  #: How the text had to be converted to read the value, such as THOUSANDS; empty when it was used as written: a plain number, an ISO date, true or false, a standard value exactly, text without spaces around it.
     # fmt: on
 
     @classmethod
-    def success(cls, value: T.Any) -> ParseResult:
+    def success(cls, value: T.Any, conversions: T.Iterable[str] = ()) -> ParseResult:
         """
-        A successfully parsed value.
+        A successfully parsed value, and how its text was converted.
         """
-        return cls(ok=True, value=value)
+        return cls(ok=True, value=value, conversions=tuple(dict.fromkeys(conversions)))
 
     @classmethod
     def null(cls) -> ParseResult:
@@ -231,7 +312,10 @@ class BaseParser(BaseModel):
         null_tokens = {token.strip().lower() for token in self.null_tokens}
         if text.lower() in null_tokens:
             return ParseResult.null()
-        return self._parse_text(text)
+        result = self._parse_text(text)
+        if result.ok and text != raw:
+            result = ParseResult.success(result.value, (TRIMMED, *result.conversions))
+        return result
 
     def _parse_text(self, text: str) -> ParseResult:
         raise NotImplementedError
@@ -327,16 +411,18 @@ class IntParser(BaseParser):
 
     def _parse_text(self, text: str) -> ParseResult:
         digits = None
+        conversions = []
         if _INT_PLAIN_PATTERN.match(text):
             digits = text
         elif self.allow_thousands_sep and _INT_THOUSANDS_PATTERN.match(text):
             digits = text.replace(",", "")
+            conversions.append(THOUSANDS)
         if digits is None:
             return ParseResult.failure(f"{text!r} is not a whole number")
         # Compare lengths first: int() itself refuses absurdly long strings.
         if len(digits) > MAX_INT_DIGITS or not INT64_MIN <= int(digits) <= INT64_MAX:
             return ParseResult.failure(f"{text!r} is too large for a 64-bit integer")
-        return ParseResult.success(int(digits))
+        return ParseResult.success(int(digits), conversions)
 
     def describe(self) -> str:
         """
@@ -400,66 +486,90 @@ class FloatParser(BaseParser):
             raise ValueError(f"{self.default_unit!r} is not one of the units")
         return self
 
-    def _split_unit(self, body: str) -> tuple[str, float | None]:
+    def _find_unit(self, body: str) -> tuple[str, str | None]:
         """
-        The number before a unit, and the unit's worth; None without a unit.
+        The number before a unit, and the unit; None without a unit.
         """
         match = re.fullmatch(r"(.*[\d.,])\s*([^\d.,\s].*)", body)
         if match is None:
             return body, None
-        for unit, worth in self.units.items():
+        for unit in self.units:
             if unit.strip().lower() == match[2].lower():
-                return match[1], worth
+                return match[1], unit
         return body, None
 
-    def _strip_currency(self, text: str) -> str:
+    def _split_unit(self, body: str) -> tuple[str, float | None]:
+        """
+        The number before a unit, and the unit's worth; None without a unit.
+        """
+        number, unit = self._find_unit(body)
+        return number, None if unit is None else self.units[unit]
+
+    def _strip_currency(self, text: str) -> tuple[str, bool]:
+        """
+        The text without a currency symbol, and whether it had one.
+        """
         sign = ""
         if text[:1] in ("+", "-"):
             sign = text[:1]
             text = text[1:].strip()
         lower = text.lower()
+        stripped = False
         for symbol in sorted(self.currency_symbols, key=len, reverse=True):
             symbol_lower = symbol.lower()
             if lower.startswith(symbol_lower):
                 rest = text[len(symbol) :].strip()
                 if symbol[-1:].isalpha() and rest.startswith("."):
                     break  # Rs.500 is not half a rupee: the point ends the symbol
-                text = rest
+                text, stripped = rest, True
                 break
             if lower.endswith(symbol_lower):
-                text = text[: len(text) - len(symbol)].strip()
+                text, stripped = text[: len(text) - len(symbol)].strip(), True
                 break
-        return sign + text
+        return sign + text, stripped
 
     def _parse_text(self, text: str) -> ParseResult:
-        body = self._strip_currency(text)
+        body, stripped = self._strip_currency(text)
+        conversions = [CURRENCY] if stripped else []
         negative = False
         if self.allow_parentheses:
             # The currency may stand on either side: $(500) and ($500).
             inside = re.fullmatch(r"\((.*)\)", body)
             if inside is not None:
-                body = self._strip_currency(inside[1].strip())
+                body, stripped = self._strip_currency(inside[1].strip())
                 if body.startswith(("+", "-")):
                     return ParseResult.failure(f"{text!r} has two signs")
                 negative = True
+                conversions += [CURRENCY] * stripped + [PARENTHESES]
         scale = 1.0
         worth = None
         if self.allow_percent and (
             body.endswith(PERCENT)
             or (self.default_unit == PERCENT and self._split_unit(body)[1] is None)
         ):
+            conversions.append(
+                PERCENT_SIGN if body.endswith(PERCENT) else HEADER_PERCENT
+            )
             body = body.removesuffix(PERCENT).strip()
             scale = 0.01
         elif self.units:
-            body, worth = self._split_unit(body)
-            if worth is None and self.default_unit is not None:
-                worth = self.units[self.default_unit]
+            body, unit = self._find_unit(body)
+            from_header = unit is None and self.default_unit is not None
+            if from_header:
+                unit = self.default_unit
+            if unit is not None:
+                worth = self.units[unit]
+                change = unit_conversion(self.units, unit, from_header=from_header)
+                conversions += [change] if change else []
         if self.decimal_comma:
+            # Only a decimal comma leaves a number that reads.
+            conversions += [DECIMAL_COMMA] if "," in body else []
             body = body.translate(_SWAP_MARKS)
         if not _FLOAT_PLAIN_PATTERN.match(body):
             if not (self.allow_thousands_sep and _FLOAT_THOUSANDS_PATTERN.match(body)):
                 return ParseResult.failure(f"{text!r} is not a number")
             body = body.replace(",", "")
+            conversions.append(THOUSANDS)
         if worth is None:
             value = float(body) * scale
         else:
@@ -468,7 +578,7 @@ class FloatParser(BaseParser):
                 value = float(Decimal(body) * Decimal(str(worth)))
             except ArithmeticError:
                 return ParseResult.failure(f"{text!r} is too large")
-        return ParseResult.success(-value if negative and value else value)
+        return ParseResult.success(-value if negative and value else value, conversions)
 
     def describe(self) -> str:
         """
@@ -554,10 +664,11 @@ class BoolParser(BaseParser):
 
     def _parse_text(self, text: str) -> ParseResult:
         lower = text.lower()
+        conversions = () if text in ("true", "false") else (BOOLEAN_WORD,)
         if lower in {token.lower() for token in self.true_tokens}:
-            return ParseResult.success(True)
+            return ParseResult.success(True, conversions)
         if lower in {token.lower() for token in self.false_tokens}:
-            return ParseResult.success(False)
+            return ParseResult.success(False, conversions)
         return ParseResult.failure(f"{text!r} is not a recognized boolean")
 
     def describe(self) -> str:
@@ -665,7 +776,9 @@ class DateParser(_DatedParser):
                 parsed = datetime.datetime.strptime(text, fmt)
             except ValueError:
                 continue
-            return self._dated(text, parsed.date())
+            iso = _ISO_DATE_PATTERN.fullmatch(text)
+            as_written = iso is not None and iso[1] == parsed.date().isoformat()
+            return self._dated(text, parsed.date(), () if as_written else (fmt,))
         iso = _ISO_DATE_PATTERN.fullmatch(text)
         if iso is not None and _reads_iso(self.formats):
             try:
@@ -680,17 +793,29 @@ class DateParser(_DatedParser):
                 return ParseResult.failure(
                     f"{text!r} is an Excel day number with a time of day, but the field is a date"
                 )
-            return self._dated(text, moment.date())
+            return self._dated(text, moment.date(), excel=True)
         formats = ", ".join(self.formats)
         return ParseResult.failure(
             f"{text!r} matches none of the date formats: {formats}"
         )
 
-    def _dated(self, text: str, value: datetime.date) -> ParseResult:
+    def _dated(
+        self,
+        text: str,
+        value: datetime.date,
+        formats: tuple[str, ...] = (),
+        *,
+        excel: bool = False,
+    ) -> ParseResult:
+        """
+        The date, unless it is out of range. It was read with the format, if
+        it was not written as an ISO date, or from an Excel day number.
+        """
         error = self._in_range(text, value)
-        return (
-            ParseResult.success(value) if error is None else ParseResult.failure(error)
-        )
+        if error is not None:
+            return ParseResult.failure(error)
+        conversions = [written_as(fmt) for fmt in formats]
+        return ParseResult.success(value, conversions + [EXCEL_DAY] * excel)
 
     def describe(self) -> str:
         """
@@ -758,7 +883,8 @@ class DatetimeParser(_DatedParser):
                 parsed = datetime.datetime.strptime(text, fmt)
             except ValueError:
                 continue
-            return self._apply_timezone(text, parsed)
+            how = () if self._is_iso(text, parsed) else (written_as(fmt),)
+            return self._apply_timezone(text, parsed, how)
         if _ISO_DATETIME_PATTERN.fullmatch(text) and _reads_iso(self.formats):
             try:
                 parsed = datetime.datetime.fromisoformat(text)
@@ -769,18 +895,35 @@ class DatetimeParser(_DatedParser):
         if isinstance(moment, str):
             return ParseResult.failure(moment)
         if moment is not None:
-            return self._apply_timezone(text, moment)
+            return self._apply_timezone(text, moment, (EXCEL_DAY,))
         formats = ", ".join(self.formats)
         return ParseResult.failure(
             f"{text!r} matches none of the datetime formats: {formats}"
         )
 
-    def _apply_timezone(self, text: str, parsed: datetime.datetime) -> ParseResult:
+    @staticmethod
+    def _is_iso(text: str, parsed: datetime.datetime) -> bool:
+        """Whether the text is the moment written as ISO: 2026-10-05 14:30."""
+        if _ISO_DATETIME_PATTERN.fullmatch(text) is None:
+            return False
+        try:
+            return datetime.datetime.fromisoformat(text) == parsed
+        except ValueError:
+            return False
+
+    def _apply_timezone(
+        self, text: str, parsed: datetime.datetime, conversions: tuple[str, ...] = ()
+    ) -> ParseResult:
         result = self._in_timezone(text, parsed)
         if not result.ok:
             return result
         error = self._in_range(text, result.value.date())
-        return result if error is None else ParseResult.failure(error)
+        if error is not None:
+            return ParseResult.failure(error)
+        moved = parsed.tzinfo is not None and (
+            result.value.replace(tzinfo=None) != parsed.replace(tzinfo=None)
+        )
+        return ParseResult.success(result.value, (*conversions, *[TIMEZONE] * moved))
 
     def _in_timezone(self, text: str, parsed: datetime.datetime) -> ParseResult:
         if self.timezone is None:
@@ -882,19 +1025,26 @@ class EnumParser(BaseParser):
                 matched.add(standard)
         return matched
 
+    def _mapped(self, text: str, standard: str, how: str) -> ParseResult:
+        if standard == text:
+            return ParseResult.success(standard)
+        if _normalize_text(standard) == _normalize_text(text):
+            return ParseResult.success(standard, (ENUM_CASE,))
+        return ParseResult.success(standard, (how,))
+
     def _parse_text(self, text: str) -> ParseResult:
         normalized = _normalize_text(text)
         value_map = {
             _normalize_text(key): standard for key, standard in self.value_map.items()
         }
         if normalized in value_map:
-            return ParseResult.success(value_map[normalized])
+            return self._mapped(text, value_map[normalized], ENUM_SYNONYM)
         for standard in self.values:
             if normalized == _normalize_text(standard):
-                return ParseResult.success(standard)
+                return self._mapped(text, standard, ENUM_CASE)
         matched = self._match_keywords(text)
         if len(matched) == 1:
-            return ParseResult.success(matched.pop())
+            return self._mapped(text, matched.pop(), ENUM_KEYWORD)
         accepted = ", ".join(self.values)
         if not matched:
             return ParseResult.failure(

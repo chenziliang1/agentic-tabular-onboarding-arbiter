@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field
 
 from .field_spec import FieldSpec, compact_name, iter_field_specs, tokenize_name
 from .notation import spec_for_column
-from .parsers import DEFAULT_NULL_TOKENS, contains_token_run
+from .parsers import DEFAULT_NULL_TOKENS, ParseResult, contains_token_run
 from .read_table import MAX_SHOWN_CHARS, ROW_NO_COLUMN, RawTable, clip_value
 
 #: Number of failed raw values kept as examples in the evidence.
@@ -100,6 +100,101 @@ class ParsedExample(BaseModel):
     # fmt: on
 
 
+def _is_empty(value: T.Any) -> bool:
+    return not value
+
+
+def _ways_in_words(conversions: T.Mapping[str, int]) -> str:
+    return ", ".join(f"{kind} ({n})" for kind, n in conversions.items())
+
+
+class _Conversions:
+    """
+    Counts how the values of a column were read, value by value.
+    """
+
+    def __init__(self) -> None:
+        self.parsed = 0
+        self.converted = 0
+        self.kinds: Counter[str] = Counter()
+
+    def add(self, result: ParseResult, count: int = 1) -> None:
+        """One value that parsed, which the column has ``count`` times."""
+        self.parsed += count
+        if result.conversions:
+            self.converted += count
+            for kind in result.conversions:
+                self.kinds[kind] += count
+
+    @property
+    def rate(self) -> float:
+        """Share of the values that parsed which were converted."""
+        return self.converted / self.parsed if self.parsed else 0.0
+
+    def by_kind(self) -> dict[str, int]:
+        """Values per kind of conversion, the most frequent first."""
+        return dict(sorted(self.kinds.items(), key=lambda item: (-item[1], item[0])))
+
+    def in_words(self) -> str:
+        """
+        The share of the values converted, then each kind with its number of
+        values: ``all: currency removed (6000)``, ``40%: thousands separators
+        removed (120)``. Empty when none was.
+        """
+        if not self.converted:
+            return ""
+        share = "all" if self.converted == self.parsed else f"{self.rate:.0%}"
+        share = {"0%": "<1%", "100%": ">99%"}.get(share, share)
+        return f"{share}: {_ways_in_words(self.by_kind())}"
+
+
+class ColumnReading(BaseModel):
+    """
+    How the values of one source column were read for one field.
+    """
+
+    # fmt: off
+    column: str = Field()  #: The source column.
+    parsed: int = Field()  #: Non-empty values that parsed.
+    converted: int = Field()  #: Of them, those whose text had to be converted to read them.
+    conversions: dict[str, int] = Field(default_factory=dict)  #: Values per kind of conversion, the most frequent first; one value may have several.
+    # fmt: on
+
+    def in_words(self) -> str:
+        """
+        For people: ``as written``, or how many values were converted and how,
+        such as ``120 of 300 converted: thousands separators removed (120)``.
+        Empty when no value parsed.
+        """
+        if not self.parsed:
+            return ""
+        if not self.converted:
+            return "as written"
+        share = f"{self.converted} of {self.parsed}"
+        if self.converted == self.parsed:
+            share = f"all {self.parsed}"
+        return f"{share} converted: {_ways_in_words(self.conversions)}"
+
+
+def read_column(spec: FieldSpec, raw_table: RawTable, column: str) -> ColumnReading:
+    """
+    Read every value of a source column with the field's parser, as the column
+    is read for it, and count how they had to be converted.
+    """
+    parser = spec_for_column(spec, raw_table, column).parser
+    tally = _Conversions()
+    for raw, count in Counter(raw_table.df[column].to_list()).items():
+        result = parser.parse(raw)
+        if result.ok and not result.is_null:
+            tally.add(result, count)
+    return ColumnReading(
+        column=column,
+        parsed=tally.parsed,
+        converted=tally.converted,
+        conversions=tally.by_kind(),
+    )
+
+
 class CandidateEvidence(BaseModel):
     """
     Evidence, computed by code, that one source column holds one target field.
@@ -117,9 +212,22 @@ class CandidateEvidence(BaseModel):
     largest: str | None = Field(default=None, description="Largest value after parsing. Only set for numbers and dates; null otherwise.")
     parsed_examples: list[ParsedExample] = Field(default_factory=list, description="Up to five distinct values spread over the file that the field's parser accepted, and what it read. Empty for text, which is kept as it is.")
     failed_examples: list[str] = Field(default_factory=list, description="Up to five distinct raw values the field's parser rejected.")
+    converted: str = Field(default="", exclude_if=_is_empty, description="Values that parse only after converting: their share, then each way with its count, such as \"40%: thousands separators removed (120)\". Left out when every value is used as written. Much converting is weaker evidence; a header unit or scale changes the numbers a lot.")
     looks_typical: bool = Field(default=True, exclude=True)  #: Whether the values are written as this kind of field usually is. Only ranks columns whose names say nothing; agents are not shown it.
     shape_rate: float = Field(default=0.0, exclude=True)  #: How much the values are written like the field's examples, 0 to 1. Only for short text; only ranks columns whose names say nothing; agents are not shown it.
     # fmt: on
+
+    def read_in_words(self) -> str:
+        """
+        For people: ``as written``, or :attr:`converted`; empty when no value
+        parses.
+        """
+        if not self.parse_rate:
+            return ""
+        if not self.converted:
+            return "as written"
+        share, _, ways = self.converted.partition(": ")
+        return f"{share} converted: {ways}"
 
 
 class Candidate(CandidateEvidence):
@@ -416,6 +524,7 @@ def compute_evidence(
     failed: list[str] = []
     lengths: Counter[int] = Counter()
     texts: Counter[str] = Counter()
+    tally = _Conversions()
     # Values repeat a lot, so parse each one once.
     for raw, count in Counter(values).items():
         result = spec.parser.parse(raw)
@@ -429,6 +538,7 @@ def compute_evidence(
         if result.ok:
             ok_count += count
             accepted.append((raw, result.value))
+            tally.add(result, count)
         elif len(failed) < MAX_FAILED_EXAMPLES:
             failed.append(raw)
     parse_rate = 0.0
@@ -472,6 +582,7 @@ def compute_evidence(
         largest=largest,
         parsed_examples=parsed_examples,
         failed_examples=[clip_value(raw) for raw in failed],
+        converted=tally.in_words(),
         looks_typical=_looks_typical(spec, texts),
         shape_rate=_shape_rate(spec, texts),
     )

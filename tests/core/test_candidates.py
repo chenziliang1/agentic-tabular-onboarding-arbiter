@@ -17,6 +17,7 @@ from onboarding_arbiter.core.candidates import (
     match_name,
     profile_column,
     rank_candidates,
+    read_column,
     value_shape,
 )
 from onboarding_arbiter.core.field_spec import FieldSpec
@@ -665,3 +666,115 @@ def test_the_ends_of_the_calendar_do_not_break_a_timezone(tmp_path, timezone, va
     counts = compare_columns(spec, table, "Until", "At").counts
     later = value.startswith("9999")
     assert counts["a_greater_than_b"] == later
+
+
+WEIGHT = FieldSpec(
+    field_name="weight",
+    display_name="Weight",
+    description="Weight in kg.",
+    parser=FloatParser(units={"kg": 1, "t": 1000, "lb": 0.45359237}),
+    required=False,
+)
+REVENUE = FieldSpec(
+    field_name="revenue",
+    display_name="Revenue",
+    description="Revenue.",
+    parser=FloatParser(units={"K": 1000}),
+    required=False,
+)
+
+
+class TestConversions:
+    """Whether the values of a column were used as written, or converted."""
+
+    def test_none_is_left_out(self, table):
+        evidence = compute_evidence(QUANTITY, table, "Total Units", 0.75)
+        assert evidence.converted == ""
+        assert "converted" not in evidence.model_dump()
+        assert "converted" not in evidence.model_dump_json()
+        assert evidence.read_in_words() == "as written"
+
+    def test_counted_by_value_and_kind(self, tmp_path):
+        table = write_table(tmp_path, "Qty\n1,200\n1,200\n7\n 8 \nbad\nN/A\n2,000\n7\n")
+        evidence = compute_evidence(QUANTITY, table, "Qty", 0.75)
+        # Six values parse: three with a separator, one with spaces around.
+        assert evidence.converted == (
+            "67%: thousands separators removed (3), whitespace trimmed (1)"
+        )
+        assert evidence.model_dump()["converted"] == evidence.converted
+        assert evidence.read_in_words() == (
+            "67% converted: thousands separators removed (3), whitespace trimmed (1)"
+        )
+
+    def test_all_converted(self, tmp_path):
+        table = write_table(tmp_path, "Qty\n1,200\n2,000\n")
+        evidence = compute_evidence(QUANTITY, table, "Qty", 0.75)
+        assert evidence.converted == "all: thousands separators removed (2)"
+
+    def test_shares_near_the_ends_are_not_rounded_away(self, tmp_path):
+        rows = "1,200\n" + "7\n" * 299
+        table = write_table(tmp_path, "Qty\n" + rows)
+        evidence = compute_evidence(QUANTITY, table, "Qty", 0.75)
+        assert evidence.converted.startswith("<1%: ")
+        table = write_table(tmp_path, "Qty\n7\n" + "1,200\n" * 299, name="b.tsv")
+        evidence = compute_evidence(QUANTITY, table, "Qty", 0.75)
+        assert evidence.converted.startswith(">99%: ")
+
+    def test_nothing_parses(self, table):
+        evidence = compute_evidence(QUANTITY, table, "Notes", 0.75)
+        assert evidence.converted == ""
+        assert evidence.read_in_words() == ""
+
+    def test_a_unit_from_the_header(self, tmp_path):
+        table = write_table(tmp_path, "Weight (lb)\tWeight (kg)\n10\t10\n2 t\t3\n")
+        pounds = compute_evidence(WEIGHT, table, "Weight (lb)", 0.75)
+        assert pounds.converted == (
+            "all: header unit lb converted to kg (x0.45359237) (1), "
+            "unit t converted to kg (x1000) (1)"
+        )
+        assert pounds.largest == "2000.0"
+        assert read_column(WEIGHT, table, "Weight (lb)").conversions == {
+            "header unit lb converted to kg (x0.45359237)": 1,
+            "unit t converted to kg (x1000)": 1,
+        }
+        # The field's own unit in the header changes no number.
+        kilos = compute_evidence(WEIGHT, table, "Weight (kg)", 0.75)
+        assert kilos.converted == ""
+
+    def test_a_scale_from_the_header(self, tmp_path):
+        table = write_table(tmp_path, "Revenue (K)\tRevenue\n1.5\t1.5\n2 K\t2 K\n")
+        scaled = compute_evidence(REVENUE, table, "Revenue (K)", 0.75)
+        assert scaled.converted == (
+            "all: header scale K applied (x1000) (1), scale K applied (x1000) (1)"
+        )
+        plain = compute_evidence(REVENUE, table, "Revenue", 0.75)
+        assert plain.converted == "50%: scale K applied (x1000) (1)"
+        assert (scaled.smallest, plain.smallest) == ("1500.0", "1.5")
+
+    def test_ranking_does_not_weigh_them(self, tmp_path):
+        # The same values, once with separators: file order decides alone.
+        table = write_table(tmp_path, "A\tB\n1,200\t1200\n1,300\t1300\n")
+        ranked = rank_candidates(QUANTITY, table, RankingConfig())
+        assert [c.column for c in ranked.candidates] == ["A", "B"]
+        assert ranked.candidates[0].converted
+
+    def test_shown_to_the_agents(self):
+        described = describe_model(CandidateEvidence)
+        assert "`converted`" in described
+        assert "separators removed (120)" in described
+
+    def test_read_column(self, tmp_path):
+        table = write_table(tmp_path, "Qty\n1,200\n7\n\nbad\n")
+        reading = read_column(QUANTITY, table, "Qty")
+        assert (reading.parsed, reading.converted) == (2, 1)
+        assert (
+            reading.in_words() == "1 of 2 converted: thousands separators removed (1)"
+        )
+        plain = read_column(QUANTITY, write_table(tmp_path, "Q\n7\n", "b.tsv"), "Q")
+        assert plain.in_words() == "as written"
+        nothing = read_column(QUANTITY, table, "Qty").model_copy(
+            update={"parsed": 0, "converted": 0, "conversions": {}}
+        )
+        assert nothing.in_words() == ""
+        every = read_column(QUANTITY, write_table(tmp_path, "Q\n1,200\n", "c.tsv"), "Q")
+        assert every.in_words() == "all 1 converted: thousands separators removed (1)"
