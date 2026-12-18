@@ -902,6 +902,39 @@ def _suggest_for_exact_name(
     return f"If `{column}` holds {name}, {values}. Otherwise give it another name; {name} is optional."
 
 
+def _left_out_by_name(
+    mapping: ColumnMapping,
+    spec: FieldSpec,
+    raw_table: RawTable,
+    used_columns: set[str],
+    threshold: float,
+    ranking_config: RankingConfig,
+) -> tuple[list[str], set[str]]:
+    """
+    The unused columns that fit an optional field left without a column by
+    their name and values: one with its exact name, or, when the agent was not
+    sure, one with a similar name. Also returns every unused column whose name
+    is that close, fitting or not, since those are judged by their name only.
+    """
+    if mapping.source_column is not None or spec.required:
+        return [], set()
+    sure = mapping.confidence >= threshold
+    fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
+    named: list[str] = []
+    close: set[str] = set()
+    for column in raw_table.columns:
+        if column in used_columns:
+            continue
+        header = raw_table.renamed_columns.get(column, column)
+        tier = match_name(spec, header, fuzzy_threshold)[0]
+        if tier <= (1 if sure else 3):
+            close.add(column)
+            candidate = assess_column(spec, raw_table, column, ranking_config)
+            if candidate.compatibility == "compatible":
+                named.append(column)
+    return named, close
+
+
 def _check_left_out(
     mapping: ColumnMapping,
     spec: FieldSpec,
@@ -909,38 +942,33 @@ def _check_left_out(
     used_columns: set[str],
     threshold: float,
     ranking_config: RankingConfig,
+    by_name: tuple[list[str], set[str]],
     asked_columns: set[str],
 ) -> MappingIssue | None:
     """
     An ambiguous issue when an optional field is left without a column although
-    an unused one fits: one with its exact name, or, when the agent was not
-    sure, one with a similar name. Nobody would notice the missing values.
+    an unused one fits by its name and values (``by_name``, from
+    :func:`_left_out_by_name`). Nobody would notice the missing values.
 
     A column may also fit by its values alone, whatever its name: when the
     agent was not sure, any column whose values fit (see
     :func:`_fits_by_values`); when it was, only one whose values could hardly
-    be anything else. A column that another issue already asks about is left
-    to that issue, as far as its values go.
+    be anything else. A column that another question already asks about, or
+    that fits another left-out field by its name, is left to that question, as
+    far as its values go.
     """
+    named, close = by_name
     if mapping.source_column is not None or spec.required:
         return None
     sure = mapping.confidence >= threshold
-    fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
-    named: list[str] = []
-    by_values: list[str] = []
-    for column in raw_table.columns:
-        if column in used_columns:
-            continue
-        header = raw_table.renamed_columns.get(column, column)
-        tier = match_name(spec, header, fuzzy_threshold)[0]
-        if tier <= (1 if sure else 3):
-            candidate = assess_column(spec, raw_table, column, ranking_config)
-            if candidate.compatibility == "compatible":
-                named.append(column)
-        elif column not in asked_columns and _fits_by_values(
-            spec, raw_table, column, ranking_config, sure
-        ):
-            by_values.append(column)
+    by_values = [
+        column
+        for column in raw_table.columns
+        if column not in used_columns
+        and column not in close
+        and column not in asked_columns
+        and _fits_by_values(spec, raw_table, column, ranking_config, sure)
+    ]
     fitting = named + by_values
     if not fitting:
         return None
@@ -1819,7 +1847,15 @@ def validate_plan(
             elif mapping.field_name not in asked:
                 left_out.append((mapping, spec, used, threshold, doubts))
     # After the other questions about columns, so that what they ask about a
-    # column is not asked again for a field it might hold by its values.
+    # column is not asked again for a field it might hold by its values. The
+    # name fits of all left-out fields come first: each of them is asked
+    # about, whichever field comes first in the plan.
+    by_name = {
+        mapping.field_name: _left_out_by_name(
+            mapping, spec, raw_table, used, threshold, ranking_config
+        )
+        for mapping, spec, used, threshold, _ in left_out
+    }
     for mapping, spec, used, threshold, doubts in left_out:
         asked_columns = {
             column
@@ -1827,8 +1863,21 @@ def validate_plan(
             if issue.field_name != mapping.field_name
             for column in issue.candidates
         }
+        asked_columns.update(
+            column
+            for field_name, (named, _) in by_name.items()
+            if field_name != mapping.field_name
+            for column in named
+        )
         issue = _check_left_out(
-            mapping, spec, raw_table, used, threshold, ranking_config, asked_columns
+            mapping,
+            spec,
+            raw_table,
+            used,
+            threshold,
+            ranking_config,
+            by_name[mapping.field_name],
+            asked_columns,
         )
         if issue is not None:
             doubts.append(issue)

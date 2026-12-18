@@ -1376,6 +1376,29 @@ class TestLeftOutByValues:
         plan = self.check(tmp_path, self.STATUS, issues=[other])
         assert kinds(plan) == [("quantity", "ambiguous")]
 
+    @pytest.mark.parametrize("first", ["deposit_method", "payment_method"])
+    def test_not_a_column_with_the_name_of_another_left_out_field(
+        self, tmp_path, first
+    ):
+        # Asked about for the field it is named after, whichever comes first.
+        methods = EnumParser(values=("CARD", "CASH"))
+        specs = {
+            name: note_spec(field_name=name, display_name=display, parser=methods)
+            for name, display in [
+                ("deposit_method", "Deposit Method"),
+                ("payment_method", "Payment Method"),
+            ]
+        }
+        second = next(name for name in specs if name != first)
+        fields = make_fields(
+            order_id_spec(), quantity_spec(), specs[first], specs[second]
+        )
+        plan = plan_of(order_id="ID", quantity="Qty")
+        plan.mappings += [mapping(first, None, 0.95), mapping(second, None, 0.95)]
+        rows = "ID\tQty\tPayment Method\nA1\t1\tCARD\nA2\t2\tCASH\n"
+        checked = validate(fields, write_table(tmp_path, rows), plan)
+        assert kinds(checked) == [("payment_method", "ambiguous")]
+
     def test_with_a_column_that_has_its_name(self, tmp_path):
         rows = "ID\tQty\tStatus\tProgress\nA1\t1\tCOMPLETED\tRETURNED\nA2\t2\tCOMPLETED\tCANCELLED\n"
         (issue,) = self.check(tmp_path, self.STATUS, rows).issues
