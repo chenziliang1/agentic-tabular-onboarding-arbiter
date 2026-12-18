@@ -73,7 +73,8 @@ UNITS: dict[str, dict[str, str]] = {
         "h": (
             "stunde, stunden, uur, uren, heure, heures, ore, hora, horas, 時間, 시간"
         ),
-        # German hours, or English "standard": no field declares it, so it asks.
+        # German hours, or English "standard": it asks, unless the field
+        # declares its hours as Std.
         "std": "std",
         "day": "tag, tage, tagen, dag, dagen, jour, jours, giorno, giorni, gg, dia, dias",
         "week": (
@@ -164,10 +165,14 @@ OTHER_THAN_MONEY = frozenset({"miles", "md", "mds"})  # md: also man-days
 MONEY_ONLY = frozenset({"ct", "cts"})
 #: Scales that count only in brackets: ``Miles Driven`` is a distance.
 IN_BRACKETS = frozenset({"ct", "cts", "miles"})
+#: Units with two meanings: asked about even beside another unit of their kind.
+TWO_MEANINGS = frozenset({"std"})
 #: Words for "per": what follows says what it is divided by.
 PER = frozenset({"per", "pro", "je", "par", "por"})
 #: Japanese and Korean put "per" after what it divides by: ``kg当たり``.
 PER_AFTER = frozenset({"当たり", "当り", "あたり", "당"})
+#: Korean counts that 당 is joined to: ``개당`` is per piece.
+KOREAN_COUNTS = ("개", "명", "인", "건", "회")
 #: What a "/" divides by, besides notation's own: ``€/Tag``, ``R$/peça``.
 PER_WHAT = frozenset(
     "tag dag jour j giorno gg dia semana semaine settimana woche mes mois mese monat "
@@ -181,7 +186,7 @@ IN = frozenset({"in", "en", "em"})
 FILLERS = frozenset(
     "en em de da do di del netto brutto bruto ca circa inkl exkl zzgl incl excl einheit "
     "eenheid gesamt totaal brut ht ttc env environ lordo neto neta liquido aprox unidad "
-    "unidade unite 単位 税込 税込み 税抜 税抜き 税別 約 合計 단위 약 총 합계 부가세 기준".split()
+    "unidade unite 単位 税込 税込み 税抜 税抜き 税別 約 合計 단위 약 총 합계 부가세 기준 환산".split()
 )
 #: Outside brackets these say which period is meant, not the unit.
 PERIODS = frozenset(
@@ -216,8 +221,8 @@ KOREAN_CURRENCIES = (
     "위안화",
     "위안",
 )
-#: Currencies of one Korean syllable. Outside brackets they count only as the
-#: last word: in ``원 금액`` 원 means "original". In brackets they count first
-#: (after words such as 단위), last or before a "/": ``(원/kg)``,
-#: ``(단위: 원, 부가세 포함)``.
+#: Currencies of one Korean syllable. Before another word 원 means "original":
+#: ``원 금액``, ``(원 가격)``. Outside brackets they count only as the last word;
+#: in brackets also before a "/", a comma or a word such as 기준: ``(원/kg)``,
+#: ``(원, VAT 포함)``, ``(공급가 원 기준)``.
 SHORT_CURRENCIES = frozenset({"원", "엔"})

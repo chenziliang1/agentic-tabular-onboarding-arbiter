@@ -205,6 +205,18 @@ HEADERS = [
     ("MONEY", "매출 (단위: 원, 부가세 포함)", "conflict:in KRW"),  # Korean
     ("MONEY", "단가(엔/kg)", "conflict:in JPY"),  # Korean
     ("MONEY", "원 금액", "none"),  # Korean: the original amount
+    ("MONEY", "금액 (공급가 원 기준)", "conflict:in KRW"),  # Korean
+    ("MONEY", "금액(공급가 원, 부가세 별도)", "conflict:in KRW"),  # Korean
+    ("MONEY", "가격 (원 환산)", "conflict:in KRW"),  # Korean: converted to won
+    ("MONEY", "정가 (원 가격)", "none"),  # Korean: the original price
+    ("MONEY", "금액 (원 통화)", "none"),  # Korean: the original currency
+    ("MONEY", "단가 (원 단가)", "none"),  # Korean
+    ("MONEY", "금액 (원 금액)", "none"),  # Korean
+    ("MONEY", "Amount (원 currency)", "none"),  # Korean
+    ("HOURS", "Dauer (Std/Min)", "conflict:in 'std'"),  # German
+    ("HOURS", "Pause (Min/Std)", "conflict:in 'std'"),  # German
+    ("HOURS", "Arbeitszeit Std/Min", "conflict:in 'std'"),  # German
+    ("HOURS", "Cycle Time Std (min)", "conflict:in 'std'"),  # English
     ("MONEY", "価格(1000g当たり)", "none"),  # Japanese: per 1000 g
     ("MONEY", "Price per Carat ($/ct)", "none"),  # English
     ("MONEY", "Freight ($ / 100 miles)", "none"),  # English
@@ -251,6 +263,55 @@ def test_a_declared_cent_is_not_applied_per_carat():
         currency_symbols=("$", "USD"), units={"cents": 0.01, "dollars": 1}
     )
     assert notation._find_stated(parser, "Price per Carat ($/ct)").units == []
+
+
+@pytest.mark.parametrize(
+    ("units", "header"),
+    [
+        ({"cents": 0.01, "dollars": 1}, "Price per Carat (USD/ct)"),
+        ({"cents": 0.01, "dollars": 1}, "Price (Dollar / ct)"),
+        ({"ct": 0.01, "€": 1}, "Preis (EUR/ct)"),
+        ({"K": 1000, "M": 1e6}, "Rate (USD/miles)"),
+        ({"Tsd": 1000, "Mio": 1e6}, "Kosten (Euro/miles)"),
+    ],
+)
+def test_a_declared_scale_after_a_currency_and_slash_is_not_applied(units, header):
+    parser = FloatParser(currency_symbols=("$", "USD", "€", "EUR"), units=units)
+    assert notation._find_stated(parser, header).units == []
+
+
+def test_a_korean_count_before_per():
+    assert notation._split_word("개당") == ["개", "당"]
+    parser = FloatParser(currency_symbols=("₩", "원", "KRW"), units={"천": 1000})
+    assert notation._find_stated(parser, "금액 (천원 1000개당)").units == ["천"]
+
+
+@pytest.mark.parametrize(
+    ("units", "header"),
+    [
+        ({"h": 1, "min": 1 / 60, "day": 24}, "Dauer (Tage/Std)"),
+        ({"h": 1, "min": 1 / 60, "day": 24}, "Dauer (Std/Tage)"),
+        ({"s": 1, "min": 60, "h": 3600}, "Laufzeit (Std/Sek)"),
+    ],
+)
+def test_std_beside_another_time_unit_is_asked_about(units, header):
+    assert notation._find_stated(FloatParser(units=units), header).foreign == ["std"]
+
+
+@pytest.mark.parametrize(
+    ("header", "units"),
+    [
+        ("Arbeitszeit (Std)", ["Std"]),
+        ("Arbeitszeit (h)", ["Std"]),
+        ("Arbeitszeit (Stunden)", ["Std"]),
+        ("Working hours (hrs)", ["Std"]),
+        ("Dauer (h/min)", ["Std", "Min"]),
+        ("Dauer (Std/Min)", ["Std", "Min"]),
+    ],
+)
+def test_a_field_that_declares_std_means_hours(header, units):
+    stated = notation._find_stated(FloatParser(units={"Std": 1, "Min": 1 / 60}), header)
+    assert (stated.units, stated.foreign) == (units, [])
 
 
 def test_accents_do_not_matter():

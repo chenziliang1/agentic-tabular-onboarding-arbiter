@@ -163,6 +163,9 @@ _KANA_HANGUL = re.compile(
 _KOREAN = re.compile(
     f"({'|'.join(header_words.KOREAN_SCALES)})({'|'.join(header_words.KOREAN_CURRENCIES)})"
 )
+_PER_COUNT = re.compile(f"({'|'.join(header_words.KOREAN_COUNTS)})(당)")
+#: A comma between words, not in a number such as 1,000.
+_COMMA = re.compile(r"[,、](?!\d)")
 _IN = header_words.IN
 
 
@@ -191,6 +194,7 @@ _TOKENS = re.compile(
 class _Token(T.NamedTuple):
     text: str  # lower case
     group: int  # 0 outside brackets, else which bracket
+    part: int = 0  # which part of it, between commas
 
 
 def _split_word(word: str) -> list[str]:
@@ -217,7 +221,7 @@ def _split_word(word: str) -> list[str]:
         runs = _KANA_HANGUL.findall(lower)
         if len(runs) > 1:
             return [part for run in runs for part in _split_word(run)]
-        korean = _KOREAN.fullmatch(lower)
+        korean = _KOREAN.fullmatch(lower) or _PER_COUNT.fullmatch(lower)
         return [part for part in korean.groups()] if korean else [lower]
     if (lower,) in _SPELLINGS or (lower,) in _CURRENCIES:
         return [lower]
@@ -250,17 +254,18 @@ def _read_header(header: str) -> tuple[_Token, ...]:
     pieces += enumerate(_BRACKETS.findall(header), start=1)
     tokens = []
     for group, piece in pieces:
-        words: list[str] = []
-        for match in _TOKENS.finditer(piece):
-            if match["thousands"]:
-                words.append("000")
-            elif match["thousand"]:
-                words.append("1000")
-            elif match["tsd"]:
-                words.append("thousand")  # T€, German for thousand euros
-            else:
-                words += _split_word(match[0])
-        tokens += [_Token(word, group) for word in _without_per(words)]
+        for part, text in enumerate(_COMMA.split(piece)):
+            words: list[str] = []
+            for match in _TOKENS.finditer(text):
+                if match["thousands"]:
+                    words.append("000")
+                elif match["thousand"]:
+                    words.append("1000")
+                elif match["tsd"]:
+                    words.append("thousand")  # T€, German for thousand euros
+                else:
+                    words += _split_word(match[0])
+            tokens += [_Token(word, group, part) for word in _without_per(words)]
     return tuple(tokens)
 
 
@@ -390,6 +395,8 @@ def _declared_units(units: tuple[str, ...], money: bool) -> dict[tuple[str, str]
     for unit, found in meanings.items():
         fitting = [meaning for meaning in found if meaning[0] in kinds]
         for meaning in (fitting or found)[:1]:
+            if meaning == ("time", "std"):
+                meaning = ("time", "h")  # the field says that its Std are hours
             declared.setdefault(meaning, unit)
     return declared
 
@@ -455,7 +462,11 @@ def _find_stated(parser: FloatParser | IntParser, header: str) -> _Stated:
         else:
             length = 1
         index += length
-    others = [word for word, kind in foreign.items() if kind not in stated.values()]
+    others = [
+        word
+        for word, kind in foreign.items()
+        if kind not in stated.values() or word in header_words.TWO_MEANINGS
+    ]
     percent = any(
         t.text in ("%", "percent", "percentage", "pct")
         or t.text in header_words.PERCENT
@@ -491,25 +502,28 @@ def _counts(
         return False  # "(1 Ton)" names a class of things, not the unit
     if is_scale and by_currency:
         return after is None or after.text != "&"
-    if is_declared:
-        # "(h/min)": two units side by side, but not "(S/M/T)", which are sizes.
-        across = None
-        if after is not None and after.text == "/" and index + length + 1 < len(tokens):
-            across = tokens[index + length + 1]
-        elif before is not None and before.text == "/" and index >= 2:
-            across = tokens[index - 2]
-        if across is not None and across.group == group and len(across.text) > 1:
-            return across.text not in _FILLERS
     word = words[0]
+    if is_scale and length == 1 and word in header_words.IN_BRACKETS:
+        behind = [token.text for token in tokens[around[0] : index]]
+        while behind and behind[-1].isdigit():
+            behind.pop()
+        # "($/ct)", "(USD/ct)": per carat
+        return group > 0 and not (behind and behind[-1] == "/")
+    across = None
+    if after is not None and after.text == "/" and index + length + 1 < len(tokens):
+        across = tokens[index + length + 1]
+    elif before is not None and before.text == "/" and index >= 2:
+        across = tokens[index - 2]
+    if across is not None and across.group == group:
+        # "(h/min)": two units side by side, but not "(S/M/T)", which are sizes.
+        if is_declared and len(across.text) > 1:
+            return across.text not in _FILLERS
+        if word in header_words.TWO_MEANINGS and (across.text,) in _SPELLINGS:
+            return True  # "(Std/Min)"
     if length > 1:
         return True
     if word in _IN or (len(word) == 1 and not _CJK.match(word)):
         return False
-    if is_scale and word in header_words.IN_BRACKETS:
-        behind = [token.text for token in tokens[around[0] : index]]
-        while behind and behind[-1].isdigit():
-            behind.pop()
-        return group > 0 and not (behind and behind[-1] == "/")  # "($/ct)": per carat
     if is_scale and word in _SHORT_SCALES:
         return is_declared and not word.isdigit()
     # Outside brackets, or in brackets that say more: "(Week 1)", "(Mt. Vernon)".
@@ -542,12 +556,18 @@ def _find_currencies(
                 continue
             if words[0] in header_words.SHORT_CURRENCIES and length == 1:
                 own = [i for i, t in enumerate(tokens) if t.group == run[0].group]
-                after = tokens[index + 1].text if index != own[-1] else None
-                first = all(tokens[i].text in _FILLERS for i in own if i < index)
-                inside = run[0].group > 0 and (first or after == "/")
-                if index != own[-1] and not inside:
+                after = tokens[index + 1] if index != own[-1] else None
+                inside = run[0].group > 0 and (
+                    after is None
+                    or after.part != run[0].part
+                    or after.text == "/"
+                    or after.text in _FILLERS
+                    or after.text.isdigit()
+                    or (after.text,) in _SPELLINGS  # "(원 천)"
+                )
+                if after is not None and not inside:
                     index += 1
-                    break  # "원 금액" is the original amount
+                    break  # "원 금액", "(원 가격)": the original amount, price
             found.append((index, index + length, codes))
             index += length
             break

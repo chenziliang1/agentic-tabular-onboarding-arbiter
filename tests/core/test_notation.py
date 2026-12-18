@@ -586,6 +586,49 @@ class TestFoundOnASecondLook:
         unit = spec_for_column(spec, table, table.columns[0]).parser.default_unit
         assert unit is None or header.lower().startswith(unit)
 
+    @pytest.mark.parametrize(
+        "parser, header, expected, value",
+        [
+            (
+                FloatParser(
+                    currency_symbols=("$",), units={"cents": 0.01, "dollars": 1}
+                ),
+                "Price (USD/ct)",
+                None,
+                850,
+            ),
+            (THOUSANDS, "Rate (USD/miles)", None, 850),
+            (HOURS, "Dauer (Std/Min)", "in 'std'", None),
+            (
+                FloatParser(units={"h": 1, "min": 1 / 60, "day": 24}),
+                "Dauer (Tage/Std)",
+                "in 'std'",
+                None,
+            ),
+            (
+                FloatParser(units={"Std": 1, "Min": 1 / 60}),
+                "Dauer (h/min)",
+                "in Std or Min",
+                None,
+            ),
+            (
+                FloatParser(units={"Min": 1, "Std": 60}),
+                "Arbeitszeit (Stunden)",
+                None,
+                51000,
+            ),
+            (MONEY, "금액 (공급가 원 기준)", "in KRW", None),
+            (MONEY, "정가 (원 가격)", None, 850),
+        ],
+    )
+    def test_found_on_a_third_look(self, tmp_path, parser, header, expected, value):
+        table = table_of(tmp_path, header, "850")
+        spec = spec_of(parser)
+        assert header_conflict(spec, table, header) == expected
+        if value is not None:
+            parser = spec_for_column(spec, table, header).parser
+            assert parser.parse("850").value == pytest.approx(value)
+
     @pytest.mark.parametrize("header", ["Net ($)", "Net (USD/EUR)", "Net (Dollars)"])
     def test_a_dollar_is_not_proof_beside_another_dollar(self, tmp_path, header):
         result, _ = run(
