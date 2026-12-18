@@ -9,6 +9,7 @@ import statistics
 import pytest
 
 from onboarding_arbiter.api import (
+    ColumnMapping,
     build_mapping_context,
     confirm,
     fixed_plan_step,
@@ -202,6 +203,58 @@ def test_either_day_back_fits_every_rule(folder):
         )
         assert result.status == "success"
         assert {issue.kind for issue in result.plan.settled} == {"ambiguous"}
+
+
+@pytest.mark.parametrize("name", list(make_data.FILES))
+def test_the_counts_of_days_follow_their_rules(name):
+    """As the descriptions say, and as validation checks: also in the dirty files."""
+    rules = ONBOARDING_CONFIG.validation.field_days
+    assert [rule.days for rule in rules] == ["days_rented", "days_late"]
+    for row in make_data.FILES[name].rows(N_ROWS):
+        for rule in rules:
+            count = rule.count(row[TRUTH[rule.start]], row[TRUTH[rule.end]])
+            assert row[TRUTH[rule.days]] == count
+
+
+def test_a_due_date_that_is_not_one_breaks_the_count(folder):
+    """Due Date of this file is when the bill is to be paid: it keeps every order."""
+    case = get_golden_case(golden_cases(folder), "04-misleading-names.tsv")
+    plan = case.plan()
+    plan.get_mapping("due_date").source_column = "Due Date"
+    conflicts = [i for i in run(case, plan).plan.issues if i.kind == "sum_conflict"]
+    [conflict] = conflicts
+    assert conflict.message.startswith(
+        "In correct data, days_late is the number of days from due_date to "
+        "return_date (0 when that is below 0) in every row."
+    )
+    assert conflict.candidates == ["Due Date", "Checked In", "Days Late"]
+
+
+@pytest.mark.parametrize("due, back", [("Back 1", "Back 2"), ("Back 2", "Back 1")])
+def test_a_guess_between_the_two_days_back_is_asked(folder, due, back):
+    """However sure the agent is: then a person's answer loads the file."""
+    case = get_golden_case(golden_cases(folder), "06-undecidable-dates.tsv")
+    plan = case.plan()
+    plan.issues = []
+    for field, column in (("due_date", due), ("return_date", back)):
+        plan.mappings.append(
+            ColumnMapping(
+                field_name=field, source_column=column, confidence=0.9, rationale="?"
+            )
+        )
+    result = run(case, plan)
+    assert result.status == "needs_review"
+    asked = [(i.field_name, i.kind) for i in result.plan.issues]
+    assert asked == [("due_date", "ambiguous"), ("return_date", "ambiguous")]
+    path = save_plan(result, folder / f"06-{due}.plan.json")
+    result = confirm(
+        RentalFields,
+        path,
+        {"due_date": "Back 1", "return_date": "Back 2"},
+        onboarding_config=ONBOARDING_CONFIG,
+    )
+    assert result.status == "success"
+    assert {issue.kind for issue in result.plan.settled} == {"ambiguous"}
 
 
 def test_nothing_tells_the_two_days_back_apart():

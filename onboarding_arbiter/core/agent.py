@@ -48,6 +48,7 @@ from .mapping_plan import (
 )
 from .plan_validation import (
     ValidationConfig,
+    describe_field_days,
     describe_field_order,
     describe_field_sizes,
     describe_field_sum,
@@ -107,7 +108,7 @@ class AgentConfig(BaseModel):
 
     # fmt: off
     max_turns: int = Field(default=DEFAULT_MAX_TURNS, ge=1)  #: Most model turns before the agent must answer.
-    cross_field_notes: list[str] = Field(default_factory=list)  #: Facts relating fields, in plain language. Put orders, sums, and sizes in ValidationConfig (field_orders, field_sums, field_sizes) instead: agents are told those too, and code checks them.
+    cross_field_notes: list[str] = Field(default_factory=list)  #: Facts relating fields, in plain language. Put orders, sums, sizes, and counts of days in ValidationConfig (field_orders, field_sums, field_sizes, field_days) instead: agents are told those too, and code checks them.
     extra_instructions: list[str] = Field(default_factory=list)  #: Anything else the agent must follow, in plain language.
     system_prompt_template: Path | None = Field(default=None)  #: Replaces the default system prompt template.
     user_prompt_template: Path | None = Field(default=None)  #: Replaces the default user message template.
@@ -253,7 +254,8 @@ def cross_field_facts(
     ]
     sums = [describe_field_sum(s) for s in validation_config.field_sums]
     sizes = [describe_field_sizes(s) for s in validation_config.field_sizes]
-    return [*orders, *sums, *sizes, *agent_config.cross_field_notes]
+    days = [describe_field_days(d) for d in validation_config.field_days]
+    return [*orders, *sums, *sizes, *days, *agent_config.cross_field_notes]
 
 
 def build_system_prompt(

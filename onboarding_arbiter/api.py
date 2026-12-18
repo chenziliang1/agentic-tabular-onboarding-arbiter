@@ -112,6 +112,7 @@ from .core.pipeline import (
     single_mapping_step,
 )
 from .core.plan_validation import (
+    FieldDays,
     FieldSizes,
     FieldSum,
     ValidationConfig,
@@ -180,6 +181,7 @@ __all__ = [
     "FieldDefEnumError",
     "FieldReport",
     "FieldRuling",
+    "FieldDays",
     "FieldSizes",
     "FieldSpec",
     "FieldSum",

@@ -140,7 +140,7 @@ def test_every_mix_up_of_the_amounts_is_caught(case):
         assert wrong <= set(score_case(ShipmentFields, case, result).issue_fields)
         report = render_report(result)
         assert "rows contradict the order of its fields" in report
-        assert ("rows contradict the sum of its fields" in report) == wrong_sum
+        assert ("rows contradict a sum or a count of days" in report) == wrong_sum
 
 
 @pytest.mark.parametrize("dates", [("Date 1", "Date 2"), ("Date 2", "Date 1")])

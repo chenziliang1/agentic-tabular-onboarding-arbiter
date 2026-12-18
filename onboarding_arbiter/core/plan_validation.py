@@ -99,6 +99,32 @@ class FieldSizes(BaseModel):
     # fmt: on
 
 
+class FieldDays(BaseModel):
+    """
+    A whole number field that counts the days between two date fields in every
+    row: the days from ``start`` to ``end``, plus ``offset``, and 0 instead of
+    a number below 0 when ``at_least_zero``. Such as
+    ``FieldDays(days="days_rented", start="pickup_date", end="return_date", offset=1)``
+    when both days count, or
+    ``FieldDays(days="days_late", start="due_date", end="return_date", at_least_zero=True)``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # fmt: off
+    days: str = Field()  #: The field that holds the count, an int field.
+    start: str = Field()  #: The date field counted from.
+    end: str = Field()  #: The date field counted to.
+    offset: int = Field(default=0)  #: Added to the days between the two dates, such as 1 when both days count.
+    at_least_zero: bool = Field(default=False)  #: Whether a count below 0 is written as 0, such as days late for what came back early.
+    # fmt: on
+
+    def count(self, start: T.Any, end: T.Any) -> int:
+        """The count this rule gives for two dates."""
+        count = (end - start).days + self.offset
+        return max(0, count) if self.at_least_zero else count
+
+
 class ValidationConfig(BaseModel):
     """
     Global settings of plan validation. The agent's prompt states the same
@@ -112,6 +138,8 @@ class ValidationConfig(BaseModel):
     field_orders: list[tuple[str, ...]] = Field(default_factory=list)  #: Groups of fields whose values never decrease along a row, such as ("order_date", "ship_date", "delivery_date"). One row that breaks the order needs review.
     field_sums: list[FieldSum] = Field(default_factory=list)  #: Fields that add up to another field. One row that does not add up needs review.
     field_sizes: list[FieldSizes] = Field(default_factory=list)  #: Number fields whose sizes never decrease along a row, ignoring the sign. One row that breaks this needs review.
+    field_days: list[FieldDays] = Field(default_factory=list)  #: Whole number fields that count the days between two date fields. One row that does not count right needs review.
+    review_swaps: bool = Field(default=True)  #: Turn two mapped fields of the same kind (dates, or numbers) into issues when their columns could be the other way round and nothing in the file says which is right: no rule between fields, no name, and no value. Only for fields that the rules between fields treat differently.
     min_filled_rate: float = Field(default=0.5, ge=0.0, le=1.0)  #: A required field whose column has a value in a smaller share of the rows needs review. A column without any value is none at all, whatever this says.
     review_rejected_columns: bool = Field(default=True)  #: Turn a mapping into an issue when it uses a column below the field's minimum parse rate, or ignores such a column that has the field's exact name.
     # fmt: on
@@ -165,6 +193,24 @@ def describe_field_sizes(sizes: FieldSizes) -> str:
     return f"{text}{_describe_tolerance(sizes.tolerance)}."
 
 
+def _count_in_words(rule: FieldDays, start: str, end: str) -> str:
+    text = f"the number of days from {start} to {end}"
+    if rule.offset:
+        text += f" {'plus' if rule.offset > 0 else 'minus'} {abs(rule.offset)}"
+    if rule.at_least_zero:
+        text += " (0 when that is below 0)"
+    return text
+
+
+def describe_field_days(rule: FieldDays) -> str:
+    """
+    One of ``field_days`` as a sentence for agents and people, such as
+    "days_rented is the number of days from pickup_date to return_date plus 1
+    in every row."
+    """
+    return f"{rule.days} is {_count_in_words(rule, rule.start, rule.end)} in every row."
+
+
 def _check_relation_fields(
     what: str,
     names: tuple[str, ...],
@@ -185,11 +231,11 @@ def check_field_relations(
     field_def_enum: type[enum.Enum], validation_config: ValidationConfig
 ) -> None:
     """
-    Check that every rule between fields (``field_orders``, ``field_sums``, and
-    ``field_sizes``) can be checked with this schema.
+    Check that every rule between fields (``field_orders``, ``field_sums``,
+    ``field_sizes``, and ``field_days``) can be checked with this schema.
 
     :raises ValueError: if one names too few fields, a field twice, an unknown
-        field, or fields whose values cannot be compared or added.
+        field, or fields whose values cannot be compared, added, or counted.
     """
     specs = {spec.field_name: spec for spec in iter_field_specs(field_def_enum)}
     for order in validation_config.field_orders:
@@ -210,6 +256,12 @@ def check_field_relations(
     for sizes in validation_config.field_sizes:
         what = f"field sizes {sizes.smallest_first}"
         _check_relation_fields(what, sizes.smallest_first, specs, numbers=True)
+    for rule in validation_config.field_days:
+        what = f"field days {rule.days} = {rule.end} - {rule.start}"
+        _check_relation_fields(what, (rule.start, rule.end, rule.days), specs)
+        dates = [specs[rule.start].parser.kind, specs[rule.end].parser.kind]
+        if dates != ["date", "date"] or specs[rule.days].parser.kind != "int":
+            raise ValueError(f"{what} needs two date fields and an int field")
 
 
 def _check_structure(
@@ -545,6 +597,35 @@ def _check_field_order(
     return _conflict_issue("order_conflict", rule, conflicts, involved, raw_table)
 
 
+def _size_is_broken(sizes: FieldSizes) -> T.Callable[[float, float], bool]:
+    """When two values break one of ``field_sizes``: the first is the larger."""
+
+    def is_broken(a: float, b: float) -> bool:
+        if math.isinf(a) or math.isinf(b):  # such as 1e999
+            return abs(a) > abs(b)
+        return _exceeds(lambda a, b: abs(a) - abs(b), (a, b), sizes.tolerance)
+
+    return is_broken
+
+
+def _sum_is_broken(field_sum: FieldSum) -> T.Callable[..., bool]:
+    """When values break one of ``field_sums``: the parts, then the total."""
+
+    def is_broken(*values: float) -> bool:
+        return _exceeds(
+            lambda *numbers: abs(sum(numbers[:-1]) - numbers[-1]),
+            values,
+            field_sum.tolerance,
+        )
+
+    return is_broken
+
+
+def _days_are_broken(rule: FieldDays) -> T.Callable[[T.Any, T.Any, int], bool]:
+    """When values break one of ``field_days``: start, end, then the count."""
+    return lambda start, end, days: days != rule.count(start, end)
+
+
 def _check_field_sizes(
     plan: MappingPlan,
     sizes: FieldSizes,
@@ -556,13 +637,9 @@ def _check_field_sizes(
     ``field_sizes`` in any row.
     """
 
-    def is_broken(a: float, b: float) -> bool:
-        if math.isinf(a) or math.isinf(b):  # such as 1e999
-            return abs(a) > abs(b)
-        return _exceeds(lambda a, b: abs(a) - abs(b), (a, b), sizes.tolerance)
-
     fields = _mapped_fields(plan, sizes.smallest_first, specs, raw_table)
     more = f"more than {sizes.tolerance:g} larger than"
+    is_broken = _size_is_broken(sizes)
     conflicts, involved = _find_pair_conflicts(raw_table, fields, is_broken, more)
     if not conflicts:
         return None
@@ -586,13 +663,7 @@ def _check_field_sum(
     if len(fields) < len(names):
         return None
 
-    def is_broken(*values: float) -> bool:
-        return _exceeds(
-            lambda *numbers: abs(sum(numbers[:-1]) - numbers[-1]),
-            values,
-            field_sum.tolerance,
-        )
-
+    is_broken = _sum_is_broken(field_sum)
     *parts, total = fields
 
     def what(name: T.Callable[[_MappedField], str]) -> str:
@@ -606,6 +677,34 @@ def _check_field_sum(
         return None
     return _conflict_issue(
         "sum_conflict", describe_field_sum(field_sum), [conflict], fields, raw_table
+    )
+
+
+def _check_field_days(
+    plan: MappingPlan,
+    rule: FieldDays,
+    specs: dict[str, FieldSpec],
+    raw_table: RawTable,
+) -> MappingIssue | None:
+    """
+    A sum_conflict issue when the mapped columns break one of ``field_days`` in
+    any row: a count is a sum too. Like a sum, nothing is checked unless all
+    three fields have a column, and a row only when all three have a value.
+    """
+    names = (rule.start, rule.end, rule.days)
+    fields = _mapped_fields(plan, names, specs, raw_table)
+    if len(fields) < len(names):
+        return None
+    start, end, days = fields
+
+    def what(name: T.Callable[[_MappedField], str]) -> str:
+        return f"{name(days)} is not {_count_in_words(rule, name(start), name(end))}"
+
+    conflict = _find_conflict(raw_table, fields, _days_are_broken(rule), what)
+    if conflict is None:
+        return None
+    return _conflict_issue(
+        "sum_conflict", describe_field_days(rule), [conflict], fields, raw_table
     )
 
 
@@ -1126,6 +1225,223 @@ def _comes_first(way: str) -> bool:
     return way.endswith(",56")
 
 
+#: Kinds of field whose columns could be swapped without any value failing:
+#: dates with dates, numbers with numbers.
+SWAP_KINDS = {
+    "date": "dates",
+    "datetime": "dates",
+    "int": "numbers",
+    "float": "numbers",
+}
+
+
+class _RulePart(T.NamedTuple):
+    """
+    One check of a rule between fields: a pair of an order or of sizes, a whole
+    sum, or a whole count of days.
+    """
+
+    rule: tuple[T.Any, ...]  # its kind and settings, without the fields
+    names: tuple[str, ...]  # its fields, each of which needs a column
+    is_broken: T.Callable[..., bool]  # given their values, in this order
+    free: int = 0  # leading fields that can change places, such as the parts of a sum
+
+    def form(self, swap: T.Mapping[str, str]) -> tuple[T.Any, ...]:
+        """What the check says, with some fields put in the place of others."""
+        names = [swap.get(name, name) for name in self.names]
+        return self.rule, frozenset(names[: self.free]), tuple(names[self.free :])
+
+
+def _rule_parts(
+    validation_config: ValidationConfig, specs: dict[str, FieldSpec]
+) -> list[_RulePart]:
+    """Every rule between fields, as the checks that the rules make."""
+    parts = []
+    for order in validation_config.field_orders:
+        for pair in itertools.combinations(order, 2):
+            parts.append(_RulePart(("order",), pair, _is_greater))
+    for sizes in validation_config.field_sizes:
+        rule, is_broken = ("sizes", sizes.tolerance), _size_is_broken(sizes)
+        for pair in itertools.combinations(sizes.smallest_first, 2):
+            parts.append(_RulePart(rule, pair, is_broken))
+    for field_sum in validation_config.field_sums:
+        names = (*field_sum.parts, field_sum.total)
+        rule, is_broken = ("sum", field_sum.tolerance), _sum_is_broken(field_sum)
+        parts.append(_RulePart(rule, names, is_broken, len(field_sum.parts)))
+    for days in validation_config.field_days:
+        rule = ("days", days.offset, days.at_least_zero)
+        names = (days.start, days.end, days.days)
+        parts.append(_RulePart(rule, names, _days_are_broken(days)))
+    return parts
+
+
+class _Column(T.NamedTuple):
+    """The values of a column as one field reads them, None where there is none."""
+
+    values: list[T.Any]
+    n_failed: int  # values that do not read as the field
+
+
+def _breaks_more(
+    part: _RulePart, chosen: list[_Column], swapped: list[_Column]
+) -> bool:
+    """
+    Whether the swapped columns break a check in a row where the chosen ones
+    keep it. Only rows where all fields have a value count, as in the checks.
+    """
+    rows = zip(*(c.values for c in chosen), *(c.values for c in swapped), strict=True)
+    n = len(chosen)
+    for row in rows:
+        now, then = row[:n], row[n:]
+        if any(value is None for value in then) or not part.is_broken(*then):
+            continue
+        if any(value is None for value in now) or not part.is_broken(*now):
+            return True
+    return False
+
+
+def _check_swaps(
+    plan: MappingPlan,
+    specs: dict[str, FieldSpec],
+    raw_table: RawTable,
+    validation_config: ValidationConfig,
+    ranking_config: RankingConfig,
+    skipped: set[str],
+) -> list[MappingIssue]:
+    """
+    An ambiguous issue on each of two mapped fields of the same kind (dates, or
+    numbers) when their two columns could be the other way round, and nothing
+    in the file favors the way they are: with the columns swapped,
+
+    - no rule between fields breaks in a row where it holds now;
+    - the names fit as well: the better name tier of the two pairings is not
+      the chosen one's, or they are the same and so are the other tiers;
+    - no more values fail to read.
+
+    Only two fields that both take part in rules between fields, and that the
+    rules treat differently, count: only for them are the rules meant to say
+    which is which. Rules that say the same of both, such as two amounts that
+    are never larger than the total, could never tell them apart, and a field
+    without any rule is told from others by what it means, which is for the
+    agents. Fields a person confirmed are left alone, and so are fields already
+    in an issue (``skipped``). Whatever the confidence of the mapping: a guess
+    between two columns is no answer.
+    """
+    parts = _rule_parts(validation_config, specs)
+    columns = {
+        m.field_name: m.source_column
+        for m in plan.mappings
+        if m.field_name in specs and m.source_column in raw_table.columns
+    }
+    open_fields = [
+        m
+        for m in plan.mappings
+        if m.field_name in columns
+        and m.field_name not in skipped
+        and not m.confirmed
+        and specs[m.field_name].parser.kind in SWAP_KINDS
+    ]
+    # Fields with the same parser, such as several dates, read a column alike.
+    read: dict[tuple[str, str], _Column] = {}
+
+    def column_of(name: str, column: str) -> _Column:
+        parser = spec_for_column(specs[name], raw_table, column).parser
+        key = (repr(parser), column)
+        if key not in read:
+            results = [parser.parse(raw) for raw in raw_table.df[column].to_list()]
+            failed = sum(not r.ok and not r.is_null for r in results)
+            read[key] = _Column([r.value for r in results], failed)
+        return read[key]
+
+    def tier(name: str, column: str) -> int:
+        header = raw_table.renamed_columns.get(column, column)
+        threshold = ranking_config.fuzzy_threshold_for(specs[name])
+        return match_name(specs[name], header, threshold)[0]
+
+    partners: dict[str, list[ColumnMapping]] = {}
+    for one, other in itertools.combinations(open_fields, 2):
+        a, b = one.field_name, other.field_name
+        col_a, col_b = columns[a], columns[b]
+        kinds = {SWAP_KINDS[specs[name].parser.kind] for name in (a, b)}
+        if len(kinds) > 1 or col_a == col_b:
+            continue
+        swap = {a: b, b: a}
+        involved = [part for part in parts if swap.keys() & {*part.names}]
+        if not all(any(name in part.names for part in involved) for name in swap):
+            continue  # a field without rules
+        forms = Counter(part.form({}) for part in involved)
+        if forms == Counter(part.form(swap) for part in involved):
+            continue  # the rules say the same of both
+        now = sorted([tier(a, col_a), tier(b, col_b)])
+        then = sorted([tier(a, col_b), tier(b, col_a)])
+        if now < then:
+            continue  # the names fit better as they are
+        failed_now = column_of(a, col_a).n_failed + column_of(b, col_b).n_failed
+        if column_of(a, col_b).n_failed + column_of(b, col_a).n_failed > failed_now:
+            continue  # the values read better as they are
+        told = False
+        for part in involved:
+            if not set(part.names) <= columns.keys():
+                continue  # a field without a column: nothing to check
+            chosen = [column_of(name, columns[name]) for name in part.names]
+            swapped = [
+                column_of(name, columns[swap.get(name, name)]) for name in part.names
+            ]
+            if _breaks_more(part, chosen, swapped):
+                told = True
+                break
+        if not told:
+            partners.setdefault(a, []).append(other)
+            partners.setdefault(b, []).append(one)
+    # One question for each field, which names every column it could swap with.
+    return [
+        _swap_issue(mapping, partners[mapping.field_name], specs, raw_table)
+        for mapping in open_fields
+        if mapping.field_name in partners
+    ]
+
+
+def _swap_issue(
+    mapping: ColumnMapping,
+    partners: list[ColumnMapping],
+    specs: dict[str, FieldSpec],
+    raw_table: RawTable,
+) -> MappingIssue:
+    """
+    An ambiguous issue on a field whose column could be swapped with that of
+    each partner.
+    """
+    mappings = [mapping, *partners]
+    columns = [str(m.source_column) for m in mappings]
+    labels = [specs[m.field_name].display_name for m in mappings]
+
+    def listed(items: T.Iterable[str]) -> str:
+        *rest, last = items
+        return f"{', '.join(rest)} and {last}"
+
+    order = "either way round" if len(mappings) == 2 else "in another order"
+    label = labels[0]
+    return MappingIssue(
+        field_name=mapping.field_name,
+        kind="ambiguous",
+        candidates=columns,
+        message=(
+            f"{listed(f'`{c}`' for c in columns)} could hold {listed(m.field_name for m in mappings)} "
+            f"{order}: swapped, no rule between fields breaks in a row where it holds now, the names fit "
+            "no worse, and no more values fail to read. Nothing in the file tells which is which. The "
+            f"agent took `{columns[0]}` for {mapping.field_name} ({mapping.confidence:.2f}): {mapping.rationale}"
+        ),
+        suggestion=(
+            f"Say which of {listed(f'`{c}`' for c in columns)} holds {label}, and name the columns "
+            "after what they hold."
+        ),
+        sender_text=(
+            f"{listed(map(raw_table.in_words, columns))} could hold {listed(labels)} {order}, and "
+            f"nothing in the file tells which is which. Which of them holds {label}?"
+        ),
+    )
+
+
 def _with_reasons(
     issues: list[MappingIssue], found: list[MappingIssue]
 ) -> list[MappingIssue]:
@@ -1198,7 +1514,10 @@ def validate_plan(
     - repeated identifier values, when the identifier's duplicate policy is ERROR;
     - a header or a column that gives amounts another unit or currency, and
       dates and numbers that could be read in two ways;
-    - rows that break one of ``field_orders``, ``field_sums``, or ``field_sizes``.
+    - rows that break one of ``field_orders``, ``field_sums``, ``field_sizes``,
+      or ``field_days``;
+    - two dates or two numbers whose columns could be the other way round,
+      with nothing in the file to say which way is right (``review_swaps``).
 
     What code only doubts goes to ``settled`` instead when a person confirmed
     the mapping: a column that is mostly empty, a rejected column, a tie, or an unused one. So do broken rules between fields
@@ -1299,6 +1618,8 @@ def validate_plan(
         conflicts.append(_check_field_sum(plan, field_sum, specs, raw_table))
     for sizes in validation_config.field_sizes:
         conflicts.append(_check_field_sizes(plan, sizes, specs, raw_table))
+    for rule in validation_config.field_days:
+        conflicts.append(_check_field_days(plan, rule, specs, raw_table))
     unconfirmed = {m.source_column for m in plan.mappings if not m.confirmed}
     for conflict in conflicts:
         if conflict is not None:
@@ -1306,6 +1627,22 @@ def validate_plan(
             decided = not unconfirmed & set(conflict.candidates)
             known = _question(conflict) in seen
             (settled if decided and known else new_issues).append(conflict)
+    if validation_config.review_swaps:
+        # Also the fields of the columns of a broken rule: that asks the same.
+        in_issues = set()
+        for issue in (*plan.issues, *new_issues):
+            in_issues.add(issue.field_name)
+            if issue.field_name is None:
+                in_issues |= {
+                    m.field_name
+                    for m in plan.mappings
+                    if m.source_column in issue.candidates
+                }
+        new_issues.extend(
+            _check_swaps(
+                plan, specs, raw_table, validation_config, ranking_config, in_issues
+            )
+        )
     issues = _with_reasons(plan.issues, new_issues)
     reported = {(issue.field_name, issue.kind) for issue in plan.issues}
     worded = {_question(issue) for issue in issues}

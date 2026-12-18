@@ -4,7 +4,13 @@ Onboarding settings of the tool rentals use case.
 Entry point: :data:`ONBOARDING_CONFIG`.
 """
 
-from ...api import FieldAgentConfig, FieldSizes, OnboardingConfig, ValidationConfig
+from ...api import (
+    FieldAgentConfig,
+    FieldDays,
+    FieldSizes,
+    OnboardingConfig,
+    ValidationConfig,
+)
 
 #: Settings of every tool rentals onboarding run.
 ONBOARDING_CONFIG = OnboardingConfig(
@@ -39,6 +45,18 @@ ONBOARDING_CONFIG = OnboardingConfig(
             FieldSizes(smallest_first=("tax_amount", "total_charge")),
             FieldSizes(smallest_first=("daily_rate", "total_charge")),
             FieldSizes(smallest_first=("damage_fee", "total_charge")),
+        ],
+        # As the descriptions of the two fields say.
+        field_days=[
+            FieldDays(
+                days="days_rented", start="pickup_date", end="return_date", offset=1
+            ),
+            FieldDays(
+                days="days_late",
+                start="due_date",
+                end="return_date",
+                at_least_zero=True,
+            ),
         ],
     ),
 )

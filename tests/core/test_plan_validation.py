@@ -3,6 +3,14 @@ import re
 
 import pytest
 
+from onboarding_arbiter.api import (
+    OnboardingConfig,
+    confirm,
+    fixed_plan_step,
+    onboard,
+    save_plan,
+)
+from onboarding_arbiter.core.agent import AgentConfig, cross_field_facts
 from onboarding_arbiter.core.candidates import (
     RankingConfig,
     build_mapping_context,
@@ -10,19 +18,27 @@ from onboarding_arbiter.core.candidates import (
 )
 from onboarding_arbiter.core.field_spec import Policy
 from onboarding_arbiter.core.mapping_plan import MappingIssue, MappingPlan
-from onboarding_arbiter.core.parsers import DatetimeParser, FloatParser, IntParser
+from onboarding_arbiter.core.parsers import (
+    DateParser,
+    DatetimeParser,
+    FloatParser,
+    IntParser,
+)
 from onboarding_arbiter.core.plan_validation import (
+    FieldDays,
     FieldSizes,
     FieldSum,
     ValidationConfig,
     attach_issue_evidence,
     check_field_relations,
+    describe_field_days,
     describe_field_order,
     describe_field_sizes,
     describe_field_sum,
     validate_plan,
 )
 from onboarding_arbiter.core.read_table import ROW_NO_COLUMN, RawTable
+from onboarding_arbiter.core.sender_note import make_sender_note
 from tests.fixtures import (
     make_fields,
     mapping,
@@ -31,6 +47,7 @@ from tests.fixtures import (
     order_id_spec,
     plan_of,
     quantity_spec,
+    write_file,
     write_table,
 )
 
@@ -471,7 +488,9 @@ class TestFieldOrders:
         date_spec("arrived"),
     )
     ORDER = ("ordered", "shipped", "arrived")
-    CONFIG = ValidationConfig(field_orders=[ORDER])
+    # Columns A, B, and C of a row or two could often be the other way round:
+    # TestSwaps asks about that.
+    CONFIG = ValidationConfig(field_orders=[ORDER], review_swaps=False)
 
     def check(self, tmp_path, rows, **sources):
         table = write_table(tmp_path, "ID\tA\tB\tC\n" + rows)
@@ -628,7 +647,7 @@ class TestFieldSums:
     def check(self, tmp_path, rows, field_sum=SUM, **sources):
         table = write_table(tmp_path, "ID\tA\tB\tC\n" + rows)
         sources = {"net": "A", "tax": "B", "gross": "C", **sources}
-        config = ValidationConfig(field_sums=[field_sum])
+        config = ValidationConfig(field_sums=[field_sum], review_swaps=False)
         plan = plan_of(order_id="ID", **sources)
         plan = validate(self.FIELDS, table, plan, config)
         return attach_issue_evidence(self.FIELDS, table, plan).issues
@@ -751,7 +770,7 @@ class TestFieldSizes:
     def check(self, tmp_path, rows, sizes=SIZES, **sources):
         table = write_table(tmp_path, "ID\tA\tB\tC\n" + rows)
         sources = {"net": "A", "tax": "B", "gross": "C", **sources}
-        config = ValidationConfig(field_sizes=[sizes])
+        config = ValidationConfig(field_sizes=[sizes], review_swaps=False)
         plan = validate(self.FIELDS, table, plan_of(order_id="ID", **sources), config)
         return attach_issue_evidence(self.FIELDS, table, plan).issues
 
@@ -836,6 +855,324 @@ class TestFieldSizes:
         config = ValidationConfig(field_sizes=[FieldSizes(smallest_first=names)])
         with pytest.raises(ValueError, match=re.escape(error)):
             check_field_relations(self.FIELDS, config)
+
+
+def count_spec(field_name: str, **overrides):
+    defaults = dict(required=False, candidate_columns=())
+    return quantity_spec(
+        field_name=field_name, display_name=field_name, **{**defaults, **overrides}
+    )
+
+
+class TestFieldDays:
+    FIELDS = make_fields(
+        order_id_spec(),
+        date_spec("out"),
+        date_spec("due"),
+        date_spec("back"),
+        count_spec("days"),
+        count_spec("late"),
+    )
+    DAYS = FieldDays(days="days", start="out", end="back", offset=1)
+    LATE = FieldDays(days="late", start="due", end="back", at_least_zero=True)
+    RULES = (DAYS, LATE)
+
+    def check(self, tmp_path, rows, rules=RULES, **sources):
+        table = write_table(tmp_path, "ID\tA\tB\tC\tD\tE\n" + rows)
+        columns = {"out": "A", "due": "B", "back": "C", "days": "D", "late": "E"}
+        plan = plan_of(order_id="ID", **{**columns, **sources})
+        config = ValidationConfig(field_days=list(rules), review_swaps=False)
+        plan = validate(self.FIELDS, table, plan, config)
+        return attach_issue_evidence(self.FIELDS, table, plan).issues
+
+    ON_TIME = "1\t2026-01-01\t2026-01-05\t2026-01-05\t5\t0\n"
+    LATE_BACK = "2\t2026-01-01\t2026-01-03\t2026-01-05\t5\t2\n"
+    EARLY_BACK = "3\t2026-01-01\t2026-01-09\t2026-01-02\t2\t0\n"
+    SAME_DAY = "4\t2026-01-01\t2026-01-01\t2026-01-01\t1\t0\n"
+
+    def test_rows_that_count_right(self, tmp_path):
+        rows = self.ON_TIME + self.LATE_BACK + self.EARLY_BACK + self.SAME_DAY
+        assert self.check(tmp_path, rows) == []
+
+    def test_a_wrong_count(self, tmp_path):
+        rows = self.ON_TIME + "2\t2026-01-01\t2026-01-03\t2026-01-05\t4\t2\n"
+        [issue] = self.check(tmp_path, rows)
+        assert (issue.field_name, issue.kind) == (None, "sum_conflict")
+        assert issue.candidates == ["A", "C", "D"]
+        assert issue.message == (
+            "In correct data, days is the number of days from out to back plus 1 in every row. "
+            "With the chosen columns, days (`D`) is not the number of days from out (`A`) to "
+            "back (`C`) plus 1 in 1 of the 2 rows where all of them have a value (row 2)."
+        )
+        assert issue.evidence.sample_columns == [ROW_NO_COLUMN, "A", "C", "D"]
+        assert [r[1:] for r in issue.evidence.sample_rows] == [
+            ["2026-01-01", "2026-01-05", "4"]
+        ]
+        assert issue.sender_text.startswith("days (`D`) is not the number of days")
+        assert "in row 2. That should not happen." in issue.sender_text
+
+    def test_a_count_below_zero(self, tmp_path):
+        """Early back is 0 days late, unless the rule lets the count go below 0."""
+        rows = self.EARLY_BACK
+        assert self.check(tmp_path, rows) == []
+        signed = self.LATE.model_copy(update={"at_least_zero": False})
+        [issue] = self.check(tmp_path, rows, (signed,))
+        assert "late (`E`) is not the number of days from due (`B`)" in issue.message
+        rows = "3\t2026-01-01\t2026-01-09\t2026-01-02\t2\t-7\n"
+        assert self.check(tmp_path, rows, (signed,)) == []
+
+    def test_the_offset(self, tmp_path):
+        exclusive = self.DAYS.model_copy(update={"offset": 0})
+        assert len(self.check(tmp_path, self.ON_TIME, (exclusive,))) == 1
+        rows = "1\t2026-01-01\t2026-01-05\t2026-01-05\t4\t0\n"
+        assert self.check(tmp_path, rows, (exclusive,)) == []
+
+    def test_a_decoy_date_is_caught(self, tmp_path):
+        """A date that keeps every order, but not the count of days late."""
+        # F is when the bill is to be paid: after the day out, as a due date is.
+        rows = "ID\tA\tB\tC\tD\tE\tF\n" + (self.LATE_BACK + self.ON_TIME).replace(
+            "\n", "\t2026-02-01\n"
+        )
+        table = write_table(tmp_path, rows)
+        columns = dict(out="A", due="F", back="C", days="D", late="E")
+        plan = plan_of(order_id="ID", **columns)
+        config = ValidationConfig(field_orders=[("out", "due")], review_swaps=False)
+        assert validate(self.FIELDS, table, plan, config).issues == []
+        config = config.model_copy(update={"field_days": [self.LATE]})
+        [issue] = validate(self.FIELDS, table, plan, config).issues
+        assert "late (`E`) is not the number of days from due (`F`)" in issue.message
+        assert "(row 1)" in issue.message
+
+    def test_empty_and_unreadable_values_and_missing_columns(self, tmp_path):
+        rows = (
+            "1\t2026-01-01\t2026-01-05\t2026-01-05\t\t\n"
+            "2\t2026-01-01\tsoon\tlater\tfive\t2\n"
+            "3\t2026-01-01\t2026-01-05\t2026-01-05\t5\t0\n"
+        )
+        # Left to the executor, which reports such values row by row.
+        assert "sum_conflict" not in {i.kind for i in self.check(tmp_path, rows)}
+        wrong = "1\t2026-01-01\t2026-01-05\t2026-01-05\t9\t9\n"
+        assert len(self.check(tmp_path, wrong)) == 2
+        assert self.check(tmp_path, wrong, out=None, due=None) == []
+
+    def test_description(self):
+        assert describe_field_days(self.DAYS) == (
+            "days is the number of days from out to back plus 1 in every row."
+        )
+        assert describe_field_days(self.LATE) == (
+            "late is the number of days from due to back (0 when that is below 0) in every row."
+        )
+        before = self.DAYS.model_copy(update={"offset": -2})
+        assert "from out to back minus 2 in" in describe_field_days(before)
+
+    def test_agents_are_told(self):
+        specs = [f.value for f in self.FIELDS]
+        config = ValidationConfig(field_days=list(self.RULES))
+        facts = cross_field_facts(specs, AgentConfig(), config)
+        assert facts == [describe_field_days(rule) for rule in self.RULES]
+
+    @pytest.mark.parametrize(
+        "rule, error",
+        [
+            (dict(days="days", start="out", end="out"), "different fields"),
+            (dict(days="days", start="out", end="gone"), "unknown fields: ['gone']"),
+            (dict(days="due", start="out", end="back"), "an int field"),
+            (dict(days="days", start="late", end="back"), "two date fields"),
+            (dict(days="days", start="out", end="at"), "two date fields"),
+        ],
+    )
+    def test_rules_that_cannot_be_checked(self, rule, error):
+        fields = make_fields(
+            *(f.value for f in self.FIELDS),
+            date_spec("at", parser=DatetimeParser(formats=("%Y-%m-%d %H:%M",))),
+        )
+        config = ValidationConfig(field_days=[FieldDays(**rule)])
+        with pytest.raises(ValueError, match=re.escape(error)):
+            check_field_relations(fields, config)
+
+
+class TestSwaps:
+    """Two columns that could be the other way round, and nothing says which."""
+
+    FIELDS = make_fields(
+        order_id_spec(),
+        date_spec("out"),
+        date_spec("due", keywords=("due",)),
+        date_spec("back", keywords=("back",)),
+        date_spec("billed"),
+    )
+    # As for tool rentals: a field due date and a day back after the day out.
+    CONFIG = ValidationConfig(field_orders=[("out", "back", "billed"), ("out", "due")])
+    # Both X and Y are on or after Out.
+    ROWS = (
+        "ID\tOut\tX\tY\n"
+        "1\t2026-01-01\t2026-01-05\t2026-01-03\n"
+        "2\t2026-01-02\t2026-01-02\t2026-01-09\n"
+    )
+
+    def check(self, tmp_path, rows=ROWS, config=CONFIG, plan=None, **sources):
+        table = write_table(tmp_path, rows)
+        if plan is None:
+            plan = plan_of(**{"order_id": "ID", "out": "Out", **sources})
+        return validate(self.FIELDS, table, plan, config)
+
+    @pytest.mark.parametrize("due, back", [("X", "Y"), ("Y", "X")])
+    def test_either_way_round_is_asked(self, tmp_path, due, back):
+        plan = self.check(tmp_path, due=due, back=back, billed=None)
+        assert kinds(plan) == [("due", "ambiguous"), ("back", "ambiguous")]
+        first, second = plan.issues
+        assert first.candidates == [due, back]
+        assert second.candidates == [back, due]
+        assert first.message.startswith(
+            f"`{due}` and `{back}` could hold due and back either way round: swapped,"
+        )
+        assert first.message.endswith(f"The agent took `{due}` for due (0.95): test")
+        assert second.sender_text.endswith("Which of them holds back?")
+
+    def test_one_question_for_each_field(self, tmp_path):
+        """Three dates after the day out, each with a rule of its own that cannot be checked."""
+        fields = make_fields(
+            order_id_spec(), *(date_spec(n) for n in ("out", "a", "b", "c", "y", "z"))
+        )
+        orders = [("out", "a"), ("out", "b", "y"), ("out", "c", "z")]
+        config = ValidationConfig(field_orders=orders)
+        rows = self.ROWS.replace("X\tY", "X\tY\tZ").replace(
+            "2026-01-03\n", "2026-01-03\t2026-01-04\n"
+        )
+        rows = rows.replace("2026-01-09\n", "2026-01-09\t2026-01-02\n")
+        table = write_table(tmp_path, rows)
+        plan = plan_of(order_id="ID", out="Out", a="X", b="Y", c="Z", y=None, z=None)
+        issues = validate(fields, table, plan, config).issues
+        assert [(i.field_name, i.candidates) for i in issues] == [
+            ("a", ["X", "Y", "Z"]),
+            ("b", ["Y", "X", "Z"]),
+            ("c", ["Z", "X", "Y"]),
+        ]
+        assert issues[0].message.startswith(
+            "`X`, `Y` and `Z` could hold a, b and c in another order: swapped,"
+        )
+
+    def test_whatever_the_confidence(self, tmp_path):
+        plan = plan_of(order_id="ID", out="Out", due="X", back="Y", billed=None)
+        for m in plan.mappings:
+            m.confidence = 1.0
+        assert len(self.check(tmp_path, plan=plan).issues) == 2
+
+    def test_a_rule_that_breaks_when_swapped_tells(self, tmp_path):
+        rows = (
+            "ID\tOut\tX\tY\tZ\n"
+            "1\t2026-01-01\t2026-01-05\t2026-01-03\t2026-01-04\n"
+            "2\t2026-01-02\t2026-01-02\t2026-01-09\t2026-01-09\n"
+        )
+        # Back is never after the bill; X is, once.
+        plan = self.check(tmp_path, rows, due="X", back="Y", billed="Z")
+        assert plan.issues == []
+
+    def test_names_tell(self, tmp_path):
+        rows = self.ROWS.replace("X\tY", "Due Day\tBack Day")
+        plan = self.check(tmp_path, rows, due="Due Day", back="Back Day", billed=None)
+        assert plan.issues == []
+        # The other way round the names do not fit: that is asked too.
+        plan = self.check(tmp_path, rows, due="Back Day", back="Due Day", billed=None)
+        assert len(plan.issues) == 2
+
+    def test_values_tell(self, tmp_path):
+        dotted = DateParser(formats=("%Y-%m-%d", "%d.%m.%Y"))
+        fields = make_fields(
+            *(f.value for f in self.FIELDS if f.name != "back"),
+            date_spec("back", parser=dotted),
+        )
+        rows = self.ROWS.replace("2026-01-09", "31.01.2026")
+        table = write_table(tmp_path, rows)
+        plan = plan_of(order_id="ID", out="Out", due="X", back="Y", billed=None)
+        assert validate(fields, table, plan, self.CONFIG).issues == []
+
+    def test_rules_that_say_the_same_of_both_tell_nothing(self, tmp_path):
+        """Two amounts below the total, or a date without any rule."""
+        fields = make_fields(
+            order_id_spec(),
+            *(count_spec(name) for name in ("fee", "tax", "total")),
+        )
+        sizes = [
+            FieldSizes(smallest_first=("fee", "total")),
+            FieldSizes(smallest_first=("tax", "total")),
+        ]
+        table = write_table(tmp_path, "ID\tA\tB\tC\n1\t1\t2\t9\n")
+        plan = plan_of(order_id="ID", fee="A", tax="B", total="C")
+        assert (
+            validate(fields, table, plan, ValidationConfig(field_sizes=sizes)).issues
+            == []
+        )
+        config = ValidationConfig(field_orders=[("out", "back")])
+        plan = self.check(tmp_path, config=config, due="X", back="Y", billed=None)
+        assert plan.issues == []
+
+    def test_a_count_of_days_tells(self, tmp_path):
+        fields = make_fields(*(f.value for f in self.FIELDS), count_spec("days"))
+        rule = FieldDays(days="days", start="out", end="back", offset=1)
+        config = self.CONFIG.model_copy(update={"field_days": [rule]})
+        table = write_table(
+            tmp_path,
+            self.ROWS.replace("\n1\t", "\tD\n1\t", 1)
+            .replace("2026-01-03\n", "2026-01-03\t3\n")
+            .replace("2026-01-09\n", "2026-01-09\t8\n"),
+        )
+        plan = plan_of(
+            order_id="ID", out="Out", due="X", back="Y", billed=None, days="D"
+        )
+        assert validate(fields, table, plan, config).issues == []
+
+    def test_what_is_asked_already_is_not_asked_again(self, tmp_path):
+        plan = plan_of(order_id="ID", out="Out", due="X", back="Y", billed=None)
+        plan.mappings[2].confirmed = True
+        assert self.check(tmp_path, plan=plan).issues == []
+        plan = plan_of(order_id="ID", out="Out", due="X", back="Y", billed=None)
+        plan.mappings[2].confidence = 0.5
+        assert kinds(self.check(tmp_path, plan=plan)) == [("due", "ambiguous")]
+        plan = plan_of(order_id="ID", out="Out", due="X", back="Y", billed=None)
+        plan.issues = [MappingIssue(field_name="back", kind="other", message="hm")]
+        assert kinds(self.check(tmp_path, plan=plan)) == [("back", "other")]
+
+    def test_a_broken_rule_is_asked_once(self, tmp_path):
+        rows = self.ROWS.replace("2026-01-03\n", "2025-12-30\n")
+        plan = self.check(tmp_path, rows, due="X", back="Y", billed=None)
+        assert kinds(plan) == [(None, "order_conflict")]
+
+    def test_can_be_turned_off(self, tmp_path):
+        config = self.CONFIG.model_copy(update={"review_swaps": False})
+        assert (
+            self.check(tmp_path, config=config, due="X", back="Y", billed=None).issues
+            == []
+        )
+
+    def test_a_person_answers(self, tmp_path):
+        path = write_file(tmp_path, self.ROWS)
+        plan = plan_of(order_id="ID", out="Out", due="X", back="Y", billed=None)
+        onboarding_config = OnboardingConfig(validation=self.CONFIG)
+        result = onboard(
+            self.FIELDS,
+            path,
+            mapping_step=fixed_plan_step(plan),
+            onboarding_config=onboarding_config,
+        )
+        assert result.status == "needs_review"
+        note = make_sender_note(result)
+        assert [item.field.label for item in note.questions] == ["due", "back"]
+        assert note.questions[0].problem == (
+            "`X` and `Y` could hold due and back either way round, and nothing "
+            "in the file tells which is which. Which of them holds due?"
+        )
+        saved = save_plan(result, tmp_path / "plan.json")
+        for answer in ({"due": "Y", "back": "X"}, {"due": "X"}):
+            again = confirm(
+                self.FIELDS,
+                saved,
+                answer,
+                accepted=["back"] if len(answer) == 1 else [],
+                onboarding_config=onboarding_config,
+            )
+            assert again.status == "success"
+            assert {i.kind for i in again.plan.settled} == {"ambiguous"}
 
 
 class TestEmptyRequiredColumn:
