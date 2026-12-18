@@ -51,10 +51,21 @@ def prompts(request, tmp_path, monkeypatch):
         ),
         onboarding_config=config,
     )
+    onboard(
+        fields,
+        case.path,
+        mapping_step=baseline_step(
+            "per_field", ScriptedModel(lambda turn: "no"), config
+        ),
+        onboarding_config=config,
+    )
     single, one_shot = models[1].turns[0], models[2].turns[0]
     found = {tuple(fields_of(t)): t.system_prompt for t in models[0].turns}
+    per_field = {("per_field", *fields_of(t)): t.system_prompt for t in models[3].turns}
+    assert len(per_field) == len(fields)
     return fields, {
         **found,
+        **per_field,
         "single": single.system_prompt,
         "one_shot": one_shot.system_prompt,
     }
@@ -73,6 +84,9 @@ def test_long_text_is_explained_where_it_is_decided(prompts):
     fields, texts = prompts
     assert "get_column_values" not in texts["one_shot"]  # it has no tools
     for names, text in texts.items():
+        if isinstance(names, tuple) and names[:1] == ("per_field",):
+            assert "get_column_values" not in text
+            names = names[1:]
         decided = (
             names if isinstance(names, tuple) and names else [f.name for f in fields]
         )

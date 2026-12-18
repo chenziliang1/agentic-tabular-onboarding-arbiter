@@ -196,6 +196,23 @@ def test_the_table_shows_runs_that_broke_off(scripted, capsys):
     assert "do not compare" in note
 
 
+def test_a_field_call_that_broke_off_breaks_the_run(scripted, monkeypatch, capsys):
+    def parse(text):
+        def script(turn):
+            if field_of(turn) == "quantity":
+                return ConnectionError("down")
+            return "no"
+
+        return ScriptedModel(script)
+
+    monkeypatch.setattr(cli, "parse_model", parse)
+    arguments = ["evaluate", "--only", "01-clean.tsv", "--model", "m"]
+    assert cli.main([*arguments, "--mode", "per_field"]) == 1
+    out = capsys.readouterr().out
+    assert "error: field:quantity: ConnectionError: down" in out
+    assert out.strip().splitlines()[-3].endswith("| - | 0 | 1 |")
+
+
 def test_output_is_checked_before_any_run(scripted, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "run_evaluate", lambda *a: pytest.fail("ran"))
     (tmp_path / "file").write_text("x")

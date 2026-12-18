@@ -7,6 +7,10 @@ evaluation only; :func:`~.pipeline.onboard` does not offer them as modes.
   looked at on its own, so whatever takes several columns to decide stays open.
 - ``one_shot``: the first rows of the file and the whole schema in one message
   to a model, which has no tools and must fill in the complete mapping.
+- ``per_field``: one message to a model per target field, with code's shortlist
+  for that field alone. It has no tools and sees neither the other fields nor
+  what was decided for them, so nothing is weighed across fields; it may say
+  that it is not sure.
 
 The first two need no model and give the same answer every time.
 
@@ -16,9 +20,11 @@ Entry point: :func:`baseline_step`, which returns a Mapping Step.
 from __future__ import annotations
 
 import json
+import time
 import typing as T
+from concurrent.futures import ThreadPoolExecutor
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from .agent import (
     MAX_ANSWER_ATTEMPTS,
@@ -29,16 +35,32 @@ from .agent import (
     new_agent,
     no_plan_returned,
     none_to_text,
+    start,
 )
-from .candidates import Candidate, MappingContext, assess_column
+from .candidates import (
+    Candidate,
+    ColumnProfile,
+    FieldContext,
+    MappingContext,
+    assess_column,
+)
+from .field_agent import SubagentsFailedError
 from .field_spec import FieldSpec
-from .mapping_plan import ColumnMapping, MappingIssue, MappingOutcome, MappingPlan
+from .mapping_plan import (
+    AgentRun,
+    ColumnMapping,
+    MappingIssue,
+    MappingOutcome,
+    MappingPlan,
+)
 from .pipeline import MappingStep, OnboardingConfig
 from .read_table import clip_value
-from .templating import TEMPLATES_DIR, render_template
+from .templating import TEMPLATES_DIR, describe_model, render_template
 
 #: The baselines, simplest first.
-Baseline = T.Literal["names", "values", "one_shot"]
+Baseline = T.Literal["names", "values", "one_shot", "per_field"]
+#: Those that need a model.
+MODEL_BASELINES: tuple[Baseline, ...] = ("one_shot", "per_field")
 #: Those made by code alone.
 CODE_BASELINES: tuple[Baseline, ...] = ("names", "values")
 
@@ -48,6 +70,8 @@ ONE_SHOT_PROMPT_TEMPLATE = TEMPLATES_DIR / "one_shot_prompt.md.jinja"
 ONE_SHOT_ROWS = 20
 #: Characters shown of one cell.
 ONE_SHOT_CELL_CHARS = 500
+#: System prompt template of the per-field baseline.
+PER_FIELD_PROMPT_TEMPLATE = TEMPLATES_DIR / "per_field_prompt.md.jinja"
 
 # Name tier of a column whose name says nothing about the field.
 _NO_NAME_MATCH = 4
@@ -233,6 +257,172 @@ def one_shot_step(
     return step
 
 
+class PerFieldBrief(BaseModel):
+    """
+    What the per-field baseline is shown for its one target field: the part of
+    the Mapping Context about it, as a field subagent starts from, but with only
+    the names of the columns off its shortlist.
+    """
+
+    # fmt: off
+    n_rows: int = Field(description="Number of data rows in the file, header excluded.")
+    field: FieldContext = Field(description="The shortlist of the field.")
+    columns: list[ColumnProfile] = Field(description="A profile of every column on the shortlist, in file order.")
+    other_columns: list[str] = Field(description="The names of the other source columns, in file order, without their values. One that is named under further could still be the right one; the values of the others do not fit.")
+    # fmt: on
+
+
+class PerFieldAnswer(BaseModel):
+    """
+    The per-field answer for its one target field.
+    """
+
+    # fmt: off
+    answer: T.Literal["column", "none", "unsure"] = Field(description="column: one source column holds the field; none: the file has no column for it; unsure: you cannot tell which column holds it, or whether one does.")
+    source_column: str | None = Field(default=None, description="For column: its exact name. For unsure: the column you lean towards, or null. For none: null.")
+    confidence: float = Field(ge=0.0, le=1.0, description="How sure you are, 0 to 1.")
+    reason: str = Field(default="", description="Why, citing names and values; for unsure, which columns you hesitate between.")
+    # fmt: on
+
+    _texts = field_validator("reason", mode="before")(none_to_text)
+
+    @model_validator(mode="after")
+    def _column_is_named(self) -> PerFieldAnswer:
+        # A failed validation is sent back to the model, which can mend it.
+        if self.answer == "column" and not self.source_column:
+            raise ValueError('the answer "column" needs its name in source_column')
+        if self.answer == "none":
+            self.source_column = None
+        return self
+
+
+def per_field_brief(spec: FieldSpec, context: MappingContext) -> PerFieldBrief:
+    """
+    The brief of one field: its shortlist, the profiles of the columns on it,
+    and the names of all the others.
+    """
+    (field,) = [f for f in context.fields if f.field_name == spec.field_name]
+    listed = {c.column for c in field.candidates}
+    return PerFieldBrief(
+        n_rows=context.n_rows,
+        field=field,
+        columns=[p for p in context.columns if p.column in listed],
+        other_columns=[p.column for p in context.columns if p.column not in listed],
+    )
+
+
+def build_per_field_prompts(
+    spec: FieldSpec, context: MappingContext, config: OnboardingConfig
+) -> tuple[str, str]:
+    """
+    The system prompt and the message of the per-field call about one field.
+    """
+    system_prompt = render_template(
+        PER_FIELD_PROMPT_TEMPLATE,
+        spec=spec,
+        tools=[],
+        context_fields=describe_model(PerFieldBrief),
+        review_threshold=config.validation.review_threshold_for(spec),
+        extra_instructions=config.agent.extra_instructions,
+    )
+    brief = per_field_brief(spec, context).model_dump_json(indent=2)
+    message = (
+        "What code worked out about the uploaded file:\n\n"
+        f"```json\n{brief}\n```\n\nDecide `{spec.field_name}`."
+    )
+    return system_prompt, message
+
+
+def _per_field_decision(
+    spec: FieldSpec, answer: PerFieldAnswer | None, run: AgentRun
+) -> ColumnMapping | MappingIssue:
+    """
+    A mapping or an issue from one per-field answer.
+    """
+    name = spec.field_name
+    if answer is None:
+        return MappingIssue(
+            field_name=name,
+            kind="other",
+            message=f"the model gave no answer for this field: {run.error}",
+            suggestion="retry the upload; if it keeps failing, report it to the platform team",
+        )
+    reason = answer.reason.strip()
+    if answer.answer == "unsure":
+        return MappingIssue(
+            field_name=name,
+            kind="ambiguous",
+            candidates=[answer.source_column] if answer.source_column else [],
+            message=reason or "the model was not sure and gave no reason",
+            confidence=answer.confidence,
+        )
+    if answer.answer == "none" and spec.required:
+        return MappingIssue(
+            field_name=name,
+            kind="no_candidate",
+            message=reason or "the model found no column",
+            confidence=answer.confidence,
+        )
+    # Plan validation asks about a column, or an optional field left out, of
+    # low confidence.
+    return ColumnMapping(
+        field_name=name,
+        source_column=answer.source_column,
+        confidence=answer.confidence,
+        rationale=reason or "the model gave no reason",
+    )
+
+
+def per_field_step(
+    model: ModelSource, onboarding_config: OnboardingConfig | None = None
+) -> MappingStep:
+    """
+    A Mapping Step that asks a model about each target field on its own, in
+    parallel, as many at a time as there are field subagents. Each call sees
+    that field and code's shortlist for it, has no tools, and knows nothing of
+    the other calls, so a column can end up in two fields; plan validation
+    catches that.
+
+    :raises SubagentsFailedError: when every call broke off, such as by a
+        network error.
+    """
+    config = onboarding_config or OnboardingConfig()
+
+    def step(session: OnboardingSession, context: MappingContext) -> MappingOutcome:
+        started = time.perf_counter()
+        specs = list(session.specs.values())
+
+        def decide(spec: FieldSpec) -> tuple[PerFieldAnswer | None, AgentRun]:
+            system_prompt, message = build_per_field_prompts(spec, context, config)
+            # As for one_shot, the turns after the first are for a reply in the
+            # wrong format.
+            _, answer, run = start(
+                lambda: new_agent(model, system_prompt, []),
+                message,
+                PerFieldAnswer,
+                max_turns=1 + MAX_ANSWER_ATTEMPTS,
+            )
+            run.name = f"field:{spec.field_name}"
+            return answer, run
+
+        with ThreadPoolExecutor(max_workers=config.field_agent.max_workers) as pool:
+            results = list(pool.map(decide, specs))
+        runs = [run for _, run in results]
+        if all(run.stop_reason == "exception" for run in runs):
+            raise SubagentsFailedError(
+                f"all {len(runs)} calls failed; the first one with: {runs[0].error}"
+            )
+        decisions = [
+            _per_field_decision(spec, answer, run)
+            for spec, (answer, run) in zip(specs, results, strict=True)
+        ]
+        agent_run = AgentRun.combine(runs, seconds=time.perf_counter() - started)
+        agent_run.name = "per_field"
+        return MappingOutcome(plan=_plan(decisions), agent_run=agent_run)
+
+    return step
+
+
 def baseline_step(
     baseline: Baseline,
     model: ModelSource | None = None,
@@ -241,15 +431,17 @@ def baseline_step(
     """
     The Mapping Step of one baseline.
 
-    :param model: needed by ``one_shot`` only.
+    :param model: needed by ``one_shot`` and ``per_field`` only.
     :raises ValueError: for an unknown baseline, or a missing model.
     """
     if baseline == "names":
         return names_step
     if baseline == "values":
         return values_step
-    if baseline != "one_shot":
+    if baseline not in MODEL_BASELINES:
         raise ValueError(f"unknown baseline {baseline!r}")
     if model is None:
-        raise ValueError("the one_shot baseline needs a model")
+        raise ValueError(f"the {baseline} baseline needs a model")
+    if baseline == "per_field":
+        return per_field_step(model, onboarding_config)
     return one_shot_step(model, onboarding_config)
