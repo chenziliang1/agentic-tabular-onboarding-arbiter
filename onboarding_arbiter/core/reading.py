@@ -60,7 +60,7 @@ _PROBE = datetime.datetime(2026, 10, 25, 13, 45, 30)
 #: Settings that a reading may change.
 READING_SETTINGS = frozenset({"formats", "decimal_comma", "allow_thousands_sep"})
 #: Words for the half of the day, after a 12-hour clock.
-_HALF_DAY = re.compile(r"\b(?:AM|PM|am|pm|AM/PM|am/pm)\b")
+_HALF_DAY = re.compile(r"(?:AM|PM|am|pm)(?:/(?:AM|PM|am|pm))?\b")
 
 
 def format_in_words(fmt: str) -> str:
@@ -92,7 +92,11 @@ def _date_reading(parser: DateParser | DatetimeParser, text: str) -> dict[str, T
     try:
         written = _PROBE.strftime(fmt)
         read = datetime.datetime.strptime(written, fmt)
-    except (ValueError, re.error) as e:
+    except re.error as e:
+        raise ValueError(
+            f"{text!r} is no way to write a date: it has a part twice"
+        ) from e
+    except ValueError as e:
         raise ValueError(f"{text!r} is no way to write a date: {e}") from e
     if read.date() != _PROBE.date():
         raise ValueError(

@@ -63,6 +63,18 @@ class TestWhatAPersonWrites:
             with pytest.raises(ValueError):
                 parse_reading(stamp, text)
 
+    @pytest.mark.parametrize(
+        "text, fmt",
+        [
+            ("DD/MM/YYYY hh:mm AM/PM", "%d/%m/%Y %I:%M %p"),
+            ("DD/MM/YYYY h:mm am/pm", "%d/%m/%Y %I:%M %p"),
+            ("DD/MM/YYYY hh:mmAM", "%d/%m/%Y %I:%M%p"),
+        ],
+    )
+    def test_a_12_hour_clock_written_am_pm(self, text, fmt):
+        stamp = spec("sent", DatetimeParser(formats=("%m/%d/%Y %I:%M %p",)))
+        assert parse_reading(stamp, text)["formats"][0] == fmt
+
     @pytest.mark.parametrize("text", ["MM/YYYY", "DD/MM", "soon", "DD/DD/YYYY"])
     def test_no_date(self, text):
         with pytest.raises(ValueError):
@@ -208,6 +220,23 @@ class TestAnswers:
                 FIELDS, saved, {}, ["order_id", "sent"], readings={"net": "1.234,56"}
             )
 
+    def test_no_decimal_comma_is_offered_for_excel_number_cells(self, tmp_path):
+        import xlsxwriter
+
+        path = tmp_path / "a.xlsx"
+        book = xlsxwriter.Workbook(path)
+        sheet = book.add_worksheet()
+        sheet.write_row(0, 0, ["ID", "Sent", "Net", "Qty"])
+        sheet.write_row(1, 0, ["A", "10/25/2026", "1.101", 3])
+        sheet.write_row(2, 0, ["B", "10/25/2026", "2.250", 4])
+        book.close()
+        plan = plan_of(order_id="ID", sent="Sent", back=None, net="Net")
+        result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
+        (issue,) = [i for i in result.plan.issues if i.kind == "unclear_values"]
+        assert "1.101" in issue.message
+        assert "--read" not in issue.suggestion
+        assert "--accept them" in issue.suggestion
+
 
 class TestOneWayForTheWholeFile:
     PLAN = dict(order_id="ID", sent="Sent", back="Back", net="Net")
@@ -232,6 +261,40 @@ class TestOneWayForTheWholeFile:
         (issue,) = result.plan.issues
         assert issue.kind == "unclear_values" and issue.candidates == ["Sent"]
         assert "21/05/2026" in issue.message
+
+    def test_a_column_read_the_other_way_is_in_the_one_way_answer(self, tmp_path):
+        """Back is clear once read day first; Sent may not be accepted month first."""
+        rows = [(f"0{day}/02/2026", f"2{day}/05/2026") for day in range(1, 7)]
+        saved = self.start(tmp_path, rows)
+        result = confirm(
+            FIELDS, saved, {}, ["order_id", "net"], readings={"back": "DD/MM/YYYY"}
+        )
+        (issue,) = result.plan.issues
+        assert "`Back` as DD/MM/YYYY" in issue.message
+        assert "--accept" not in issue.suggestion
+        assert (
+            "--read sent=DD/MM/YYYY --read back=DD/MM/YYYY or "
+            "--read sent=MM/DD/YYYY --read back=MM/DD/YYYY"
+        ) in issue.suggestion
+
+    def test_formats_of_the_same_order_are_one_way(self, tmp_path):
+        """MM/DD/YYYY and MM/DD/YY put the month first both."""
+        dates = DateParser(formats=("%m/%d/%Y", "%m/%d/%y"))
+        fields = make_fields(
+            order_id_spec(),
+            spec("sent", dates),
+            spec("back", dates, required=False),
+            spec("net", MONEY),
+        )
+        text = "ID,Sent,Back,Net\n" + "".join(
+            f"R{day},01/0{day}/2026,01/0{day}/26,1.50\n" for day in range(1, 7)
+        )
+        path = write_file(tmp_path, text, "orders.csv")
+        plan = plan_of(**self.PLAN)
+        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+        (issue,) = result.plan.issues
+        assert "different ways" not in issue.message
+        assert "--accept them" in issue.suggestion
 
     def test_columns_read_two_ways_get_one_way_for_all(self, tmp_path):
         rows = [(f"0{day}/02/2026", f"0{day}/05/2026") for day in range(1, 7)]

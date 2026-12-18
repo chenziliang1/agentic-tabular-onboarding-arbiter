@@ -507,6 +507,12 @@ class TestUnusedColumnsAreEvidence:
         found = self.find(tmp_path, spec, f"{used}\t{unused}")
         assert len(found) == n_found
 
+    def test_dates_that_fit_only_the_other_way(self, tmp_path):
+        """Before any reading, 13/10 in an unused column speaks against 10/02."""
+        rows = [f"10/0{day}/2026\t1{day}/10/2026" for day in range(3, 8)]
+        (found,) = self.find(tmp_path, date_spec("sent"), *rows)
+        assert found.against == "13/10/2026"
+
 
 def test_number_cells_have_one_reading(tmp_path):
     rows = {"ID": ["a", "b"], "Net": [1.125, 2.375], "Text": ["1.125", "2.375"]}

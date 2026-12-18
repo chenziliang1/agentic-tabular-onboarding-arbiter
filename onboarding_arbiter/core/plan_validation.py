@@ -46,6 +46,7 @@ from .notation import (
     header_conflict,
     header_rules_out,
     spec_for_column,
+    ways_of,
 )
 from .parsers import FloatParser, IntParser
 from .read_table import ROW_NO_COLUMN, RawTable
@@ -974,11 +975,14 @@ def _check_second_readings(
     """
     kinds: dict[str, list[tuple[str, FieldSpec]]] = {"dates": [], "numbers": []}
     names: dict[str, str] = {}
+    answered = set()  # columns with a person's reading
     for mapping in plan.mappings:
         spec, column = specs.get(mapping.field_name), mapping.source_column
         if spec is None or column not in raw_table.columns:
             continue
         names[column] = mapping.field_name
+        if mapping.reading:
+            answered.add(column)
         if _is_time(spec):
             kinds["dates"].append((column, spec))
         elif isinstance(spec.parser, (FloatParser, IntParser)):
@@ -1000,19 +1004,28 @@ def _check_second_readings(
             suggestion = "Write the numbers without a mark for thousands, and say which mark is the decimal one."
         if first.against is not None:
             why = f"`{first.against}` makes sense only the other way"
+        # Excel number cells have a decimal point: no decimal comma for the file.
+        no_comma = kind == "numbers" and raw_table.number_cells
         others = [
-            f"--read {names[r.column]}={r.other}" for r in found if r.other is not None
+            f"--read {names[r.column]}={r.other}"
+            for r in found
+            if r.other is not None and not no_comma
         ]
         hint = suggestion
-        ways = {r.column: r.way for r in found if r.way is not None}
-        if len(set(ways.values())) > 1:
-            now = ", ".join(f"`{column}` as {way}" for column, way in ways.items())
+        ways = _ways(found, mapped, answered, raw_table)
+        if len({_comes_first(way) for way, _ in ways.values()}) > 1:
+            now = ", ".join(f"`{column}` as {way}" for column, (way, _) in ways.items())
             why = f"{why}; and they are now read in different ways: {now}"
-            hint = f"A file is written in one way: answer {_one_way(found, names)}. {suggestion}"
+            hint = f"A file is written in one way: answer {_one_way(ways, names)}. {suggestion}"
         elif others:
             hint = (
                 f"If they are written the other way, answer {' '.join(others)}; if they are read "
                 f"right, --accept them. {suggestion}"
+            )
+        elif no_comma:
+            hint = (
+                "If they are read right, --accept them; if not, ask for the file again: its "
+                f"number cells have a decimal point, so it cannot be read with a decimal comma. {suggestion}"
             )
         in_words = " and ".join(map(raw_table.in_words, columns))
         issues.append(
@@ -1035,17 +1048,37 @@ def _check_second_readings(
     return issues
 
 
-def _one_way(found: list[SecondReading], names: dict[str, str]) -> str:
+def _ways(
+    found: list[SecondReading],
+    mapped: list[tuple[str, FieldSpec]],
+    answered: set[str],
+    raw_table: RawTable,
+) -> dict[str, tuple[str, str]]:
+    """
+    How each column is read now and the other way: those in question, and
+    those a person gave a reading for, which may be read another way.
+    """
+    asked = {r.column: (r.way, r.other) for r in found if r.way and r.other}
+    ways = {}
+    for column, spec in mapped:
+        if column in asked:
+            ways[column] = asked[column]
+        elif column in answered:
+            both = ways_of(spec)
+            number = isinstance(spec.parser, FloatParser)
+            if both is not None and not (number and column in raw_table.number_columns):
+                ways[column] = both
+    return ways
+
+
+def _one_way(ways: dict[str, tuple[str, str]], names: dict[str, str]) -> str:
     """The same reading for every column, once one way round and once the other."""
     choices = []
     for first in (True, False):
         answers = []
-        for reading in found:
-            if reading.way is None or reading.other is None:
-                continue
-            ways = (reading.way, reading.other)
-            pick = [way for way in ways if _comes_first(way) == first]
-            answers.append(f"--read {names[reading.column]}={(pick or ways)[0]}")
+        for column, both in ways.items():
+            pick = [way for way in both if _comes_first(way) == first]
+            answers.append(f"--read {names[column]}={(pick or both)[0]}")
         choices.append(" ".join(answers))
     return " or ".join(dict.fromkeys(choices))
 
@@ -1243,6 +1276,12 @@ def validate_plan(
         if issue.kind == "unclear_values":
             # An agent's doubt may be another one, and the person has to have seen both.
             known = _question(issue) in worded
+            if known and issue.topic and issue.field_name is not None:
+                # Asked before: worded as it stands now, such as after a reading.
+                issues = [
+                    issue if _question(old) == _question(issue) else old
+                    for old in issues
+                ]
         if issue.field_name is None and issue.topic:
             # Asked about one column before, and now about more: one question.
             issues = [

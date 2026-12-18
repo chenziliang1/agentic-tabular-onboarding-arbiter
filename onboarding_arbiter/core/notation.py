@@ -903,6 +903,35 @@ def _is_telling(spec: FieldSpec, raw_table: RawTable, column: str) -> bool:
     return bool(filled) and sum(filled) >= MIN_TELLING_RATE * len(filled)
 
 
+def _other_order(spec: FieldSpec) -> FieldSpec | None:
+    """The field read with day and month the other way round; None for numbers."""
+    parser = spec.parser
+    if not isinstance(parser, (DateParser, DatetimeParser)):
+        return None
+    formats = [_swap_day_and_month(fmt) or fmt for fmt in parser.formats]
+    if formats == list(parser.formats):
+        return None
+    parser = parser.model_copy(update={"formats": tuple(formats)})
+    return spec.model_copy(update={"parser": parser})
+
+
+def ways_of(spec: FieldSpec) -> tuple[str, str] | None:
+    """
+    How a field reads day and month, or which mark is the decimal one, and
+    the other way, as a person writes them; None when there is no other way.
+    """
+    parser = spec.parser
+    if isinstance(parser, FloatParser):
+        ways = ("1.234,56", "1,234.56")
+        return ways if parser.decimal_comma else (ways[1], ways[0])
+    if isinstance(parser, (DateParser, DatetimeParser)):
+        for fmt in parser.formats:
+            other = _swap_day_and_month(fmt)
+            if other is not None:
+                return format_in_words(fmt), format_in_words(other)
+    return None
+
+
 def find_second_readings(
     columns: T.Iterable[tuple[str, FieldSpec]],
     raw_table: RawTable,
@@ -917,7 +946,8 @@ def find_second_readings(
     numbers written as text.
 
     :param columns: date columns only, or number columns only, with their fields.
-    :param unused: columns that feed no field; they are evidence all the same.
+    :param unused: columns that feed no field; they are evidence all the same,
+        with day and month either way round.
     """
     specs = {
         column: spec
@@ -933,10 +963,12 @@ def find_second_readings(
     if all(reading.either is None for reading in readings.values()):
         return []
     evidence = list(readings.values())
+    # An unused column may make sense only with day and month the other way.
+    swapped = [s for spec in specs.values() if (s := _other_order(spec)) is not None]
     for column in unused:
         if column in raw_table.number_columns:
             continue
-        for spec in specs.values():
+        for spec in [*specs.values(), *swapped]:
             if _is_telling(spec, raw_table, column):
                 evidence.append(_read_column(spec, raw_table, column))
                 break
