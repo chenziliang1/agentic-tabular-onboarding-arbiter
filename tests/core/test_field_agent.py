@@ -4,11 +4,15 @@ import threading
 import pytest
 
 from onboarding_arbiter.core.agent import AgentConfig, OnboardingSession
-from onboarding_arbiter.core.candidates import build_mapping_context
+from onboarding_arbiter.core.candidates import RankingConfig, build_mapping_context
 from onboarding_arbiter.core.dossier import Dossier
 from onboarding_arbiter.core.field_agent import (
+    SAME_ROW_CHARS,
+    SAME_ROWS,
     FieldAgentConfig,
     SubagentsFailedError,
+    assign_fields,
+    build_field_user_prompt,
     check_field_groups,
     run_field_agents,
 )
@@ -19,6 +23,7 @@ from tests.fixtures import (
     note_spec,
     order_date_spec,
     order_id_spec,
+    ship_date_spec,
     write_table,
 )
 from tests.scripted_model import ScriptedModel, call
@@ -228,6 +233,8 @@ class TestGroups:
         assert "`order_id`" not in others
         assert "GroupReport" not in single
         assert "You study one target field" in single
+        assert "`same_rows`" in group
+        assert "`same_rows`" not in single
 
     def test_a_missing_report_is_asked_for_again(self, run):
         tries = []
@@ -349,3 +356,75 @@ def test_templates_may_use_the_names_for_one_field(run, tmp_path):
     first, second, _ = run.model.turns
     assert "Study order_id" in first.user_text
     assert "0.85" in second.system_prompt
+
+
+class TestSameRows:
+    """A group sees a few rows of the file across all of its candidates."""
+
+    FIELDS = make_fields(order_date_spec(), ship_date_spec(), note_spec())
+
+    @staticmethod
+    def table(tmp_path, n_rows=40):
+        lines = ["Ref\tPlaced\tShipped\tRemark"]
+        for i in range(1, n_rows + 1):
+            # Every third row has no dates; the remark is long.
+            dates = ("", "") if i % 3 == 0 else (f"2026-01-{i % 28 + 1:02}",) * 2
+            lines.append(f"R{i}\t{dates[0]}\t{dates[1]}\t" + "word " * 30)
+        return write_table(tmp_path, "\n".join(lines) + "\n")
+
+    def briefs(self, raw_table, group=("order_date", "ship_date"), **ranking):
+        agents = FieldAgentConfig(groups={"steps": group})
+        config = RankingConfig(sample_size=5, **ranking)
+        context = build_mapping_context(self.FIELDS, raw_table, ranking_config=config)
+        texts = {
+            a.run_name: build_field_user_prompt(
+                a, context, agents, raw_table=raw_table, ranking_config=config
+            )
+            for a in assign_fields(self.FIELDS, agents.groups)
+        }
+        return {
+            name: json.loads(text.split("```json")[1].split("```")[0])
+            for name, text in texts.items()
+        }
+
+    def test_values_of_one_row_stand_together(self, tmp_path):
+        raw_table = self.table(tmp_path)
+        brief = self.briefs(raw_table)["group:steps"]
+        rows = brief["same_rows"]
+        assert len(rows) == SAME_ROWS
+        assert [r["row_no"] for r in rows] == sorted(r["row_no"] for r in rows)
+        listed = [c["column"] for c in brief["columns"]]
+        assert {"Placed", "Shipped"} <= set(listed)
+        cells = raw_table.df.to_dicts()
+        for row in rows:
+            assert list(row["values"]) == listed
+            cell = cells[row["row_no"] - 1]
+            assert row["values"]["Placed"] == cell["Placed"]
+            assert row["values"]["Placed"]  # rows without dates are skipped
+            assert row["values"]["Shipped"] == cell["Shipped"]
+
+    def test_the_same_seed_draws_the_same_rows(self, tmp_path):
+        raw_table = self.table(tmp_path)
+
+        def drawn(**ranking):
+            rows = self.briefs(raw_table, **ranking)["group:steps"]["same_rows"]
+            return [r["row_no"] for r in rows]
+
+        assert drawn() == drawn()
+        assert drawn() != drawn(random_seed=7)
+
+    def test_long_values_are_cut(self, tmp_path):
+        briefs = self.briefs(self.table(tmp_path), group=("order_date", "note"))
+        rows = briefs["group:steps"]["same_rows"]
+        remark = rows[0]["values"]["Remark"]
+        assert remark.startswith("word word")
+        assert remark.endswith("[150 characters in all]")
+        assert len(remark) < SAME_ROW_CHARS + 30
+
+    def test_none_when_every_row_is_shown(self, tmp_path):
+        brief = self.briefs(self.table(tmp_path, n_rows=5))["group:steps"]
+        assert brief["same_rows"] == []
+
+    def test_a_field_on_its_own_has_none(self, tmp_path):
+        briefs = self.briefs(self.table(tmp_path))
+        assert "same_rows" not in briefs["field:note"]

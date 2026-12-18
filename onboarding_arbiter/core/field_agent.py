@@ -10,6 +10,7 @@ Entry point: :func:`run_field_agents`.
 from __future__ import annotations
 
 import enum
+import random
 import re
 import typing as T
 from concurrent.futures import ThreadPoolExecutor
@@ -30,7 +31,7 @@ from .agent import (
     sum_attempts,
     tool_summary,
 )
-from .candidates import ColumnProfile, FieldContext, MappingContext
+from .candidates import ColumnProfile, FieldContext, MappingContext, RankingConfig
 from .dossier import (
     Dossier,
     FieldAnalysis,
@@ -41,8 +42,9 @@ from .dossier import (
 )
 from .field_spec import FieldSpec, iter_field_specs
 from .mapping_plan import AgentRun
+from .parsers import DEFAULT_NULL_TOKENS
 from .plan_validation import ValidationConfig
-from .read_table import ROW_NO_COLUMN, clip_value
+from .read_table import ROW_NO_COLUMN, RawTable, clip_value
 from .templating import TEMPLATES_DIR, describe_model, render_template
 from .workspace import TABLE_NAME
 
@@ -174,6 +176,63 @@ class FieldBrief(BaseModel):
     # fmt: on
 
 
+#: Rows of a group's sample of the same rows.
+SAME_ROWS = 8
+#: Characters shown of each of their values.
+SAME_ROW_CHARS = 60
+
+
+class SampledRow(BaseModel):
+    """
+    One row of the file, across a group's candidate columns.
+    """
+
+    # fmt: off
+    row_no: int = Field(description="Row number in the file.")
+    values: dict[str, str | None] = Field(description="Raw value of each column, cut when long. Null is a missing cell and an empty string an empty one.")
+    # fmt: on
+
+
+class GroupBrief(FieldBrief):
+    """
+    What a subagent of a group of fields starts from.
+    """
+
+    # fmt: off
+    same_rows: list[SampledRow] = Field(description="A few rows drawn at random, in row order, with the value of every column on these shortlists, so that you can read the columns of one record side by side; the samples under columns come from different rows. Empty when those samples already show every row. A few rows only show what to check with a tool.")
+    # fmt: on
+
+
+def _same_rows(
+    raw_table: RawTable, columns: list[str], group: str, seed: int
+) -> list[SampledRow]:
+    """
+    :data:`SAME_ROWS` rows with a value in at least one of the columns, drawn
+    with a seed from ``seed`` and the group's name.
+    """
+    df = raw_table.df.select(ROW_NO_COLUMN, *columns)
+    filled = [
+        row
+        for row in df.iter_rows()
+        if any(
+            v is not None and v.strip().lower() not in DEFAULT_NULL_TOKENS
+            for v in row[1:]
+        )
+    ]
+    rng = random.Random(f"{seed}:{group}")
+    chosen = sorted(rng.sample(range(len(filled)), min(SAME_ROWS, len(filled))))
+    return [
+        SampledRow(
+            row_no=filled[i][0],
+            values={
+                c: clip_value(v, SAME_ROW_CHARS)
+                for c, v in zip(columns, filled[i][1:], strict=True)
+            },
+        )
+        for i in chosen
+    ]
+
+
 class SubagentsFailedError(RuntimeError):
     """
     No subagent got through and at least one broke off, which points at the model
@@ -206,7 +265,9 @@ def build_field_system_prompt(
         tools=[tool_summary(agent_tool) for agent_tool in tools],
         table_name=TABLE_NAME,
         row_no_column=ROW_NO_COLUMN,
-        context_fields=describe_model(FieldBrief),
+        context_fields=describe_model(
+            FieldBrief if assignment.group is None else GroupBrief
+        ),
         thresholds=thresholds,
         review_threshold=thresholds[specs[0].field_name],
         allow_column_reuse=validation_config.allow_column_reuse,
@@ -221,10 +282,14 @@ def build_field_user_prompt(
     assignment: Assignment,
     context: MappingContext,
     field_agent_config: FieldAgentConfig,
+    *,
+    raw_table: RawTable,
+    ranking_config: RankingConfig,
 ) -> str:
     """
     Render the user message of one subagent. It sees the candidates of its own
-    fields only: every other column would be noise, times the subagents.
+    fields only: every other column would be noise, times the subagents. A
+    group also sees a few rows across all of its candidates.
     """
     names = [spec.field_name for spec in assignment.specs]
     fields = [f for f in context.fields if f.field_name in names]
@@ -235,6 +300,16 @@ def build_field_user_prompt(
         columns=[p for p in context.columns if p.column in listed],
         other_columns=[_glimpse(p) for p in context.columns if p.column not in listed],
     )
+    if assignment.group is not None:
+        # Where every row is shown, the samples line up already.
+        shown = all(len(p.samples) == context.n_rows for p in brief.columns)
+        same_rows = []
+        if not shown:
+            columns = [p.column for p in brief.columns]
+            same_rows = _same_rows(
+                raw_table, columns, assignment.group, ranking_config.random_seed
+            )
+        brief = GroupBrief(**dict(brief), same_rows=same_rows)
     return render_template(
         field_agent_config.user_prompt_template or FIELD_USER_PROMPT_TEMPLATE,
         field_names=names,
@@ -334,7 +409,13 @@ def _run_one(
 
         _, answer, run = start(
             build,
-            build_field_user_prompt(assignment, context, field_agent_config),
+            build_field_user_prompt(
+                assignment,
+                context,
+                field_agent_config,
+                raw_table=session.raw_table,
+                ranking_config=session.ranking_config,
+            ),
             FieldReport if assignment.group is None else GroupReport,
             max_turns=field_agent_config.max_turns,
         )
