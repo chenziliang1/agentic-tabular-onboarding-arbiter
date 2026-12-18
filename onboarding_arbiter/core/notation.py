@@ -23,6 +23,7 @@ import re
 import typing as T
 import unicodedata
 
+from . import header_words
 from .field_spec import CAMEL_TOKEN_PATTERN, FieldSpec
 from .parsers import PERCENT, DateParser, DatetimeParser, FloatParser, IntParser
 from .read_table import RawTable
@@ -84,7 +85,9 @@ _UNITS: dict[str, dict[str, str]] = {
     },
     "scale": {
         "k": "k, thousand, thousands, thsd, tsd, 000, 000s, 1000, 千",
-        "m": "m, mm, mn, mio, mil, million, millions, 百万",
+        "m": "m, mm, mn, mio, million, millions, 百万",
+        # A million in English, a thousand in Spanish and Portuguese.
+        "mil": "mil",
         "bn": "bn, billion, billions",
         "cent": "cent, cents, pence, 分",
         "dozen": "doz, dozen, dozens, 打",
@@ -94,16 +97,26 @@ _UNITS: dict[str, dict[str, str]] = {
         "亿": "亿",
     },
 }
+for _kind, _more in header_words.UNITS.items():
+    for _unit, _spellings in _more.items():
+        _known = _UNITS[_kind].get(_unit)
+        _UNITS[_kind][_unit] = f"{_known}, {_spellings}" if _known else _spellings
 #: Ways to write a scale that mean it only beside a currency or on their own.
-_SHORT_SCALES = frozenset("k m mm mn mil bn 1000".split())
+_SHORT_SCALES = frozenset("k m mm mn mil bn 1000".split()) | header_words.SHORT_SCALES
 #: Those that are just as well something else where no money is involved: metres.
-_OTHER_THAN_MONEY = frozenset("m mm mil".split())
+_OTHER_THAN_MONEY = frozenset("m mm mil".split()) | header_words.OTHER_THAN_MONEY
 #: Units that are also ordinary words: outside brackets they count at the end.
-_ALSO_WORDS = frozenset("min sec second st stone foot yard mt mi ha gr".split())
+_ALSO_WORDS = (
+    frozenset("min sec second st stone foot yard mt mi ha gr".split())
+    | header_words.ALSO_WORDS
+)
 #: Outside brackets these say which period is meant: "Revenue this year".
-_PERIODS = frozenset("day week month year wk yr".split())
+_PERIODS = frozenset("day week month year wk yr".split()) | header_words.PERIODS
 #: Words that may stand beside a unit in its brackets: "(in kg)", "(net, t)".
-_FILLERS = frozenset("in of the unit units net gross approx est total 单位".split())
+_FILLERS = (
+    frozenset("in of the unit units net gross approx est total 单位".split())
+    | header_words.FILLERS
+)
 
 #: The currencies that a header may name by code. The others are short words
 #: too often; a column of codes may hold any of them.
@@ -140,15 +153,36 @@ _CURRENCY_SIGNS: dict[str, str] = {
     "₹, rs": "INR",
     "₩": "KRW",
     "kr": "SEK NOK DKK",
-}
+} | header_words.CURRENCIES
 
 _BRACKETS = re.compile(r"[(\[{【〔]([^)\]}】〕]*)[)\]}】〕]")
 _CJK = re.compile(r"[\u3400-\u9fff]+")
+_KANA_HANGUL = re.compile(
+    r"[\u3040-\u30ff\u3130-\u318f\uac00-\ud7af]+|[^\u3040-\u30ff\u3130-\u318f\uac00-\ud7af]+"
+)
+_KOREAN = re.compile(
+    f"({'|'.join(header_words.KOREAN_SCALES)})({'|'.join(header_words.KOREAN_CURRENCIES)})"
+)
+_IN = header_words.IN
+
+
+def _fold(text: str) -> str:
+    """Latin letters without their accents: ``année`` is read as ``annee``."""
+    if text.isascii():
+        return text
+    folded = []
+    for char in text:
+        parts = unicodedata.normalize("NFD", char)
+        folded.append(parts[0] if len(parts) > 1 and parts[0].isascii() else char)
+    return "".join(folded)
+
+
 _TOKENS = re.compile(
     r"(?<![A-Za-z])(?:us|cdn|can|ca|c|au|a|nz|hk|sg|s|r|mx|nt)\$|[$€£¥₹₩%/&]"
     r"|(?P<thousands>(?<![\d.,])['’]?000(?:['’]?s)?(?!\d)"
     r"|(?<![^\W_])[x×]\s?1,?000(?!\d)|(?<![\d.,])1,?000['’]?s\b)"
     r"|(?P<thousand>(?<![\d.,])1,?000(?![\d.,]*\d))"
+    r"|(?P<tsd>(?<![^\W\d_])t(?=€))"
     r"|\d+|[^\W\d_]+",
     re.IGNORECASE,
 )
@@ -169,15 +203,23 @@ def _split_word(word: str) -> list[str]:
         return [lower]
     if _CJK.search(word):
         parts: list[str] = []
-        for piece in re.findall(r"[\u3400-\u9fff]+|[^\u3400-\u9fff]+", word):
-            chinese = _CJK.fullmatch(piece) is not None
+        for piece in re.findall(
+            r"[\u3400-\u9fff]+[\u3041-\u309f]*|[^\u3400-\u9fff]+", word
+        ):
+            chinese = _CJK.match(piece) is not None
             parts += _split_chinese(piece) if chinese else _split_word(piece)
         return parts
     joined = _JOINED.fullmatch(lower)
     if joined is not None:
         before = "thousand" if joined[1] == "t" else joined[1]
         return [part for part in (before, joined[2], joined[3]) if part]
-    if not word.isascii() or (lower,) in _SPELLINGS or (lower,) in _CURRENCIES:
+    if not word.isascii():
+        runs = _KANA_HANGUL.findall(lower)
+        if len(runs) > 1:
+            return [part for run in runs for part in _split_word(run)]
+        korean = _KOREAN.fullmatch(lower)
+        return [part for part in korean.groups()] if korean else [lower]
+    if (lower,) in _SPELLINGS or (lower,) in _CURRENCIES:
         return [lower]
     return [part.lower() for part in CAMEL_TOKEN_PATTERN.findall(word)]
 
@@ -203,7 +245,7 @@ def _read_header(header: str) -> tuple[_Token, ...]:
     The words of a header with the brackets they stand in, without what follows
     a "per": a price per day is not in days.
     """
-    header = unicodedata.normalize("NFKC", header)
+    header = _fold(unicodedata.normalize("NFKC", header))
     pieces = [(0, _BRACKETS.sub(" ; ", header))]
     pieces += enumerate(_BRACKETS.findall(header), start=1)
     tokens = []
@@ -214,6 +256,8 @@ def _read_header(header: str) -> tuple[_Token, ...]:
                 words.append("000")
             elif match["thousand"]:
                 words.append("1000")
+            elif match["tsd"]:
+                words.append("thousand")  # T€, German for thousand euros
             else:
                 words += _split_word(match[0])
         tokens += [_Token(word, group) for word in _without_per(words)]
@@ -221,10 +265,20 @@ def _read_header(header: str) -> tuple[_Token, ...]:
 
 
 #: What follows a "/" when it means "per": ``Hours/Day``, ``工时/天``.
-_PER_WHAT = frozenset(
-    "day days week weeks month months year years wk yr unit units item items "
-    "piece pieces person head 天 日 周 月 年 次 台 件 人 个 套".split()
+_PER_WHAT = (
+    frozenset(
+        "day days week weeks month months year years wk yr unit units item items "
+        "piece pieces person head 天 日 周 月 年 次 台 件 人 个 套".split()
+    )
+    | header_words.PER_WHAT
 )
+_PERCENT_PAIRS = {
+    ("per", "cent"),
+    ("per", "cento"),
+    ("por", "ciento"),
+    ("por", "cento"),
+    ("pour", "cent"),
+}
 
 
 def _without_per(words: list[str]) -> list[str]:
@@ -237,7 +291,17 @@ def _without_per(words: list[str]) -> list[str]:
         ):
             index += 2
             continue
-        if words[index] != "per":
+        pair = tuple(words[index : index + 2])
+        if pair in _PERCENT_PAIRS:
+            kept.append("percent")
+            index += 2
+            continue
+        if words[index] in header_words.PER_AFTER:
+            if kept:
+                kept.pop()  # "kg当たり": per kg
+            index += 1
+            continue
+        if words[index] not in header_words.PER:
             kept.append(words[index])
             index += 1
             continue
@@ -254,7 +318,7 @@ def _phrases(table: T.Iterable[tuple[str, T.Any]]) -> dict[tuple[str, ...], list
     """Every way to write something, as words, to what it can mean."""
     found: dict[tuple[str, ...], list] = {}
     for spellings, meaning in table:
-        for spelling in spellings.split(", "):
+        for spelling in _fold(spellings).split(", "):
             words = re.findall(r"\d+|[^\W\d_]+|[^\w\s]", spelling)
             if spelling.endswith("$"):
                 words = [spelling]
@@ -272,7 +336,8 @@ _CURRENCIES: dict[tuple[str, ...], frozenset[str]] = {
     for words, codes in _phrases(_CURRENCY_SIGNS.items()).items()
 } | {(code.lower(),): frozenset([code]) for code in _HEADER_CODES}
 _JOINED = re.compile(
-    rf"(k|t|m|mn|mm|bn)?({'|'.join(_HEADER_CODES).lower()})(k|m|mn|mm|mio|bn)?"
+    rf"(k|t|m|mn|mm|bn|mio|mrd|mln|mld)?({'|'.join(_HEADER_CODES).lower()})"
+    rf"(k|m|mn|mm|mio|bn|mrd|mln)?"
 )
 
 
@@ -283,15 +348,15 @@ def _any_of(words: T.Iterable[str]) -> str:
 _CHINESE_UNITS = [
     words[0] for words in (*_SPELLINGS, *_CURRENCIES) if _CJK.fullmatch(words[0])
 ]
-_CHINESE_SCALES = ("百万", "千万", "十万", "万", "千", "亿")
+_CHINESE_SCALES = ("百万", "千万", "十万", "十亿", "十億", "万", "萬", "千", "亿", "億")
 _CHINESE_ALONE = re.compile(
-    rf"(单位)?(?:({_any_of(_CHINESE_UNITS)})|(人民币)?({_any_of(_CHINESE_SCALES)})"
-    rf"({_any_of(_CHINESE_UNITS)}|[件个人台套箱只张份次户])?)"
+    rf"(单位|単位)?(?:({_any_of(_CHINESE_UNITS)})|(人民币)?({_any_of(_CHINESE_SCALES)})"
+    rf"({_any_of(_CHINESE_UNITS)}|[件个人台套箱只张份次户個枚本名回])?)"
 )
 _CHINESE_END = re.compile(
     rf"(.*?)(?:({_any_of(_CHINESE_SCALES)})?"
     rf"({_any_of(unit for unit in _CHINESE_UNITS if len(unit) > 1)})"
-    rf"|({_any_of(_CHINESE_SCALES)})(元))"
+    rf"|({_any_of(_CHINESE_SCALES)})([元円]))"
 )
 
 
@@ -368,8 +433,11 @@ def _find_stated(parser: FloatParser | IntParser, header: str) -> _Stated:
                 meaning
                 for meaning in found
                 if meaning[0] == "scale"
-                and (money or by_currency or words[0] not in unclear)
-                and (money or words != ("分",))
+                and (money or by_currency or len(words) > 1 or words[0] not in unclear)
+                and (
+                    money
+                    or (words != ("分",) and words[0] not in header_words.MONEY_ONLY)
+                )
             ]
             unit = written.get(words) or next(
                 (declared[meaning] for meaning in meant if meaning in declared), None
@@ -386,7 +454,11 @@ def _find_stated(parser: FloatParser | IntParser, header: str) -> _Stated:
             length = 1
         index += length
     others = [word for word, kind in foreign.items() if kind not in stated.values()]
-    percent = any(t.text in ("%", "percent", "percentage", "pct") for t in tokens)
+    percent = any(
+        t.text in ("%", "percent", "percentage", "pct")
+        or t.text in header_words.PERCENT
+        for t in tokens
+    )
     return _Stated(list(stated), others, [found[2] for found in currencies], percent)
 
 
@@ -411,7 +483,7 @@ def _counts(
             return True
     before = tokens[index - 1] if index > around[0] else None
     after = tokens[index + length] if index + length - 1 < around[-1] else None
-    if words != ["in"] and before is not None and before.text == "in":
+    if words[0] not in _IN and before is not None and before.text in _IN:
         return True
     if before is not None and before.text.isdigit() and not is_scale:
         return False  # "(1 Ton)" names a class of things, not the unit
@@ -429,8 +501,10 @@ def _counts(
     word = words[0]
     if length > 1:
         return True
-    if word == "in" or (len(word) == 1 and not _CJK.match(word)):
+    if word in _IN or (len(word) == 1 and not _CJK.match(word)):
         return False
+    if is_scale and word in header_words.IN_BRACKETS:
+        return group > 0
     if is_scale and word in _SHORT_SCALES:
         return is_declared and not word.isdigit()
     # Outside brackets, or in brackets that say more: "(Week 1)", "(Mt. Vernon)".
@@ -455,8 +529,17 @@ def _find_currencies(
                 codes = frozenset([words[0].upper()])
             if codes is None or len({token.group for token in run}) > 1:
                 continue
-            if words[0].startswith("pound") and length == 1 and not pounds_are_money:
+            if (
+                words[0].startswith(header_words.POUNDS)
+                and length == 1
+                and not pounds_are_money
+            ):
                 continue
+            if words[0] in header_words.SHORT_CURRENCIES and length == 1:
+                last = max(i for i, t in enumerate(tokens) if t.group == run[0].group)
+                if index != last:
+                    index += 1
+                    break  # "원 금액" is the original amount
             found.append((index, index + length, codes))
             index += length
             break
@@ -473,7 +556,7 @@ def _names_a_code(tokens: T.Sequence[_Token], index: int) -> bool:
     token = tokens[index]
     if token.text.upper() not in _OTHER_CODES:
         return False
-    if index and tokens[index - 1].text == "in":
+    if index and tokens[index - 1].text in _IN:
         return True
     group = [t for t in tokens if t.group == token.group and t is not token]
     return token.group > 0 and all(t.text in _FILLERS for t in group)

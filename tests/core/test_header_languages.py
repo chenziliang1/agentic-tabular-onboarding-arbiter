@@ -1,0 +1,243 @@
+"""
+Headers in other languages: what the header reader makes of them under a few
+kinds of field. Each row: the field, the header, and the outcome, which is
+``none``, ``unit:<the declared unit applied>`` or ``conflict:<the question>``.
+"""
+
+import pytest
+
+from onboarding_arbiter.core import notation
+from onboarding_arbiter.core.parsers import FloatParser
+
+FIELDS = {
+    "MONEY": FloatParser(currency_symbols=("$", "USD")),
+    "EURO": FloatParser(currency_symbols=("€", "EUR")),
+    "WEIGHT": FloatParser(units={"kg": 1, "t": 1000, "lb": 0.45359237}),
+    "HOURS": FloatParser(units={"h": 1, "min": 1 / 60}),
+    "PLAIN": FloatParser(),
+}
+
+
+def outcome(field: str, header: str) -> str:
+    parser = FIELDS[field]
+    stated = notation._find_stated(parser, header)
+    foreign = notation._foreign(
+        stated.currencies, notation._accepted_currencies(parser)
+    )
+    if foreign:
+        return "conflict:in " + " or ".join(sorted(foreign))
+    if len({parser.units[unit] for unit in stated.units}) > 1:
+        return "conflict:in " + " or ".join(stated.units)
+    if stated.foreign:
+        return f"conflict:in {stated.foreign[0]!r}"
+    if stated.units:
+        return "unit:" + ",".join(stated.units)
+    return "none"
+
+
+HEADERS = [
+    ("EURO", "Umsatz (TEUR)", "conflict:in 'thousand'"),  # German
+    ("EURO", "Umsatz in Tsd. €", "conflict:in 'tsd'"),  # German
+    ("EURO", "Umsatz (T€)", "conflict:in 'thousand'"),  # German
+    ("EURO", "Umsatz (Mio. €)", "conflict:in 'mio'"),  # German
+    ("EURO", "Omzet (mln euro)", "conflict:in 'mln'"),  # Dutch
+    ("EURO", "Investitionen (Mrd. EUR)", "conflict:in 'mrd'"),  # German
+    ("EURO", "Omzet (x € 1.000)", "conflict:in '000'"),  # Dutch
+    ("EURO", "Arbeitspreis (ct/kWh)", "conflict:in 'ct'"),  # German
+    ("EURO", "Betrag (sFr.)", "conflict:in CHF"),  # German
+    ("EURO", "Betrag (Pfund)", "conflict:in GBP"),  # German
+    ("MONEY", "Rechnungsbetrag in Euro", "conflict:in EUR"),  # German
+    ("WEIGHT", "Gewicht (Tonnen)", "unit:t"),  # German
+    ("WEIGHT", "Leergewicht pro Palette (kg)", "unit:kg"),  # German
+    ("WEIGHT", "Gewicht (Pfund)", "conflict:in 'pfund'"),  # German
+    ("WEIGHT", "Laadgewicht (ton)", "conflict:in 'ton'"),  # Dutch
+    ("HOURS", "Arbeitszeit (Std.)", "unit:h"),  # German
+    ("HOURS", "Gewerkte uren", "unit:h"),  # Dutch
+    ("HOURS", "Rijtijd (minuten)", "unit:min"),  # Dutch
+    ("HOURS", "Stunden/Woche", "unit:h"),  # German
+    ("HOURS", "Verlof (dagen)", "conflict:in 'dagen'"),  # Dutch
+    ("EURO", "Zoll (EUR)", "none"),  # German
+    ("EURO", "Preis pro Pfund (EUR)", "none"),  # German
+    ("EURO", "Mietpreis je qm (EUR)", "none"),  # German
+    ("EURO", "Kaltmiete (€/Monat)", "none"),  # German
+    ("EURO", "Huur per maand (€)", "none"),  # Dutch
+    ("EURO", "Omzet dit jaar (€)", "none"),  # Dutch
+    ("EURO", "Bedrag incl. btw (€)", "none"),  # Dutch
+    ("EURO", "Pfandbetrag (EUR)", "none"),  # German
+    ("EURO", "Fracht (EUR/t)", "none"),  # German
+    ("EURO", "Std.-Lohn (€)", "none"),  # German
+    ("EURO", "Umsatz KW 12 (€)", "none"),  # German
+    ("MONEY", "Betrag (US-Dollar)", "none"),  # German
+    ("HOURS", "Min. Arbeitszeit", "none"),  # German
+    ("HOURS", "Dienstplan Tag", "none"),  # German
+    ("HOURS", "Std. Abweichung", "none"),  # German
+    ("PLAIN", "Menge (Stk.)", "none"),  # German
+    ("PLAIN", "Ons kenmerk", "none"),  # Dutch
+    ("PLAIN", "Aantal colli per pallet", "none"),  # Dutch
+    ("PLAIN", "Colli (st.)", "none"),  # Dutch
+    ("WEIGHT", "Gewicht ca.", "none"),  # German
+    ("EURO", "Montant TTC (€)", "none"),  # French
+    ("EURO", "Prix unitaire HT", "none"),  # French
+    ("EURO", "Chiffre d'affaires du mois", "none"),  # French
+    ("EURO", "Loyer au m² (€)", "none"),  # French
+    ("EURO", "Livraison franco de port", "none"),  # French
+    ("PLAIN", "Livres vendus", "none"),  # French
+    ("PLAIN", "Ancienneté (ans)", "none"),  # French
+    ("MONEY", "Prix en dollars américains", "none"),  # French
+    ("PLAIN", "Taux (pour cent)", "none"),  # French
+    ("HOURS", "Nombre de jours", "none"),  # French
+    ("EURO", "Loyer (€ HT/mois)", "none"),  # French
+    ("EURO", "Importo IVA inclusa", "none"),  # Italian
+    ("EURO", "Prezzo al pezzo (€)", "none"),  # Italian
+    ("EURO", "Resa franco fabbrica", "none"),  # Italian
+    ("HOURS", "Ore lavorate", "none"),  # Italian
+    ("HOURS", "Ora inizio turno", "none"),  # Italian
+    ("WEIGHT", "Peso secondo bolla", "none"),  # Italian
+    ("PLAIN", "Superficie (mq)", "none"),  # Italian
+    ("MONEY", "Prezzo (dollari USA)", "none"),  # Italian
+    ("PLAIN", "Anni di servizio", "none"),  # Italian
+    ("WEIGHT", "Poids brut (kg)", "unit:kg"),  # French
+    ("WEIGHT", "Poids net en tonnes", "unit:t"),  # French
+    ("HOURS", "Heures/jour", "unit:h"),  # French
+    ("HOURS", "Temps de pause (mn)", "unit:min"),  # French
+    ("HOURS", "Délai de livraison (jours)", "conflict:in 'jours'"),  # French
+    ("MONEY", "Montant (€)", "conflict:in EUR"),  # French
+    ("EURO", "CA HT (K€)", "conflict:in 'k'"),  # French
+    ("EURO", "Budget (en milliers d'euros)", "conflict:in 'milliers'"),  # French
+    ("EURO", "Investissements (Mds €)", "conflict:in 'mds'"),  # French
+    ("EURO", "Salaire (dollars canadiens)", "conflict:in CAD"),  # French
+    ("WEIGHT", "Poids (quintaux)", "conflict:in 'quintaux'"),  # French
+    ("EURO", "Fatturato (migliaia di €)", "conflict:in 'migliaia'"),  # Italian
+    ("EURO", "Ricavi (mln €)", "conflict:in 'mln'"),  # Italian
+    ("EURO", "Importo (€/000)", "conflict:in '000'"),  # Italian
+    ("MONEY", "Costo (franchi svizzeri)", "conflict:in CHF"),  # Italian
+    ("WEIGHT", "Peso (tonnellate)", "unit:t"),  # Italian
+    ("WEIGHT", "Peso (ton.)", "conflict:in 'ton'"),  # Italian
+    ("HOURS", "Durata (ore)", "unit:h"),  # Italian
+    ("HOURS", "Totale ore", "unit:h"),  # Italian
+    ("HOURS", "Ferie (gg)", "conflict:in 'gg'"),  # Italian
+    ("EURO", "Importe neto (€)", "none"),  # es
+    ("EURO", "Base imponible", "none"),  # es
+    ("EURO", "IVA (%)", "none"),  # es
+    ("EURO", "Precio unitario (€/ud.)", "none"),  # es
+    ("EURO", "Alquiler mensual (€/mes)", "none"),  # es
+    ("EURO", "Renta por m² (€)", "none"),  # es
+    ("EURO", "Ingresos este año", "none"),  # es
+    ("EURO", "Coste por kg (€)", "none"),  # es
+    ("EURO", "Tarifa (€/hora)", "none"),  # es
+    ("MONEY", "Precio por día (USD)", "none"),  # es
+    ("MONEY", "Valor em dólares", "none"),  # pt-BR
+    ("MONEY", "Salário bruto mensal", "none"),  # pt-BR
+    ("WEIGHT", "Peso líquido", "none"),  # pt-PT
+    ("WEIGHT", "Pesos brutos", "none"),  # es
+    ("WEIGHT", "Peso por caja", "none"),  # es
+    ("HOURS", "Hora de entrada", "none"),  # es
+    ("HOURS", "Segundo turno", "none"),  # pt-BR
+    ("PLAIN", "Distancia recorrida (millas)", "none"),  # es
+    ("PLAIN", "Nº de empleados", "none"),  # es
+    ("PLAIN", "Vendas ano anterior", "none"),  # pt-PT
+    ("EURO", "Importe (miles de €)", "conflict:in 'miles de'"),  # es
+    ("PLAIN", "Unidades (milhares)", "conflict:in 'milhares'"),  # pt-BR
+    ("EURO", "Ventas (millones de euros)", "conflict:in 'millones'"),  # es
+    ("EURO", "Valor (mil €)", "conflict:in 'mil'"),  # pt-PT
+    ("EURO", "Valor (mil milhões €)", "conflict:in 'mil milhoes'"),  # pt-PT
+    ("MONEY", "Receita (R$ mil)", "conflict:in BRL"),  # pt-BR
+    ("MONEY", "Valor em reais", "conflict:in BRL"),  # pt-BR
+    (
+        "MONEY",
+        "Monto (pesos)",
+        "conflict:in ARS or CLP or COP or DOP or MXN or PHP or UYU",
+    ),  # es
+    ("MONEY", "Total (US$ MM)", "conflict:in 'mm'"),  # es
+    ("EURO", "Precio (libras)", "conflict:in GBP"),  # es
+    ("EURO", "Base imponible (céntimos)", "conflict:in 'centimos'"),  # es
+    ("WEIGHT", "Peso (toneladas)", "unit:t"),  # es
+    ("WEIGHT", "Peso em quilos", "unit:kg"),  # pt-BR
+    ("WEIGHT", "Peso neto (libras)", "unit:lb"),  # es
+    ("WEIGHT", "Peso (miles de kg)", "conflict:in 'miles de'"),  # es
+    ("HOURS", "Duração (minutos)", "unit:min"),  # pt-BR
+    ("HOURS", "Horas/día", "unit:h"),  # es
+    ("HOURS", "Duración (días)", "conflict:in 'dias'"),  # es
+    ("PLAIN", "請求書番号", "none"),  # ja
+    ("MONEY", "合計金額（税込）", "none"),  # ja
+    ("MONEY", "月額賃料", "none"),  # ja
+    ("HOURS", "勤務時間", "none"),  # ja
+    ("HOURS", "残業時間", "none"),  # ja
+    ("MONEY", "1人当たり売上", "none"),  # ja
+    ("MONEY", "米国売上", "none"),  # ja
+    ("MONEY", "人月単価", "none"),  # ja
+    ("PLAIN", "年齢(才)", "none"),  # ja
+    ("PLAIN", "床面積(坪)", "none"),  # ja
+    ("WEIGHT", "kg当たり単価(ドル)", "none"),  # ja
+    ("PLAIN", "판매수량", "none"),  # ko
+    ("MONEY", "공급가액", "none"),  # ko
+    ("PLAIN", "인원", "none"),  # ko
+    ("HOURS", "근무 시간", "none"),  # ko
+    ("HOURS", "시작 시간", "none"),  # ko
+    ("MONEY", "1인당 매출", "none"),  # ko
+    ("HOURS", "근무시간(월)", "none"),  # ko
+    ("MONEY", "원금액", "none"),  # ko
+    ("MONEY", "金額(円)", "conflict:in JPY"),  # ja
+    ("EURO", "売上高（百万円）", "conflict:in JPY"),  # ja
+    ("MONEY", "金額(千ドル)", "conflict:in '千'"),  # ja
+    ("EURO", "金額(米ドル)", "conflict:in USD"),  # ja
+    ("WEIGHT", "重量(キロ)", "unit:kg"),  # ja
+    ("WEIGHT", "重量(グラム)", "conflict:in 'グラム'"),  # ja
+    ("HOURS", "残業時間（時間）", "unit:h"),  # ja
+    ("HOURS", "契約期間(ヶ月)", "conflict:in 'ヶ 月'"),  # ja
+    ("PLAIN", "数量(千個)", "conflict:in '千'"),  # ja
+    ("PLAIN", "売上(億円)", "conflict:in '億'"),  # ja
+    ("MONEY", "금액(원)", "conflict:in KRW"),  # ko
+    ("EURO", "매출액(단위: 백만원)", "conflict:in KRW"),  # ko
+    ("MONEY", "금액(천 달러)", "conflict:in '천'"),  # ko
+    ("WEIGHT", "중량(톤)", "unit:t"),  # ko
+    ("WEIGHT", "중량(파운드)", "unit:lb"),  # ko
+    ("HOURS", "근무시간(시간)", "unit:h"),  # ko
+    ("HOURS", "소요시간(분)", "unit:min"),  # ko
+    ("PLAIN", "매출(억원)", "conflict:in '억'"),  # ko
+    ("MONEY", "연봉(만원)", "conflict:in KRW"),  # ko
+    ("MONEY", "금액(엔)", "conflict:in JPY"),  # ko
+    # Words that are something else as well, in English or elsewhere.
+    ("MONEY", "Pallet Ct", "none"),  # English
+    ("MONEY", "Item Ct", "none"),  # English
+    ("MONEY", "Miles Driven", "none"),  # English
+    ("MONEY", "Paper Mill Revenue", "none"),  # English
+    ("MONEY", "Asset Tag", "none"),  # English
+    ("MONEY", "Par Value (USD)", "none"),  # English
+    ("MONEY", "Pro Forma Total (USD)", "none"),  # English
+    ("MONEY", "Std Cost", "none"),  # English
+    ("MONEY", "Mila Store Sales", "none"),  # English
+    ("PLAIN", "Margin (per cent)", "none"),  # English
+    ("PLAIN", "Charge (MD)", "none"),  # English
+    ("PLAIN", "Distance (miles)", "none"),  # English
+    ("EURO", "Umsatz (T€)", "conflict:in 'thousand'"),  # German
+    ("HOURS", "Durée (année)", "conflict:in 'annee'"),  # French
+    ("HOURS", "Duree (annee)", "conflict:in 'annee'"),  # French
+]
+
+#: Left out on purpose: "Mill." is also a factory, "Tm" a trademark, and in
+#: Japanese and Korean shift sheets "(月)" is Monday, not a month.
+NOT_READ = [
+    ("EURO", "Facturación (Mill. €)", "none"),  # es
+    ("WEIGHT", "Peso (Tm)", "none"),  # es
+    ("HOURS", "勤務時間(月)", "conflict:in '月'"),  # ja
+]
+
+
+@pytest.mark.parametrize(("field", "header", "expected"), HEADERS + NOT_READ)
+def test_header(field: str, header: str, expected: str):
+    assert outcome(field, header) == expected
+
+
+def test_accents_do_not_matter():
+    assert outcome("HOURS", "Durée (année)") == outcome("HOURS", "Duree (annee)")
+
+
+def test_korean_scale_joined_to_its_currency():
+    assert notation._split_word("천원") == ["천", "원"]
+    assert notation._split_word("인원") == ["인원"]  # headcount, not a currency
+
+
+def test_per_after_the_unit():
+    words = [token.text for token in notation._read_header("kg当たり単価(ドル)")]
+    assert "kg" not in words
