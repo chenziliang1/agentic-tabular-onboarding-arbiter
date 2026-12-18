@@ -880,11 +880,11 @@ def _check_header(
         return None
     named = _two_currencies(conflict, spec, raw_table, column)
     if named:
-        also = conflict.partition(", and ")[2]
+        also = conflict.partition(", and ")[2].removeprefix("in ")
         message = (
             f"the header `{column}` names more than one currency ({', '.join(named)}), and "
             f"{spec.field_name} is read {spec.parser.in_words()}; which one its numbers are in is "
-            f"unclear{f', and it also says {also}' if also else ''}, and they would be loaded as they stand"
+            f"unclear{f' (it also names {also})' if also else ''}; they would be loaded as they stand"
         )
     else:
         message = (
@@ -939,8 +939,8 @@ def _header_words(
         return f"The header names more than one unit ({conflict[3:]}). Please tell us which one the numbers are in."
     named = _two_currencies(conflict, spec, raw_table, column)
     if named:
-        also = conflict.partition(", and ")[2]
-        more = f" It also says {also}: please tell us what that means." if also else ""
+        also = conflict.partition(", and ")[2].removeprefix("in ")
+        more = f" It also names {also}: please tell us what that means." if also else ""
         return f"The header names more than one currency ({', '.join(named)}). Please tell us which one the numbers are in.{more}"
     how = spec_for_column(spec, raw_table, column).parser.in_words()
     return (
