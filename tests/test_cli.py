@@ -2,6 +2,7 @@ import json
 import runpy
 import shlex
 import sys
+from pathlib import Path
 
 import pytest
 from strands.models.anthropic import AnthropicModel
@@ -91,6 +92,43 @@ def test_evaluate(scripted, tmp_path, capsys):
     assert set(scores) == {"arbitrated", "single"}
     assert scores["arbitrated"]["summary"]["mapping_accuracy"] == 1.0
     assert len(scores["single"]["scores"]) == 2
+    # Each score says which run it was and where its files are.
+    single, arbitrated = scores["single"]["scores"], scores["arbitrated"]["scores"]
+    assert [s["repeat"] for s in single] == [1, 2]
+    assert {s["mode"] for s in single} == {"single"}
+    assert [s["run_dir"] for s in single] == [None, None]  # single writes none
+    folders = [Path(s["run_dir"]) for s in arbitrated]
+    assert len(set(folders)) == 2
+    for folder in folders:
+        assert folder.parent == tmp_path / "runs"
+        assert (folder / "arbitration" / "final_plan.json").is_file()
+    out = capsys.readouterr().out
+    assert f"run folders are in {tmp_path / 'runs'}" in out
+    assert f"run 2 of 2, files: {folders[1].name}" in out
+
+
+def test_evaluate_keeps_the_reason_for_a_wrong_field(tmp_path, capsys):
+    """Code makes a known mistake here: it trusts the name Resolution."""
+    output = tmp_path / "scores.json"
+    arguments = ["evaluate", "--use-case", "repair_requests", "--mode", "names"]
+    arguments += ["--only", "03-misleading-names.tsv", "--output", str(output)]
+    cli.main(arguments)
+    (score,) = json.loads(output.read_text())["names"]["scores"]
+    assert (score["mode"], score["repeat"], score["run_dir"]) == ("names", 1, None)
+    (wrong,) = score["silent_error_details"]
+    assert wrong["field_name"] == "work_performed"
+    assert (wrong["chosen_column"], wrong["expected_columns"]) == (
+        "Resolution",
+        ["Remarks"],
+    )
+    assert wrong["expected_question"] is False
+    assert wrong["confidence"] == 1.0
+    assert wrong["rationale"] == "decided by name"
+    assert score["proposed_silent_error_details"] == [wrong]
+    asked = {item["field_name"]: item for item in score["asked_instead"]}
+    assert asked["completed_date"]["expected_columns"] == ["Finished"]
+    assert asked["completed_date"]["question"]
+    assert "files:" not in capsys.readouterr().out
 
 
 def test_errors_are_one_line(scripted, tmp_path, capsys):
@@ -196,6 +234,11 @@ def test_a_broken_agent_is_no_score(monkeypatch, tmp_path, capsys):
         assert scores[mode]["scores"] == []
         assert scores[mode]["summary"]["failed_runs"] == 1
         assert "usage limit" in scores[mode]["errors"][0]["error"]
+        assert scores[mode]["errors"][0]["repeat"] == 1
+    # The subagents' files of the broken run are kept, to read what they found.
+    run_dir = Path(scores["arbitrated"]["errors"][0]["run_dir"])
+    assert run_dir.parent == tmp_path
+    assert (run_dir / "manifest.json").is_file()
 
 
 def test_evaluate_reports_errors(scripted, tmp_path, capsys):

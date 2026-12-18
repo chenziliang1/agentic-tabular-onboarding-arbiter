@@ -155,6 +155,8 @@ write_report(result, paths)
 | `one_shot` | 把列名, 前 20 行和整份 schema 一次性丢给模型 | 一次 |
 | `single`, `arbitrated` | 完整的 Agent | 多次 |
 
+想回头看为什么错, 加上 `--output runs/scores.json`. 每个文件的分数里记着做法 (`mode`), 第几遍 (`repeat`, 从 1 起) 和运行文件夹 (`run_dir`); 每个悄悄填错的字段记着选了哪一列, 标准答案要哪一列 (或者该问人), 置信度和 Plan 里写的理由. 检查前的错和本该填却问了人的字段也一样记下. 只有 `arbitrated` 写运行文件夹, 里面是每个 subagent 的分析和仲裁的理由; 其他做法不写, `run_dir` 是 null, 理由只在分数里. 屏幕上每行末尾的 `files:` 是相对 `--runs-dir` 的运行文件夹. 详见 [实测](docs/04-evaluation.md#回头看错在哪里).
+
 ## 相关的字段分一组
 
 几个日期, 几个金额, 几段长文本, 放在一起看才分得清. 在设置里声明, 一组就由一个 subagent 一起研究, 没有分组的字段仍然各有一个:

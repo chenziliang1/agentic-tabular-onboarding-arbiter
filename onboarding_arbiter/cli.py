@@ -455,25 +455,55 @@ def show_result(
     return EXIT_CODES[result.status]
 
 
-def _score_line(mode: str, score: CaseScore) -> str:
+def _short_path(path: Path, runs_dir: Path) -> Path:
+    """
+    A run folder relative to the runs folder, when it is in it.
+    """
+    try:
+        return path.relative_to(runs_dir)
+    except ValueError:
+        return path
+
+
+def _score_line(mode: str, score: CaseScore, runs_dir: Path, repeat: int = 1) -> str:
     silent = ", ".join(score.silent_errors) or "-"
     asked = ", ".join(score.issue_fields) or "-"
     flag = "ok" if score.status_ok else f"expected {score.expected_status}"
-    return (
+    line = (
         f"{mode:<11} {score.filename:<30} "
         f"{score.correct_fields}/{score.fields} correct, silent errors: {silent}, "
         f"asked: {asked}, {score.status} ({flag}), "
         f"{score.total_tokens} tokens, {score.seconds:.0f} s"
     )
+    if repeat > 1:
+        line += f", run {score.repeat} of {repeat}"
+    if score.run_dir is not None:
+        line += f", files: {_short_path(score.run_dir, runs_dir)}"
+    return line
+
+
+class BrokenRunError(RuntimeError):
+    """
+    A run in which an agent broke off; its run folder, if any, is kept.
+    """
+
+    def __init__(self, message: str, run_dir: Path | None) -> None:
+        super().__init__(message)
+        self.run_dir = run_dir
 
 
 def _evaluate_one(
-    arguments: argparse.Namespace, suite: Suite, case: GoldenCase, mode: str
+    arguments: argparse.Namespace,
+    suite: Suite,
+    case: GoldenCase,
+    mode: str,
+    repeat: int = 1,
 ) -> CaseScore:
     """
-    One file in one mode.
+    One file in one mode, the given run of it, counted from 1.
 
-    :raises Exception: whatever breaks the run off, including an agent that did.
+    :raises BrokenRunError: if an agent broke off.
+    :raises Exception: whatever else breaks the run off.
     """
     how: dict[str, T.Any]
     if mode in T.get_args(Baseline):
@@ -491,8 +521,11 @@ def _evaluate_one(
     )
     broken = broken_agents(result)
     if broken:
-        raise RuntimeError("; ".join(broken))
-    return score_case(suite.schema, case, result, suite.config.validation)
+        raise BrokenRunError("; ".join(broken), result.run_dir)
+    score = score_case(suite.schema, case, result, suite.config.validation)
+    score.mode = mode
+    score.repeat = repeat
+    return score
 
 
 def comparison_table(summaries: dict[str, EvaluationSummary]) -> str:
@@ -561,22 +594,33 @@ def run_evaluate(arguments: argparse.Namespace, suites: list[Suite]) -> int:
         return 1
     output: dict[str, T.Any] = {}
     summaries: dict[str, EvaluationSummary] = {}
-    for mode in dict.fromkeys(arguments.mode or ("single", "arbitrated")):
+    modes = dict.fromkeys(arguments.mode or ("single", "arbitrated"))
+    if "arbitrated" in modes:
+        print(f"run folders are in {arguments.runs_dir}", flush=True)
+    for mode in modes:
         scores, errors = [], []
         # Code gives the same answer every time.
         repeat = 1 if mode in CODE_BASELINES else arguments.repeat
-        for _ in range(repeat):
+        for number in range(1, repeat + 1):
             for suite, case in work:
                 try:
-                    score = _evaluate_one(arguments, suite, case, mode)
+                    score = _evaluate_one(arguments, suite, case, mode, number)
                 except Exception as e:
                     if arguments.debug:
                         raise
-                    errors.append({"filename": case.filename, "error": str(e)})
+                    run_dir = getattr(e, "run_dir", None)
+                    errors.append(
+                        {
+                            "filename": case.filename,
+                            "repeat": number,
+                            "run_dir": None if run_dir is None else str(run_dir),
+                            "error": str(e),
+                        }
+                    )
                     print(f"{mode:<11} {case.filename:<30} error: {e}", flush=True)
                     continue
                 scores.append(score)
-                print(_score_line(mode, score), flush=True)
+                print(_score_line(mode, score, arguments.runs_dir, repeat), flush=True)
         summaries[mode] = summarize_scores(scores, failed_runs=len(errors))
         output[mode] = {
             "scores": [score.model_dump(mode="json") for score in scores],

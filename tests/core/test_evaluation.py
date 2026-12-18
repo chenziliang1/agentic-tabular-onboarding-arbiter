@@ -6,6 +6,7 @@ from onboarding_arbiter.core.evaluation import (
     CaseScore,
     EvaluationSummary,
     GoldenCase,
+    WrongField,
     get_golden_case,
     score_case,
     summarize_scores,
@@ -237,3 +238,90 @@ def test_no_column_before_the_checks():
     )
     score = score_case(FIELDS, wanted, result_of(plan))
     assert score.proposed_silent_errors == ["note"]
+
+
+def test_a_wrong_field_says_what_was_chosen_and_why():
+    """Enough to go back to the reasons without rerunning anything."""
+    proposed = MappingPlan(
+        mappings=[
+            mapping("order_id", "Other", 0.9, "the name says id"),
+            mapping("quantity", "Qty 2", 0.85, "numbers that fit"),
+            mapping("note", None),
+        ]
+    )
+    final = MappingPlan(
+        mappings=[mapping("order_id", "Other", 0.9, "the name says id")]
+        + [mapping("note", None)],
+        issues=[
+            MappingIssue(field_name="quantity", kind="bad_values", message="1 in 3 bad")
+        ],
+    )
+    result = result_of(final, "needs_review")
+    result.proposed_plan = proposed
+    result.run_dir = Path("runs/20261218T000000Z-01-clean-abc123")
+    score = score_case(FIELDS, CLEAN, result)
+    assert score.run_dir == result.run_dir
+    assert (score.mode, score.repeat) == (None, None)  # evaluate sets them
+    wrong_id = WrongField(
+        field_name="order_id",
+        chosen_column="Other",
+        expected_columns=["ID"],
+        confidence=0.9,
+        rationale="the name says id",
+    )
+    assert score.silent_error_details == [wrong_id]
+    assert score.proposed_silent_error_details == [
+        wrong_id,
+        WrongField(
+            field_name="quantity",
+            chosen_column="Qty 2",
+            expected_columns=["Qty"],
+            confidence=0.85,
+            rationale="numbers that fit",
+        ),
+    ]
+    assert score.asked_instead == [
+        WrongField(
+            field_name="quantity", expected_columns=["Qty"], question="1 in 3 bad"
+        )
+    ]
+    # The details sit beside the names and change no number.
+    assert score.silent_errors == ["order_id"]
+    assert score.proposed_silent_errors == ["order_id", "quantity"]
+    assert score.correct_fields == 1
+
+
+def test_a_wrong_field_where_a_person_should_decide():
+    plan = plan_of(order_id="ID", quantity="Qty 1", note=None)
+    score = score_case(FIELDS, AMBIGUOUS, result_of(plan))
+    (detail,) = score.silent_error_details
+    assert detail.field_name == "quantity"
+    assert detail.chosen_column == "Qty 1"
+    assert detail.expected_question is True
+    assert detail.expected_columns == ["Qty 1", "Qty 2"]
+    assert score.run_dir is None
+
+
+def test_scores_written_before_the_details_still_load():
+    old = {
+        "filename": "01-clean.tsv",
+        "fields": 3,
+        "correct_fields": 2,
+        "required_fields": 2,
+        "correct_required_fields": 2,
+        "silent_errors": ["note"],
+        "issue_fields": [],
+        "proposed_correct_fields": 2,
+        "proposed_silent_errors": ["note"],
+        "status": "success",
+        "expected_status": "success",
+        "total_tokens": 10,
+        "seconds": 1.0,
+    }
+    score = CaseScore.model_validate(old)
+    assert (score.mode, score.repeat, score.run_dir) == (None, None, None)
+    assert score.silent_error_details == score.asked_instead == []
+    assert summarize_scores([score]).silent_error_rate == pytest.approx(1 / 3)
+    plan = plan_of(order_id="ID", quantity="Qty 2", note=None)
+    new = score_case(FIELDS, CLEAN, result_of(plan))
+    assert CaseScore.model_validate_json(new.model_dump_json()) == new

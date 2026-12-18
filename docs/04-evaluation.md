@@ -269,3 +269,9 @@
 ```
 
 模型的回答每次都会变, 数字不会完全一样.
+
+### 回头看错在哪里
+
+`--output` 写出的 JSON 里, 每个文件的分数记着做法 (`mode`), 第几遍 (`repeat`, 从 1 起; `--repeat 3` 的三遍靠它分开) 和运行文件夹 (`run_dir`). 每个错的字段都有一条记录: 选了哪一列 (`chosen_column`), 标准答案要哪一列 (`expected_columns`), 还是该问人 (`expected_question`, 这时 `expected_columns` 是问题里该提到的列), 置信度和 Plan 里写的理由 (`rationale`). 最终的错在 `silent_error_details`, 检查前的错在 `proposed_silent_error_details`, 本该填却问了人的字段在 `asked_instead`, 后者还记着问了什么. 这些只是记录, 不改变任何比例.
+
+只有 `arbitrated` 写运行文件夹: 每个 subagent 的分析, 仲裁的回答和最终的 Plan 都在里面, 屏幕上每行末尾的 `files:` 就是它 (相对 `--runs-dir`). 中断的运行在 `errors` 里也记着第几遍和运行文件夹. `single` 和 `one_shot` 不写文件夹, `run_dir` 是 null, 能看的只有分数里的理由; 代码的两层也一样, 理由是代码写的, 比如 "decided by name". 以前写出的 JSON 没有这些字段, 照样能读, 读出来是空的.

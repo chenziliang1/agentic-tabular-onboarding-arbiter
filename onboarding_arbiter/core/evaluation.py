@@ -103,6 +103,24 @@ def get_golden_case(cases: list[GoldenCase], filename: str) -> GoldenCase:
     raise KeyError(filename)
 
 
+class WrongField(BaseModel):
+    """
+    One field not decided as the golden case says: what the plan chose, what
+    the golden case expects, and the reason the plan gives. The first thing to
+    read when going back over a wrong answer.
+    """
+
+    # fmt: off
+    field_name: str = Field()  #: The field.
+    chosen_column: str | None = Field(default=None)  #: The column the plan maps it to; None for no column (then confidence is set) or no mapping.
+    expected_columns: list[str] = Field(default_factory=list)  #: The golden case's column (none for an optional field without one), or the columns its question names.
+    expected_question: bool = Field(default=False)  #: The golden case leaves the field to a person.
+    confidence: float | None = Field(default=None)  #: Of the mapping; None without one.
+    rationale: str = Field(default="")  #: The reason the plan gives for the mapping, in the agent's words or code's.
+    question: str = Field(default="")  #: For a field asked about: the messages of its issues.
+    # fmt: on
+
+
 class CaseScore(BaseModel):
     """
     How one real onboarding result compares with its golden case, field by
@@ -110,6 +128,10 @@ class CaseScore(BaseModel):
     issue on top, such as repeated values, does not change that), or has an
     issue when the golden case leaves it to a person. A field resolved any
     other way without an issue is a silent error.
+
+    The run folder and the details of every wrong field say where to read the
+    reasons behind a wrong answer. Scores written before they existed load
+    with them empty.
     """
 
     # fmt: off
@@ -128,6 +150,12 @@ class CaseScore(BaseModel):
     cache_read_tokens: int = Field(default=0)  #: Those of them read from the provider's cache, which cost much less.
     output_tokens: int = Field(default=0)  #: Those of them the model wrote, which cost more.
     seconds: float = Field(default=0.0)  #: Wall time of the agent run; 0 without one.
+    mode: str | None = Field(default=None)  #: How the plan was made, such as single; set by evaluate.
+    repeat: int | None = Field(default=None)  #: Which run of the file in that mode, from 1; set by evaluate.
+    run_dir: Path | None = Field(default=None)  #: The run folder with the agents' files; None when the mode writes none (only arbitrated does).
+    silent_error_details: list[WrongField] = Field(default_factory=list)  #: The silent errors, with column and reason.
+    proposed_silent_error_details: list[WrongField] = Field(default_factory=list)  #: The proposed silent errors, with column and reason, from the plan before the checks.
+    asked_instead: list[WrongField] = Field(default_factory=list)  #: Fields the golden case maps that the result asked about instead, without the right column.
     # fmt: on
 
     @property
@@ -207,6 +235,45 @@ def _compare(
     return _Comparison(correct, silent_errors, sorted(issue_fields))
 
 
+def _questions(plan: MappingPlan, field_name: str) -> str:
+    """
+    The messages of the issues about one field, including those about the plan
+    as a whole that name its column.
+    """
+    mapping = plan.get_mapping(field_name)
+    column = None if mapping is None else mapping.source_column
+    return " | ".join(
+        issue.message
+        for issue in plan.issues
+        if issue.field_name == field_name
+        or (issue.field_name is None and column in issue.candidates)
+    )
+
+
+def _wrong_field(
+    case: GoldenCase, plan: MappingPlan, field_name: str, asked: bool = False
+) -> WrongField:
+    """
+    One wrong field of a plan against its golden case.
+    """
+    mapping = plan.get_mapping(field_name)
+    expected_question = field_name in case.issue_fields
+    if expected_question:
+        expected = case.issue_fields[field_name]
+    else:
+        source = case.sources.get(field_name)
+        expected = [] if source is None else [source]
+    return WrongField(
+        field_name=field_name,
+        chosen_column=None if mapping is None else mapping.source_column,
+        expected_columns=expected,
+        expected_question=expected_question,
+        confidence=None if mapping is None else mapping.confidence,
+        rationale="" if mapping is None else mapping.rationale,
+        question=_questions(plan, field_name) if asked else "",
+    )
+
+
 def score_case(
     field_def_enum: type[enum.Enum],
     case: GoldenCase,
@@ -237,8 +304,15 @@ def score_case(
             return spec.required
         return mapping.confidence < thresholds.review_threshold_for(spec)
 
-    proposed = _compare(specs, case, result.proposed_plan or result.plan, asked_about)
+    proposed_plan = result.proposed_plan or result.plan
+    proposed = _compare(specs, case, proposed_plan, asked_about)
     required = [spec.field_name for spec in specs if spec.required]
+    # Fields the golden case maps, that the result asked about instead.
+    asked = [
+        name
+        for name in final.issue_fields
+        if name not in case.issue_fields and name not in final.correct
+    ]
     run = result.agent_run
     return CaseScore(
         filename=case.filename,
@@ -256,6 +330,16 @@ def score_case(
         cache_read_tokens=0 if run is None else run.cache_read_tokens,
         output_tokens=0 if run is None else run.output_tokens,
         seconds=0.0 if run is None else run.seconds,
+        run_dir=result.run_dir,
+        silent_error_details=[
+            _wrong_field(case, result.plan, name) for name in final.silent_errors
+        ],
+        proposed_silent_error_details=[
+            _wrong_field(case, proposed_plan, name) for name in proposed.silent_errors
+        ],
+        asked_instead=[
+            _wrong_field(case, result.plan, name, asked=True) for name in asked
+        ],
     )
 
 
