@@ -663,24 +663,50 @@ class TestFoundOnASecondLook:
         onboard(FIELDS, path, mapping_step=fixed_plan_step(plan_of(**PLAN)))
         assert time.perf_counter() - start < 10
 
-    @pytest.mark.parametrize("cells", [(0.125, 0.3, 1.5), (0.125, 0.3, 0.5)])
-    def test_percent_cells_of_excel(self, tmp_path, cells):
+    @staticmethod
+    def markup(tmp_path, cells, percent_format=True):
         import xlsxwriter
 
         path = tmp_path / "markup.xlsx"
         book = xlsxwriter.Workbook(path)
-        sheet, percent = book.add_worksheet(), book.add_format({"num_format": "0.0%"})
+        sheet = book.add_worksheet()
+        percent = book.add_format({"num_format": "0.0%"}) if percent_format else None
         sheet.write_row(0, 0, ["ID", "Markup (%)"])
         for row, cell in enumerate(cells, start=1):
             sheet.write(row, 0, f"A{row}")
-            sheet.write_number(row, 1, cell, percent)
+            if isinstance(cell, str):
+                sheet.write_string(row, 1, cell)
+            else:
+                sheet.write_number(row, 1, cell, percent)
         book.close()
         markup = spec_of(FloatParser(allow_percent=True), "markup")
         fields = make_fields(order_id_spec(), markup)
         plan = plan_of(order_id="ID", markup="Markup (%)")
-        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+        return onboard(fields, path, mapping_step=fixed_plan_step(plan))
+
+    def test_percent_cells_of_excel(self, tmp_path):
+        # Cells that show 12.5% hold 0.125: shares already.
+        result = self.markup(tmp_path, (0.125, 0.3, 0.5))
         assert result.status == "success"
-        assert result.typed_df["markup"].to_list() == list(cells)
+        assert result.typed_df["markup"].to_list() == [0.125, 0.3, 0.5]
+
+    @pytest.mark.parametrize("percent_format", [True, False])
+    def test_excel_cells_above_one_under_a_percent_header(
+        self, tmp_path, percent_format
+    ):
+        """A cell may show 150% and hold 1.5, or hold 19 for 19%: code cannot see which."""
+        result = self.markup(tmp_path, (0.125, 0.3, 1.5), percent_format)
+        [issue] = result.plan.issues
+        assert issue.kind == "unclear_values"
+        assert "(cells of Excel, some above 1)" in issue.message
+        assert "1900%" in issue.sender_text
+
+    def test_excel_cells_among_text_under_a_percent_header(self, tmp_path):
+        """A cell of 10% holds 0.1, the text 12.5 means 12.5%: not one reading."""
+        result = self.markup(tmp_path, (0.1, 0.25, 1.5, "12.5"))
+        [issue] = result.plan.issues
+        assert "(cells of Excel and text)" in issue.message
+        assert "same way" in issue.sender_text
 
     @pytest.mark.parametrize("first_row", [0, 2])
     def test_number_cells_below_blank_rows(self, tmp_path, first_row):

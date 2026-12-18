@@ -201,6 +201,15 @@ class TestIntParser:
         assert parser.from_canonical("1200") == 1200
 
 
+def test_percentages_are_exact():
+    """Like units: 35% is 0.35, not 0.35000000000000003."""
+    parser = FloatParser(allow_percent=True)
+    assert parser.parse("35%").value == 0.35
+    assert parser.parse("0.35%").value == 0.0035
+    header = FloatParser(allow_percent=True, default_unit="%")
+    assert header.parse("35").value == 0.35
+
+
 @pytest.mark.parametrize(
     "raw, error",
     [

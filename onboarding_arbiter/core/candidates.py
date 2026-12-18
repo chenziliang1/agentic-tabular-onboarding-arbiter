@@ -206,7 +206,7 @@ class CandidateEvidence(BaseModel):
     name_score: float = Field(description="1.0 for tiers 1 and 2, the spelling similarity (0 to 1) for tier 3, 0.0 for tier 4.")
     parse_rate: float = Field(description="Share of the column's non-empty values that the field's parser accepts; 1.0 means every non-empty value fits the field's type.")
     null_rate: float = Field(description="Share of all rows that are empty for this field.")
-    distinct_rate: float | None = Field(default=None, description="Share of distinct values among the non-empty ones. Only set for fields whose values must be unique; null otherwise.")
+    distinct_rate: float | None = Field(default=None, description="Share of distinct values among the non-empty ones, compared as read: 1200 and 1,200 are one. Only set for fields whose values must be unique; null otherwise.")
     median_length: int | None = Field(default=None, description="Median length in characters of the non-empty values. Only set for long text fields, where length says more than the parse rate; null otherwise.")
     smallest: str | None = Field(default=None, description="Smallest value after parsing. Only set for numbers and dates; null otherwise.")
     largest: str | None = Field(default=None, description="Largest value after parsing. Only set for numbers and dates; null otherwise.")
@@ -524,6 +524,7 @@ def compute_evidence(
     failed: list[str] = []
     lengths: Counter[int] = Counter()
     texts: Counter[str] = Counter()
+    distinct: set[tuple[str, T.Any]] = set()
     tally = _Conversions()
     # Values repeat a lot, so parse each one once.
     for raw, count in Counter(values).items():
@@ -533,7 +534,10 @@ def compute_evidence(
             continue
         non_null_count += count
         text = raw.strip()
+        # Distinct as loaded: 1200 and 1,200 are one number. A value that does
+        # not read counts as written.
         texts[text] += count
+        distinct.add(("value", result.value) if result.ok else ("text", text))
         lengths[len(text)] += count
         if result.ok:
             ok_count += count
@@ -549,7 +553,7 @@ def compute_evidence(
         null_rate = null_count / len(values)
     distinct_rate = None
     if spec.is_distinct and non_null_count:
-        distinct_rate = len(texts) / non_null_count
+        distinct_rate = len(distinct) / non_null_count
     median_length = None
     if spec.is_long_text and non_null_count:
         median_length = statistics.median_low(lengths.elements())

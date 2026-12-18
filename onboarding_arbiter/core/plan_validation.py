@@ -31,6 +31,7 @@ from .candidates import (
     compute_evidence,
     match_name,
 )
+from .executor import rows_left_for_duplicates
 from .field_spec import FieldSpec, Policy, iter_field_specs
 from .mapping_plan import (
     ColumnMapping,
@@ -40,6 +41,8 @@ from .mapping_plan import (
     MappingPlan,
 )
 from .notation import (
+    PERCENT_AMONG_TEXT,
+    PERCENT_CELLS,
     SHARES,
     ForeignCurrency,
     SecondReading,
@@ -383,6 +386,10 @@ def _check_identifier(
         if mapping is None or mapping.source_column not in raw_table.columns:
             return []
         groups = _repeated_values(spec, raw_table, mapping.source_column)
+        if groups:
+            # Only rows the executor still compares: not those set aside.
+            live = rows_left_for_duplicates(field_def_enum, raw_table, plan)
+            groups = _repeated_values(spec, raw_table, mapping.source_column, live)
         duplicates = list(groups)
         if not duplicates:
             return []
@@ -1039,6 +1046,18 @@ def _header_words(
             "The header says '%', but no value is above 1. Please tell us whether 0.5 means 0.5% or 50%, "
             "or write the percentages with their sign, such as 12.5%."
         )
+    if conflict == PERCENT_CELLS:
+        return (
+            "The header says '%', and the numbers are number cells, some above 1. A cell that shows 19% "
+            "holds 0.19, so we cannot tell whether 19 means 19% or 1900%. Please tell us, or write the "
+            "percentages as text with their sign, such as 19%."
+        )
+    if conflict == PERCENT_AMONG_TEXT:
+        return (
+            "The header says '%', and the column mixes number cells and text. A cell that shows 12.5% "
+            "holds 0.125, while the text 12.5 means 12.5%, so the two cannot be read alike. Please write "
+            "all of them the same way, best as text with their sign, such as 12.5%."
+        )
     parser = spec.parser
     if (
         isinstance(parser, FloatParser)
@@ -1684,11 +1703,21 @@ def validate_plan(
     # an agent. A broken rule not found again is not broken any more.
     found = {(issue.field_name, issue.kind) for issue in (*settled, *issues)}
     words = {_question(issue) for issue in (*settled, *issues)}
+    columns = {m.field_name: m.source_column for m in plan.mappings}
     for issue in plan.settled:
         again = (issue.field_name, issue.kind) in found
         if issue.kind == "unclear_values":
             again = _question(issue) in words
-        if not rechecked(issue) and (issue.field_name is None or not again):
+        # Bad values of the column a field still reads are measured again, as
+        # it is read now: after --read they may all read.
+        measured = issue.kind == "bad_values" and issue.candidates[:1] == [
+            columns.get(issue.field_name or "")
+        ]
+        if (
+            not rechecked(issue)
+            and not measured
+            and (issue.field_name is None or not again)
+        ):
             settled.append(issue)
     return MappingPlan(mappings=list(plan.mappings), issues=issues, settled=settled)
 
@@ -1780,22 +1809,28 @@ def _failed_rows(spec: FieldSpec, raw_table: RawTable, column: str) -> list[int]
 
 
 def _repeated_values(
-    spec: FieldSpec, raw_table: RawTable, column: str
+    spec: FieldSpec, raw_table: RawTable, column: str, live: set[int] | None = None
 ) -> dict[str, list[int]]:
     """
     The values of a column that repeat, with their rows, compared as the
     executor compares them: as read, so that 1200 and 1,200 are one value. A
     value is named as written, ``1200 / 1,200`` when it is written in several
     ways. Values that do not read are left to the executor's parse check.
+
+    :param live: the positions of the rows to compare; all when None.
     """
     parser = spec_for_column(spec, raw_table, column).parser
     rows: dict[T.Any, list[int]] = {}
     texts: dict[T.Any, list[str]] = {}
-    for row_no, raw in zip(
-        raw_table.df[ROW_NO_COLUMN].to_list(),
-        raw_table.df[column].to_list(),
-        strict=True,
+    for index, (row_no, raw) in enumerate(
+        zip(
+            raw_table.df[ROW_NO_COLUMN].to_list(),
+            raw_table.df[column].to_list(),
+            strict=True,
+        )
     ):
+        if live is not None and index not in live:
+            continue
         result = parser.parse(raw)
         if not result.ok or result.is_null:
             continue
@@ -1811,13 +1846,13 @@ def _repeated_values(
 
 
 def _evidence_for_duplicates(
-    spec: FieldSpec, raw_table: RawTable, column: str
+    spec: FieldSpec, raw_table: RawTable, column: str, live: set[int] | None
 ) -> IssueEvidence:
     """
     Evidence for a repeated identifier: each repeated value with its rows, and
-    those rows in full.
+    those rows in full. Only the rows in ``live``, when given, count.
     """
-    duplicates = _repeated_values(spec, raw_table, column)
+    duplicates = _repeated_values(spec, raw_table, column, live)
     row_nos = sorted(row_no for rows in duplicates.values() for row_no in rows)
     header, rows = _sample_rows(
         raw_table, raw_table.columns, row_nos[:MAX_DUPLICATE_ROWS]
@@ -1975,6 +2010,7 @@ def attach_issue_evidence(
                     if EXCEL_SERIAL in issue.suggestion:
                         told.add(issue.field_name)
             elif issue.kind == "duplicate_identifier" and columns:
-                evidence = _evidence_for_duplicates(spec, raw_table, columns[0])
+                live = rows_left_for_duplicates(field_def_enum, raw_table, plan)
+                evidence = _evidence_for_duplicates(spec, raw_table, columns[0], live)
         issues.append(issue.model_copy(update={"evidence": evidence}))
     return plan.model_copy(update={"issues": issues})

@@ -30,7 +30,7 @@ from onboarding_arbiter.core.parsers import (
 )
 from onboarding_arbiter.core.read_table import RawTable
 from onboarding_arbiter.core.templating import describe_model
-from tests.fixtures import order_date_spec, write_table
+from tests.fixtures import order_date_spec, order_id_spec, write_table
 
 ORDER_ID = FieldSpec(
     field_name="order_id",
@@ -151,6 +151,13 @@ class TestComputeEvidence:
     def test_distinct_rate(self, table):
         evidence = compute_evidence(ORDER_ID, table, "Order No.", fuzzy_threshold=0.75)
         assert evidence.distinct_rate == pytest.approx(3 / 4)
+
+    def test_distinct_rate_compares_values_as_read(self, tmp_path):
+        """1200 and 1,200 are one number, as loading and the checks count them."""
+        spec = order_id_spec(parser=IntParser())
+        table = write_table(tmp_path, "ID\n1200\n1,200\n1300\nx\nx\n")
+        evidence = compute_evidence(spec, table, "ID", fuzzy_threshold=0.75)
+        assert evidence.distinct_rate == pytest.approx(3 / 5)
 
     def test_all_null_column(self, table):
         evidence = compute_evidence(ORDER_ID, table, "Empty", fuzzy_threshold=0.75)

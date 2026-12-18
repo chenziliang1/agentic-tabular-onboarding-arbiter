@@ -542,7 +542,6 @@ class FloatParser(BaseParser):
                     return ParseResult.failure(f"{text!r} has two signs")
                 negative = True
                 conversions += [CURRENCY] * stripped + [PARENTHESES]
-        scale = 1.0
         worth = None
         if self.allow_percent and (
             body.endswith(PERCENT)
@@ -552,7 +551,7 @@ class FloatParser(BaseParser):
                 PERCENT_SIGN if body.endswith(PERCENT) else HEADER_PERCENT
             )
             body = body.removesuffix(PERCENT).strip()
-            scale = 0.01
+            worth = 0.01  # exactly, as a unit: 35% is 0.35
         elif self.units:
             body, unit = self._find_unit(body)
             from_header = unit is None and self.default_unit is not None
@@ -572,7 +571,7 @@ class FloatParser(BaseParser):
             body = body.replace(",", "")
             conversions.append(THOUSANDS)
         if worth is None:
-            value = float(body) * scale
+            value = float(body)
         else:
             try:
                 # Exactly, so that 1.1 K is 1100 and not 1100.0000000000002.

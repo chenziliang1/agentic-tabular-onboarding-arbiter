@@ -106,6 +106,7 @@ class RawTable(BaseModel):
     unnamed_columns: list[str] = Field(default_factory=list)  #: Columns with an empty header, which are named after their position.
     number_columns: list[str] = Field(default_factory=list)  #: Columns that hold number cells only, of an Excel file, or typed numbers, of Parquet, JSON or a DataFrame: no text, so nothing about how numbers are written.
     number_cells: bool = Field(default=False)  #: Whether the Excel sheet read holds a number cell below the header, also among text, or a column of the table a typed number among text; such a cell keeps no thousands or decimal mark. Date cells do not count.
+    number_cell_columns: list[str] = Field(default_factory=list)  #: Columns of an Excel file that hold a number cell, also among text: such a cell may show a percentage of what it holds.
     date_columns: list[str] = Field(default_factory=list)  #: Columns of typed dates, or dates with times, of Parquet or a DataFrame: written as 2026-10-05, with nothing to mix up.
     content_sha256: str = Field(default="")  #: For a table in memory, a digest of what it holds; a file has the digest of its bytes instead.
     # fmt: on
@@ -207,11 +208,12 @@ def _read_excel(path: Path, sheet: str | None) -> pl.DataFrame:
     return grid.cast(pl.String)
 
 
-def _has_number_cells(path: Path, sheet: str | None) -> bool:
+def _number_cell_columns(path: Path, sheet: str | None) -> list[int]:
     """
-    Whether a row below the header of the sheet holds a number cell. Excel's
-    own reader tells: only number and truth cells can be read as truth values,
-    not text or dates, and a truth cell reads as ``true`` or ``false``.
+    The positions of the columns that hold a number cell below the header,
+    also among text. Excel's own reader tells: only number and truth cells can
+    be read as truth values, not text or dates, and a truth cell reads as
+    ``true`` or ``false``.
     """
     book = fastexcel.read_excel(path)
     name = _find_sheet(path, sheet)
@@ -221,15 +223,16 @@ def _has_number_cells(path: Path, sheet: str | None) -> bool:
 
     truths = load("boolean")
     if not any(truths[column].is_not_null().any() for column in truths.columns):
-        return False
+        return []
     texts = load("string")
-    return any(
-        (
+    return [
+        index
+        for index, column in enumerate(truths.columns)
+        if (
             truths[column].is_not_null()
             & ~texts[column].is_in(["true", "false"]).fill_null(False)
         ).any()
-        for column in truths.columns
-    )
+    ]
 
 
 def _number_columns(path: Path, sheet: str | None) -> list[int]:
@@ -420,6 +423,14 @@ def _no_constant(name: str) -> T.NoReturn:
     raise ValueError(f"{name} is not a value of JSON")
 
 
+def _reads_as_json(text: str, options: dict[str, T.Any]) -> bool:
+    try:
+        json.loads(text, **options)
+    except ValueError:
+        return False
+    return True
+
+
 def _one_value_per_key(pairs: list[tuple[str, T.Any]]) -> dict[str, T.Any]:
     record: dict[str, T.Any] = {}
     for key, value in pairs:
@@ -458,19 +469,25 @@ def _json_objects(
     )
     if file_format == "jsonl":
         values = []
-        # Lines end at \n, \r\n or \r, which JSON never has raw inside a
-        # string; splitlines() would also break at U+2028 and the like, which
-        # JSON allows there.
-        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-        for number, line in enumerate(lines, start=1):
-            if not line.strip():
-                continue
-            where = f"line {number} of {filename!r}"
-            try:
-                value = json.loads(line, **options)
-            except ValueError as e:
-                raise ValueError(f"{where} is not JSON: {e}") from e
-            values.append(_check_object(value, where))
+        number = 0
+        # Lines end at \n or \r\n; splitlines() would also break at U+2028 and
+        # the like, which JSON allows inside a string. A lone \r ends a line
+        # too, as on an old Mac, unless the line reads with it: JSON allows it
+        # between values.
+        for piece in text.replace("\r\n", "\n").split("\n"):
+            lines = [piece]
+            if "\r" in piece and not _reads_as_json(piece, options):
+                lines = piece.split("\r")
+            for line in lines:
+                number += 1
+                if not line.strip():
+                    continue
+                where = f"line {number} of {filename!r}"
+                try:
+                    value = json.loads(line, **options)
+                except ValueError as e:
+                    raise ValueError(f"{where} is not JSON: {e}") from e
+                values.append(_check_object(value, where))
         return values
     try:
         values = json.loads(text, **options)
@@ -604,11 +621,16 @@ def read_table(
     columns, renamed, unnamed = _clean_header(list(header))
     body = grid.slice(1)
     body.columns = columns
-    numbers = []
+    numbers: list[str] = []
+    with_numbers: list[str] = []
+    cells: list[int] = []
     if file_format == "excel" and body.height:
         found = _number_columns(path, sheet)
         if max(found, default=-1) < len(columns):
             numbers = [columns[index] for index in found]
+        cells = _number_cell_columns(path, sheet)
+        if max(cells, default=-1) < len(columns):
+            with_numbers = [columns[index] for index in cells]
     df = body.with_row_index(ROW_NO_COLUMN, offset=1).with_columns(
         pl.col(ROW_NO_COLUMN).cast(pl.Int64)
     )
@@ -620,5 +642,6 @@ def read_table(
         renamed_columns=renamed,
         unnamed_columns=unnamed,
         number_columns=numbers,
-        number_cells=file_format == "excel" and _has_number_cells(path, sheet),
+        number_cell_columns=with_numbers,
+        number_cells=file_format == "excel" and body.height > 0 and bool(cells),
     )

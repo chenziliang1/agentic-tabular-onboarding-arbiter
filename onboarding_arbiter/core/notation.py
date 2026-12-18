@@ -741,9 +741,9 @@ def spec_for_column(spec: FieldSpec, raw_table: RawTable, column: str) -> FieldS
 def _percent_cell(raw_table: RawTable, column: str) -> bool:
     """
     Whether the column holds number cells that may show percentages, which
-    hold shares already: a cell of 12.5% holds 0.125.
+    hold shares already: a cell of 12.5% holds 0.125. Also among text.
     """
-    return raw_table.percent_cells and column in raw_table.number_columns
+    return raw_table.percent_cells and column in raw_table.number_cell_columns
 
 
 def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | None:
@@ -772,11 +772,20 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
         conflict = f"in {stated.foreign[0]!r}"
     plain: list[float] = []
     percent = isinstance(parser, FloatParser) and parser.allow_percent
-    percent = percent and not _percent_cell(raw_table, column)
-    if conflict is not None or (percent and stated.percent):
+    percent = percent and stated.percent
+    cells = _percent_cell(raw_table, column)
+    if conflict is not None or percent:
         # As the column is read: number cells and typed numbers with a point.
         read = spec_for_column(spec, raw_table, column).parser
         plain = _plain_numbers(read, raw_table.df[column].to_list())
+    if conflict is None and percent and cells:
+        # A number cell of Excel may show 19% and hold 0.19, or hold 19.
+        if column not in raw_table.number_columns:
+            conflict = PERCENT_AMONG_TEXT  # cells and text, read alike
+        elif any(abs(number) > 1 for number in plain):
+            conflict = PERCENT_CELLS
+        else:
+            return None  # shares, shown as percentages
     if conflict is None and any(plain) and max(map(abs, plain)) <= 1:
         conflict = SHARES
     return conflict if plain else None  # else every value says its own unit
@@ -784,6 +793,10 @@ def header_conflict(spec: FieldSpec, raw_table: RawTable, column: str) -> str | 
 
 #: The conflict of numbers that may be shares or percentages: 0.5 under "(%)".
 SHARES = "in '%'"
+#: Number cells of Excel under "(%)" with one above 1: 19 may be 19% or 1900%.
+PERCENT_CELLS = "in '%' (cells of Excel, some above 1)"
+#: Number cells of Excel and text under "(%)": the cells may hold shares.
+PERCENT_AMONG_TEXT = "in '%' (cells of Excel and text)"
 
 
 class ForeignCurrency(T.NamedTuple):

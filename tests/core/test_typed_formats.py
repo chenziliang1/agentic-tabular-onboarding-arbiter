@@ -342,6 +342,7 @@ class TestFormatsEndToEnd:
 
     def test_json_lines_of_an_old_mac(self, tmp_path):
         for text in (
+            '{"a":\r 1}\n{"a": 2}\n',  # JSON allows \r between values
             '{"a": 1}\r{"a": 2}\r',
             '{"a": 1}\r{"a": 2}\n',
             '{"a": 1}\r\n{"a": 2}',

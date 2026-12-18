@@ -613,7 +613,7 @@ class TestRejectedRowsInExcel:
         assert read_table(paths.rejected).number_columns == ["Net"]
 
     def test_number_columns_are_not_formatted_as_text(self, tmp_path):
-        path = percent_workbook(tmp_path / "orders.xlsx", [("X1", "many", 1.5)])
+        path = percent_workbook(tmp_path / "orders.xlsx", [("X1", "many", 0.75)])
         step = fixed_plan_step(plan_of(**PERCENT_PLAN))
         result = onboard(PERCENT_FIELDS, path, mapping_step=step)
         paths = make_report_paths(path, output_dir=tmp_path / "out")
@@ -621,7 +621,7 @@ class TestRejectedRowsInExcel:
         with zipfile.ZipFile(paths.rejected) as book:
             xml = book.read("xl/worksheets/sheet1.xml").decode()
         # No style: General, so that 25% typed in later is a number too.
-        assert '<c r="D2"><v>1.5</v>' in xml
+        assert '<c r="D2"><v>0.75</v>' in xml
         assert '<col min="4" max="4" width="16.7109375" customWidth="1"/>' in xml
 
     def test_the_csv_file_is_named_apart_from_the_source(self, flow):
@@ -652,7 +652,7 @@ class TestRejectedRowsInExcel:
         from onboarding_arbiter.core import report
 
         monkeypatch.setattr(report, "EXCEL_MAX_ROWS", 1)
-        rows = [("X1", "many", 0.125), ("X2", "lots", 1.5)]
+        rows = [("X1", "many", 0.125), ("X2", "lots", 0.75)]
         path = percent_workbook(tmp_path / "orders.xlsx", rows)
         step = fixed_plan_step(plan_of(**PERCENT_PLAN))
         result = onboard(PERCENT_FIELDS, path, mapping_step=step)
@@ -672,7 +672,7 @@ class TestRejectedRowsInExcel:
             PERCENT_FIELDS, write_file(tmp_path, back, "back.csv"), mapping_step=step
         )
         assert again.status == "success"
-        assert again.typed_df["discount"].to_list() == [0.125, 1.5]
+        assert again.typed_df["discount"].to_list() == [0.125, 0.75]
 
 
 class TestDecimalCommasAndExcel:
@@ -739,3 +739,27 @@ class TestDecimalCommasAndExcel:
             self.FIELDS, path, mapping_step=fixed_plan_step(plan_of(**self.PLAN))
         )
         assert result.typed_df["net"].to_list() == [1234.5, 2234.5, 3234.5]
+
+
+def test_a_reading_clears_the_bad_values_it_explains(tmp_path):
+    """Once read as the person said, the values that failed load: no stale doubt."""
+    amount = FieldSpec(
+        field_name="amount",
+        display_name="Amount",
+        description="a",
+        parser=FloatParser(),
+        required=False,
+        on_parse_error=Policy.DROP_ROW,
+    )
+    fields = make_fields(order_id_spec(), amount)
+    rows = ["1.234,50", "2.000,00", "12,5", "bad", "3,25", "7", "1.000", "4,75"]
+    text = "ID;Amount\n" + "".join(f"A{i};{v}\n" for i, v in enumerate(rows))
+    path = write_file(tmp_path, text, "a.csv")
+    step = fixed_plan_step(plan_of(order_id="ID", amount="Amount"))
+    first = onboard(fields, path, mapping_step=step)
+    assert "bad_values" in [issue.kind for issue in first.plan.issues]
+    plan_path = save_plan(first, tmp_path / "a.plan.json")
+    result = confirm(fields, plan_path, {}, readings={"amount": "1.234,56"})
+    assert result.status == "partial"
+    assert result.typed_df["amount"].to_list()[:3] == [1234.5, 2000.0, 12.5]
+    assert [i.kind for i in result.plan.settled if i.kind == "bad_values"] == []

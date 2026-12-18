@@ -398,6 +398,23 @@ class _Run:
         )
 
 
+def rows_left_for_duplicates(
+    field_def_enum: type[enum.Enum], raw_table: RawTable, plan: MappingPlan
+) -> set[int] | None:
+    """
+    The positions of the rows that :func:`execute` would still compare for
+    duplicates: those that no earlier check set aside, for bad or empty values.
+    None when the plan names a column the table does not have.
+    """
+    mapped = [m.source_column for m in plan.mappings if m.source_column is not None]
+    if any(column not in raw_table.columns for column in mapped):
+        return None
+    run = _Run(field_def_enum, raw_table, plan)
+    run.check_parse_errors()
+    run.check_nulls()
+    return {index for index in range(raw_table.n_rows) if run.live(index)}
+
+
 def execute(
     field_def_enum: type[enum.Enum],
     raw_table: RawTable,

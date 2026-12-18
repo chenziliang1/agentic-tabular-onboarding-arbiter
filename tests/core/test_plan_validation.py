@@ -220,6 +220,20 @@ class TestIdentifier:
             "77": [3, 4],
         }
 
+    def test_rows_set_aside_are_not_compared(self, tmp_path):
+        """
+        The second R1 has a quantity that does not read and is set aside before
+        duplicates are counted, as the executor does: no question.
+        """
+        rows = "".join(f"R{i}\t{i}\tn\n" for i in range(2, 12))
+        text = "ID\tQty\tMemo\nR1\t5\tx\nR1\tabc\ty\n" + rows
+        plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
+        assert validate(FIELDS, write_table(tmp_path, text), plan).issues == []
+        # Read alike, the two rows are a question.
+        text = text.replace("abc", "6")
+        validated = validate(FIELDS, write_table(tmp_path, text), plan)
+        assert kinds(validated) == [("order_id", "duplicate_identifier")]
+
     def test_left_to_executor_unless_error(self, table):
         plan = plan_of(order_id="ID", quantity="Qty", note="Memo")
         keep_first = make_fields(
