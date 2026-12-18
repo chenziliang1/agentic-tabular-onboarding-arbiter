@@ -87,7 +87,7 @@ flowchart TD
 | --- | --- |
 | `parsers`, `field_spec`, `read_table` | 目标字段的声明与解析, 读文件 |
 | `notation`, `header_words` | 列名和别的列对数字的说明 (单位, 倍数, 币种), 以及有两种读法的日期和数字. 列名的词表分语言放在 `header_words`: 英文, 中文, 德语, 荷兰语, 法语, 意大利语, 西班牙语, 葡萄牙语, 日语, 韩语 |
-| `reading` | 人用 `--read` 说的日期和数字写法, 转成解析器的设置 |
+| `reading` | 人用 `--read` 说的日期和数字写法 (包括 Excel 的日序号 `excel-serial`), 转成解析器的设置 |
 | `confirmation` | 人决定之后从保存的方案接着跑, 不调用模型 |
 | `workspace`, `candidates` | 只读 SQL, 候选列排序与列对比 |
 | `agent` | 单 Agent 模式, 以及所有 Agent 共用的工具和设置 |

@@ -648,3 +648,106 @@ def test_the_longest_currency_symbol_wins():
     assert_ok(parser.parse("Rs.500"), 500.0)
     assert_ok(parser.parse("Rs 500"), 500.0)
     assert_ok(FloatParser(currency_symbols=("$",)).parse("$.50"), 0.5)
+
+
+class TestExcelDayNumbers:
+    """46300 is 2026-10-05 to Excel; a field reads it so only when it is told to."""
+
+    DATE = DateParser(formats=("%m/%d/%Y",), excel_serial="1900")
+    STAMP = DatetimeParser(formats=("%m/%d/%Y %H:%M",), excel_serial="1900")
+
+    @pytest.mark.parametrize("text", ["46300", "46300.0", "46300.00"])
+    def test_a_date(self, text):
+        assert_ok(self.DATE.parse(text), datetime.date(2026, 10, 5))
+
+    @pytest.mark.parametrize(
+        "parser",
+        [
+            DateParser(formats=("%m/%d/%Y",)),
+            DatetimeParser(formats=("%m/%d/%Y %H:%M",)),
+        ],
+    )
+    def test_not_by_default(self, parser):
+        """Ids, amounts and counts are numbers too."""
+        assert_failed(parser.parse("46300"))
+        assert "Excel" not in parser.describe()
+
+    def test_the_formats_come_first(self):
+        parser = DateParser(formats=("%Y%m%d",), excel_serial="1900")
+        assert_ok(parser.parse("20261005"), datetime.date(2026, 10, 5))
+        assert_ok(parser.parse("46300"), datetime.date(2026, 10, 5))
+        assert_ok(self.DATE.parse("10/05/2026"), datetime.date(2026, 10, 5))
+
+    @pytest.mark.parametrize(
+        "text, value",
+        [
+            ("46300", datetime.datetime(2026, 10, 5)),
+            ("46300.5", datetime.datetime(2026, 10, 5, 12)),
+            # 12:30 as Excel stores it, a little off.
+            ("46300.520833333336", datetime.datetime(2026, 10, 5, 12, 30)),
+            ("46300.99999999999", datetime.datetime(2026, 10, 6)),
+            ("46300.0000115741", datetime.datetime(2026, 10, 5, 0, 0, 1)),
+        ],
+    )
+    def test_a_date_with_its_time(self, text, value):
+        assert_ok(self.STAMP.parse(text), value)
+
+    def test_a_time_of_day_is_no_date(self):
+        result = self.DATE.parse("46300.5")
+        assert_failed(result)
+        assert "time of day" in result.error
+
+    def test_in_the_field_timezone(self):
+        parser = self.STAMP.model_copy(update={"timezone": "Asia/Tokyo"})
+        value = parser.parse("46300.5").value
+        assert value == datetime.datetime(
+            2026, 10, 5, 12, tzinfo=zoneinfo.ZoneInfo("Asia/Tokyo")
+        )
+
+    @pytest.mark.parametrize(
+        "text, error",
+        [
+            ("0", "day 0"),
+            ("0.5", "day 0"),  # a time without a date
+            ("1", "before 1900-03-01"),
+            ("60", "before 1900-03-01"),  # 1900-02-29, which never was
+            ("366", "placeholder"),  # 1900-12-31
+            ("73051", "placeholder"),  # 2100-01-01
+            ("9" * 30, "too large"),
+            ("-46300", "matches none"),
+            ("4.63E+04", "matches none"),
+            ("46,300", "matches none"),
+        ],
+    )
+    def test_no_date(self, text, error):
+        result = self.DATE.parse(text)
+        assert_failed(result)
+        assert error in result.error
+
+    def test_the_range_of_the_field(self):
+        assert_ok(self.DATE.parse("367"), datetime.date(1901, 1, 1))
+        assert_ok(self.DATE.parse("73050"), datetime.date(2099, 12, 31))
+        old = self.DATE.model_copy(update={"earliest": datetime.date(1850, 1, 1)})
+        assert_ok(old.parse("61"), datetime.date(1900, 3, 1))
+        assert "before 1900-03-01" in old.parse("59").error
+
+    def test_the_1904_date_system(self):
+        parser = DateParser(formats=("%m/%d/%Y",), excel_serial="1904")
+        assert_ok(parser.parse("44838"), datetime.date(2026, 10, 5))
+        old = parser.model_copy(update={"earliest": datetime.date(1850, 1, 1)})
+        assert_ok(old.parse("1"), datetime.date(1904, 1, 2))
+        assert "day 0" in old.parse("0").error
+        assert "1904 date system" in parser.describe()
+
+    def test_told_to_the_agents(self):
+        assert "Excel day numbers (1900 date system), such as 46320 for 2026-10-25" in (
+            self.DATE.describe()
+        )
+        assert "46320.5 for noon" in self.STAMP.describe()
+        assert "Excel" not in self.DATE.in_words()
+
+    def test_part_of_the_schema(self):
+        adapter = TypeAdapter(AnyParser)
+        assert adapter.validate_json(adapter.dump_json(self.STAMP)) == self.STAMP
+        with pytest.raises(ValidationError):
+            DateParser(formats=("%m/%d/%Y",), excel_serial="1901")

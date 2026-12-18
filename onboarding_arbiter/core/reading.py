@@ -5,8 +5,10 @@ separates thousands. Code never picks the other reading itself: it only asks
 (see :mod:`.notation`), and a person answers with a reading.
 
 A reading is written as people write dates and numbers: ``DD/MM/YYYY``,
-``YYYY-MM-DD hh:mm``, ``1.234,56`` or ``1,234.56``. It is kept with the
-column's mapping in the plan, as the parser settings that it changes.
+``YYYY-MM-DD hh:mm``, ``1.234,56`` or ``1,234.56``. Dates written as Excel day
+numbers, such as ``46300`` for 2026-10-05, are read so after ``excel-serial``
+(``excel-serial-1904`` for the date system of old Mac workbooks). It is kept
+with the column's mapping in the plan, as the parser settings that it changes.
 
 Entry points: :func:`parse_reading` for what a person wrote, and
 :func:`with_readings` for the fields of a plan as they are to be read.
@@ -19,7 +21,7 @@ import re
 import typing as T
 
 from .field_spec import FieldSpec
-from .parsers import DateParser, DatetimeParser, FloatParser
+from .parsers import DateParser, DatetimeParser, ExcelDateSystem, FloatParser
 
 if T.TYPE_CHECKING:
     from .mapping_plan import MappingPlan
@@ -58,7 +60,19 @@ _WORDS = {
 #: A date and time on which every part differs from the others.
 _PROBE = datetime.datetime(2026, 10, 25, 13, 45, 30)
 #: Settings that a reading may change.
-READING_SETTINGS = frozenset({"formats", "decimal_comma", "allow_thousands_sep"})
+READING_SETTINGS = frozenset(
+    {"formats", "decimal_comma", "allow_thousands_sep", "excel_serial"}
+)
+#: The reading of dates written as Excel day numbers, such as 46300.
+EXCEL_SERIAL = "excel-serial"
+#: Readings of Excel day numbers, by the date system they are counted in.
+_EXCEL_READINGS: dict[ExcelDateSystem, str] = {
+    "1900": EXCEL_SERIAL,
+    "1904": f"{EXCEL_SERIAL}-1904",
+}
+_EXCEL_SYSTEMS = {text: system for system, text in _EXCEL_READINGS.items()} | {
+    f"{EXCEL_SERIAL}-1900": "1900"
+}
 #: Words for the half of the day, after a 12-hour clock.
 _HALF_DAY = re.compile(r"(?:AM|PM|am|pm)(?:/(?:AM|PM|am|pm))?\b")
 
@@ -85,7 +99,8 @@ def _date_reading(parser: DateParser | DatetimeParser, text: str) -> dict[str, T
     if not all(any(part in fmt for part in parts) for parts in needed):
         raise ValueError(
             f"{text!r} is no way to write a date here: it needs a day, a month and "
-            "a year, such as DD/MM/YYYY or DD/MM/YYYY hh:mm"
+            f"a year, such as DD/MM/YYYY or DD/MM/YYYY hh:mm; or it is {EXCEL_SERIAL}, "
+            "for dates written as Excel day numbers such as 46300"
         )
     if ("%I" in fmt) != ("%p" in fmt):
         raise ValueError(f"{text!r}: a 12-hour clock needs AM or PM, such as hh:mm AM")
@@ -154,6 +169,13 @@ def parse_reading(spec: FieldSpec, text: str) -> dict[str, T.Any]:
     if not text.strip():
         return {}
     parser = spec.parser
+    system = _EXCEL_SYSTEMS.get(text.strip().lower())
+    if system is not None:
+        if not isinstance(parser, (DateParser, DatetimeParser)):
+            raise ValueError(
+                f"{spec.field_name} is read as {parser.kind}: {text.strip()} is for dates"
+            )
+        return {"excel_serial": system}
     if isinstance(parser, (DateParser, DatetimeParser)):
         return _date_reading(parser, text)
     if isinstance(parser, FloatParser):
@@ -165,6 +187,8 @@ def parse_reading(spec: FieldSpec, text: str) -> dict[str, T.Any]:
 
 def reading_in_words(reading: T.Mapping[str, T.Any]) -> str:
     """A reading as a person writes it."""
+    if reading.get("excel_serial") in _EXCEL_READINGS:
+        return _EXCEL_READINGS[reading["excel_serial"]]
     if "formats" in reading:
         return format_in_words(reading["formats"][0])
     if "decimal_comma" in reading:

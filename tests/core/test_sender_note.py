@@ -133,6 +133,39 @@ def test_placeholder_dates_are_bad_values(run):
     ]
 
 
+EXCEL_DAYS = (
+    "The column `Order Date` seems to hold dates written as numbers, the way Excel "
+    "stores them: 46300 is 2026-10-05. Please send them as dates: in Excel, format "
+    "the column as a date before you save the file."
+)
+
+
+def test_dates_written_as_excel_day_numbers(run):
+    rows = "".join(f"A{i}\t{46299 + i}\t{i}\n" for i in range(1, 6))
+    result, note, _ = run(rows)
+    assert result.status == "needs_review"
+    section = note.split("## What has to be corrected")[1]
+    assert f"### Order Date, column `Order Date`\n\n{EXCEL_DAYS}\n" in section
+    assert "- Values found: `46300`, `46301`" in section
+    assert note.count("Excel stores them") == 1
+
+
+def test_a_missing_date_written_as_excel_day_numbers(run):
+    rows = "".join(f"A{i}\t{46299 + i}\t{i}\n" for i in range(1, 6))
+    _, note, _ = run(rows, order_date=None)
+    section = note.split("## What is missing")[1].split("\n## ")[0]
+    assert f"### Order Date\n\n{EXCEL_DAYS}\n" in section
+    assert note.count("Excel stores them") == 1
+
+
+def test_numbers_that_are_no_excel_day_numbers(run):
+    """Too small or too large to be a date, or not nearly all numbers."""
+    for days in ("12", "99999", "soon"):
+        rows = "".join(f"A{i}\t{days if i % 2 else 46300 + i}\t{i}\n" for i in range(9))
+        _, note, _ = run(rows)
+        assert "Excel" not in note
+
+
 def test_placeholder_dates_in_excel_date_cells(tmp_path):
     import xlsxwriter
 

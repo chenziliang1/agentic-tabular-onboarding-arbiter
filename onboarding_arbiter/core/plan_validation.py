@@ -10,9 +10,11 @@ plan that is not resolved.
 
 from __future__ import annotations
 
+import datetime
 import enum
 import itertools
 import math
+import shlex
 import typing as T
 from collections import Counter
 from fractions import Fraction
@@ -49,9 +51,9 @@ from .notation import (
     spec_for_column,
     ways_of,
 )
-from .parsers import FloatParser, IntParser
+from .parsers import DateParser, DatetimeParser, FloatParser, IntParser
 from .read_table import ROW_NO_COLUMN, RawTable
-from .reading import with_readings
+from .reading import EXCEL_SERIAL, with_readings
 
 #: Duplicate identifier values named in the message of an issue.
 MAX_DUPLICATE_EXAMPLES = 5
@@ -65,6 +67,9 @@ MAX_NAMED_ROWS = 20
 DEFAULT_TOLERANCE = 0.01
 #: Most columns compared pairwise in the evidence of an issue.
 MAX_COMPARED_COLUMNS = 4
+#: Share of the filled values of a column that must read as Excel day numbers
+#: for a question about a date field to say that it may hold them.
+EXCEL_DAYS_RATE = 0.9
 
 
 class FieldSum(BaseModel):
@@ -1116,8 +1121,8 @@ def _check_second_readings(
         if spec is None or column not in raw_table.columns:
             continue
         names[column] = mapping.field_name
-        if mapping.reading:
-            answered.add(column)
+        if mapping.reading and not mapping.reading.get("excel_serial"):
+            answered.add(column)  # Excel day numbers have no day or month
         if _is_time(spec):
             kinds["dates"].append((column, spec))
         elif isinstance(spec.parser, (FloatParser, IntParser)):
@@ -1788,6 +1793,101 @@ def _evidence_for_duplicates(
     )
 
 
+def _excel_days(spec: FieldSpec, raw_table: RawTable, column: str) -> str | None:
+    """
+    How a column reads as Excel day numbers, such as ``46300 is 2026-10-05``,
+    when nearly all its values are numbers that a date field does not read now
+    but would read so; None otherwise. Only ever a hint: quantities in the
+    40000s look the same, so code never reads them so of itself.
+    """
+    parser = spec.parser
+    if not isinstance(parser, (DateParser, DatetimeParser)) or parser.excel_serial:
+        return None
+    as_days = parser.model_copy(update={"excel_serial": "1900"})
+    cells = raw_table.df[column].to_list()
+    filled = [raw.strip() for raw in cells if not parser.parse(raw).is_null]
+    days = [
+        text for text in filled if not parser.parse(text).ok and as_days.parse(text).ok
+    ]
+    if not days or len(days) < EXCEL_DAYS_RATE * len(filled):
+        return None
+    value = as_days.parse(days[0]).value
+    with_time = isinstance(value, datetime.datetime) and value.time() != datetime.time()
+    return (
+        f"{days[0]} is {value:%Y-%m-%d %H:%M}"
+        if with_time
+        else f"{days[0]} is {value:%Y-%m-%d}"
+    )
+
+
+def _with_excel_days(
+    issue: MappingIssue,
+    spec: FieldSpec,
+    raw_table: RawTable,
+    plan: MappingPlan,
+    ranking_config: RankingConfig,
+) -> MappingIssue:
+    """
+    An issue of a date field that has no column, or whose values do not
+    parse, with what to do when a column that may hold it writes its dates as
+    Excel day numbers: a person can say so, and the sender can send dates.
+    Only the columns of the field are looked at: those of the issue and the
+    plan, then the unused ones named like it. The plan stays as it is.
+    """
+    if issue.final or not _is_time(spec) or EXCEL_SERIAL in issue.suggestion:
+        return issue
+    mapping = plan.get_mapping(spec.field_name)
+    source = mapping.source_column if mapping is not None else None
+    used = {m.source_column for m in plan.mappings}
+    fuzzy_threshold = ranking_config.fuzzy_threshold_for(spec)
+    named = [
+        column
+        for column in raw_table.columns
+        if column not in used
+        and match_name(
+            spec, raw_table.renamed_columns.get(column, column), fuzzy_threshold
+        )[0]
+        <= 3
+    ]
+    for column in dict.fromkeys([*issue.candidates, source, *named]):
+        if column not in raw_table.columns:
+            continue
+        example = _excel_days(spec, raw_table, column)
+        if example is not None:
+            break
+    else:
+        return issue
+    name = spec.field_name
+    answer = ["--read", f"{name}={EXCEL_SERIAL}"]
+    if column != source:
+        answer = ["--set", f"{name}={column}", *answer]
+    looks = (
+        f"`{column}` looks like dates written as Excel day numbers: {example}. Code does "
+        "not read them so of itself, because other numbers, such as quantities, can look the same."
+    )
+    advice = f"If `{column}` holds {spec.display_name} as Excel day numbers, answer {shlex.join(answer)}."
+    to_sender = (
+        f"The column {raw_table.in_words(column)} seems to hold dates written as numbers, the way "
+        f"Excel stores them: {example}. Please send them as dates: in Excel, format the column as a "
+        "date before you save the file."
+    )
+    return issue.model_copy(
+        update={
+            "message": _and_then(issue.message, looks),
+            "suggestion": _and_then(issue.suggestion, advice),
+            "sender_text": _and_then(issue.sender_text, to_sender),
+        }
+    )
+
+
+def _and_then(text: str, more: str) -> str:
+    """Two texts as one, the first ending in a full stop."""
+    text = text.strip()
+    if text and not text.endswith((".", "?", "!")):
+        text = f"{text}."
+    return f"{text} {more}".lstrip()
+
+
 def attach_issue_evidence(
     field_def_enum: type[enum.Enum],
     raw_table: RawTable,
@@ -1800,7 +1900,10 @@ def attach_issue_evidence(
     computed from the data, chosen by issue kind:
 
     - ambiguous and unclear_values: the columns' evidence, pairwise comparisons, revealing rows;
-    - no_candidate and bad_values: how every column fares for the field;
+    - no_candidate and bad_values: how every column fares for the field; for a
+      date field, the first of them also says what to do when a column may
+      hold its dates as Excel day numbers, in its message, its suggestion and
+      its text for the sender;
     - duplicate_identifier: the repeated values and their rows.
 
     Issues without a known field, or of other kinds, are left as they are. So is
@@ -1814,6 +1917,10 @@ def attach_issue_evidence(
         for spec in with_readings(iter_field_specs(field_def_enum), plan)
     }
     issues = []
+    # Excel day numbers are told once for a field, with its first issue.
+    told = {
+        issue.field_name for issue in plan.issues if EXCEL_SERIAL in issue.suggestion
+    }
     for issue in plan.issues:
         spec = specs.get(issue.field_name or "")
         columns = [column for column in issue.candidates if column in raw_table.columns]
@@ -1827,6 +1934,12 @@ def attach_issue_evidence(
                 evidence = _evidence_for_missing(spec, raw_table, ranking_config)
                 if issue.kind == "bad_values" and columns:
                     evidence.failed_rows = _failed_rows(spec, raw_table, columns[0])
+                if issue.field_name not in told:
+                    issue = _with_excel_days(
+                        issue, spec, raw_table, plan, ranking_config
+                    )
+                    if EXCEL_SERIAL in issue.suggestion:
+                        told.add(issue.field_name)
             elif issue.kind == "duplicate_identifier" and columns:
                 evidence = _evidence_for_duplicates(spec, raw_table, columns[0])
         issues.append(issue.model_copy(update={"evidence": evidence}))

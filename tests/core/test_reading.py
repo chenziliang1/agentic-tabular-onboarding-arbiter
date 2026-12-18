@@ -366,3 +366,161 @@ def test_the_command_line(tmp_path):
         stdin=subprocess.DEVNULL,
     )
     assert wrong.returncode != 0 and "needs a day" in wrong.stdout + wrong.stderr
+
+
+class TestExcelDayNumbers:
+    """Dates written as the numbers Excel keeps them as: 46300 is 2026-10-05."""
+
+    TEXT = "ID\tSent\tNet\nA\t46300\t1.50\nB\t46301.0\t2.50\n"
+    SENT = [datetime.date(2026, 10, 5), datetime.date(2026, 10, 6)]
+
+    @pytest.mark.parametrize(
+        "text, system",
+        [
+            ("excel-serial", "1900"),
+            (" Excel-Serial ", "1900"),
+            ("excel-serial-1900", "1900"),
+            ("excel-serial-1904", "1904"),
+        ],
+    )
+    def test_what_a_person_writes(self, text, system):
+        assert parse_reading(spec("sent", US_DATE), text) == {"excel_serial": system}
+        stamp = spec("sent", DatetimeParser(formats=("%m/%d/%Y %H:%M",)))
+        assert parse_reading(stamp, text) == {"excel_serial": system}
+
+    def test_only_for_dates(self):
+        with pytest.raises(ValueError, match="excel-serial is for dates"):
+            parse_reading(spec("net", MONEY), "excel-serial")
+        with pytest.raises(ValueError, match="excel-serial"):
+            parse_reading(spec("sent", US_DATE), "serial")
+
+    def test_the_field_keeps_its_formats_and_range(self):
+        early = DateParser(formats=("%m/%d/%Y",), earliest=datetime.date(2000, 1, 1))
+        sent = spec("sent", early)
+        parser = read_as(sent, parse_reading(sent, "excel-serial")).parser
+        assert parser.formats == ("%m/%d/%Y",)
+        assert parser.parse("46300").value == datetime.date(2026, 10, 5)
+        assert parser.parse("10/05/2026").value == datetime.date(2026, 10, 5)
+        assert "placeholder" in parser.parse("36000").error  # 1998
+
+    def test_in_words(self):
+        assert reading_in_words({"excel_serial": "1900"}) == "excel-serial"
+        assert reading_in_words({"excel_serial": "1904"}) == "excel-serial-1904"
+
+    def test_no_candidate_unless_the_schema_says_so(self, tmp_path):
+        from onboarding_arbiter.core.candidates import RankingConfig, assess_column
+        from tests.fixtures import write_table
+
+        table = write_table(tmp_path, self.TEXT)
+        by_default = spec("sent", US_DATE)
+        opted_in = spec("sent", US_DATE.model_copy(update={"excel_serial": "1900"}))
+        for field, fits in ((by_default, "incompatible"), (opted_in, "compatible")):
+            candidate = assess_column(field, table, "Sent", RankingConfig())
+            assert candidate.compatibility == fits
+
+    def test_not_read_without_a_person(self, tmp_path):
+        result, _ = start(tmp_path, self.TEXT)
+        assert result.status == "needs_review"
+        (issue,) = [i for i in result.plan.issues if i.field_name == "sent"]
+        assert issue.kind == "bad_values"
+        assert (
+            "`Sent` looks like dates written as Excel day numbers: 46300 is 2026-10-05"
+            in (issue.message)
+        )
+        assert "answer --read sent=excel-serial" in issue.suggestion
+        assert "the way Excel stores them: 46300 is 2026-10-05" in issue.sender_text
+
+    def test_a_date_with_its_time(self, tmp_path):
+        stamp = DatetimeParser(formats=("%m/%d/%Y %H:%M",))
+        fields = make_fields(order_id_spec(), spec("sent", stamp), spec("net", MONEY))
+        path = write_file(tmp_path, "ID\tSent\tNet\nA\t46300.5\t1.50\nB\t46301\t1\n")
+        plan = plan_of(order_id="ID", sent="Sent", net="Net")
+        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+        (issue,) = result.plan.issues
+        assert "46300.5 is 2026-10-05 12:00" in issue.message
+        saved = save_plan(result, tmp_path / "1.plan.json")
+        result = confirm(fields, saved, {}, readings={"sent": "excel-serial"})
+        assert result.typed_df["sent"].to_list() == [
+            datetime.datetime(2026, 10, 5, 12),
+            datetime.datetime(2026, 10, 6),
+        ]
+
+    def test_a_person_says_so(self, tmp_path):
+        _, saved = start(tmp_path, self.TEXT)
+        result = confirm(FIELDS, saved, {}, readings={"sent": "excel-serial"})
+        assert result.status == "success"
+        assert result.typed_df["sent"].to_list() == self.SENT
+        assert "read as excel-serial, as a person said" in render_report(result)
+
+    def test_a_field_without_a_column(self, tmp_path):
+        result, saved = start(tmp_path, self.TEXT, sent=None)
+        missing, named = [i for i in result.plan.issues if i.field_name == "sent"]
+        assert (missing.kind, named.kind) == ("no_candidate", "bad_values")
+        # Said once for the field.
+        assert "answer --set sent=Sent --read sent=excel-serial" in missing.suggestion
+        assert "Excel" not in named.message + named.suggestion + named.sender_text
+        result = confirm(
+            FIELDS, saved, {"sent": "Sent"}, readings={"sent": "excel-serial"}
+        )
+        assert result.status == "success"
+        assert result.typed_df["sent"].to_list() == self.SENT
+
+    def test_the_schema_says_so(self, tmp_path):
+        fields = make_fields(
+            order_id_spec(),
+            spec("sent", US_DATE.model_copy(update={"excel_serial": "1900"})),
+            spec("net", MONEY),
+        )
+        path = write_file(tmp_path, self.TEXT)
+        plan = plan_of(order_id="ID", sent="Sent", net="Net")
+        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+        assert result.status == "success"
+        assert result.typed_df["sent"].to_list() == self.SENT
+
+    def test_numbers_of_another_field_are_no_dates(self, tmp_path):
+        """Order quantities in the 40000s look the same; they feed their field."""
+        text = "ID\tSent\tNet\nA\tsoon\t46300\nB\tlater\t46301\n"
+        result, _ = start(tmp_path, text)
+        assert result.plan.issues
+        assert not any("Excel" in issue.message for issue in result.plan.issues)
+        result, _ = start(tmp_path, "ID\tCount\tNet\nA\t46300\t1.50\n", sent=None)
+        assert not any("Excel" in issue.message for issue in result.plan.issues)
+
+    def test_excel_number_cells(self, tmp_path):
+        """A number cell reads as 46300, as in a text file."""
+        import xlsxwriter
+
+        path = tmp_path / "a.xlsx"
+        book = xlsxwriter.Workbook(path)
+        sheet = book.add_worksheet()
+        sheet.write_row(0, 0, ["ID", "Sent", "Net"])
+        sheet.write_row(1, 0, ["A", 46300, 1.5])
+        sheet.write_row(2, 0, ["B", 46301.0, 2.5])
+        book.close()
+        plan = plan_of(order_id="ID", sent="Sent", back=None, net="Net")
+        result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
+        (issue,) = [i for i in result.plan.issues if i.field_name == "sent"]
+        assert "46300 is 2026-10-05" in issue.message
+        saved = save_plan(result, tmp_path / "1.plan.json")
+        result = confirm(FIELDS, saved, {}, readings={"sent": "excel-serial"})
+        assert result.status == "success"
+        assert result.typed_df["sent"].to_list() == self.SENT
+
+    def test_day_numbers_have_no_day_and_month_to_mix_up(self, tmp_path):
+        """A column of day numbers is not part of the one way for the whole file."""
+        fields = make_fields(
+            order_id_spec(),
+            spec("sent", US_DATE),
+            spec("back", DateParser(formats=("%d/%m/%Y",))),
+            spec("net", MONEY),
+        )
+        text = "ID\tSent\tBack\tNet\nA\t46300\t02/10/2026\t1.50\n"
+        path = write_file(tmp_path, text)
+        plan = plan_of(order_id="ID", sent="Sent", back="Back", net="Net")
+        result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
+        saved = save_plan(result, tmp_path / "1.plan.json")
+        result = confirm(fields, saved, {}, readings={"sent": "excel-serial"})
+        (issue,) = result.plan.issues
+        assert issue.kind == "unclear_values" and issue.candidates == ["Back"]
+        assert "different ways" not in issue.message
+        assert "--read sent=" not in issue.suggestion

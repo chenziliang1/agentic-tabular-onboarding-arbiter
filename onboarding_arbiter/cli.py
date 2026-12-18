@@ -32,6 +32,7 @@ from .core.evaluation import (
 )
 from .core.executor import OnboardingResult
 from .core.pipeline import DEFAULT_RUNS_DIR, Mode, OnboardingConfig, onboard
+from .core.reading import EXCEL_SERIAL
 from .core.report import make_report_paths, write_report
 from .models.claude_api import claude_api_model
 from .models.claude_cli import ClaudeCliModel
@@ -240,7 +241,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=[],
         metavar="FIELD=HOW",
         help="how the column of a field is written where it is read another way, such as "
-        "DD/MM/YYYY or 1.234,56; FIELD= for the schema's way. Accepts the column. May be repeated",
+        "DD/MM/YYYY or 1.234,56, or excel-serial for dates written as Excel day numbers "
+        "such as 46300; FIELD= for the schema's way. Accepts the column. May be repeated",
     )
     answer.add_argument(
         "--source", type=Path, help="where the source file is now, if it was moved"
@@ -430,6 +432,11 @@ def show_result(
             print(
                 "--read FIELD=DD/MM/YYYY (or 1.234,56) says how a column is written, "
                 "where it is read another way."
+            )
+        if any(f"={EXCEL_SERIAL}" in i.suggestion for i in result.plan.issues):
+            print(
+                f"--read FIELD={EXCEL_SERIAL} reads a column of Excel day numbers, such as "
+                "46300 for 2026-10-05, as dates."
             )
     return EXIT_CODES[result.status]
 

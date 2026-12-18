@@ -121,6 +121,51 @@ def _example_dates(formats: tuple[str, ...]) -> str:
 DEFAULT_EARLIEST_DATE = datetime.date(1901, 1, 1)
 DEFAULT_LATEST_DATE = datetime.date(2099, 12, 31)
 
+#: A date system of Excel, in which a date is a number of days: "1900" is the
+#: one of nearly every workbook, "1904" that of old Mac workbooks.
+ExcelDateSystem = T.Literal["1900", "1904"]
+#: Day 0 of each Excel date system. The 1900 one counts a 1900-02-29 that never
+#: was, as day 60, so its day 0 holds from day 61, 1900-03-01, on.
+_EXCEL_DAY_ZERO_OF = {
+    "1900": datetime.datetime(1899, 12, 30),
+    "1904": datetime.datetime(1904, 1, 1),
+}
+_FIRST_TRUE_1900_DAY = 61
+#: An Excel day number as a file writes it: 46300, 46300.0, or 46300.5 for noon.
+_EXCEL_DAY_PATTERN = re.compile(r"\d+(?:\.\d+)?")
+_MS_PER_DAY = 86_400_000
+
+
+def from_excel_day(
+    text: str, system: ExcelDateSystem = "1900"
+) -> datetime.datetime | None:
+    """
+    The moment an Excel day number stands for, to the millisecond: ``46300``
+    is 2026-10-05 and ``46300.5`` noon that day in the 1900 date system. None
+    when the text is no such number.
+
+    :raises ValueError: for day 0, where Excel puts a time without a date, for
+        the days before 1900-03-01, which the 1900 date system counts wrong,
+        and for a day past the calendar.
+    """
+    if _EXCEL_DAY_PATTERN.fullmatch(text) is None:
+        return None
+    number = Decimal(text)
+    days = int(number)
+    if days == 0:
+        raise ValueError(f"{text!r} is day 0, which is how Excel stores no date")
+    if system == "1900" and days < _FIRST_TRUE_1900_DAY:
+        raise ValueError(
+            f"{text!r} is an Excel day number before 1900-03-01, which Excel counts wrong"
+        )
+    milliseconds = round((number - days) * _MS_PER_DAY)
+    try:
+        return _EXCEL_DAY_ZERO_OF[system] + datetime.timedelta(
+            days=days, milliseconds=milliseconds
+        )
+    except OverflowError:
+        raise ValueError(f"{text!r} is too large to be an Excel day number") from None
+
 
 class ParseResult(BaseModel):
     """
@@ -553,6 +598,7 @@ class _DatedParser(BaseParser):
     # fmt: off
     earliest: datetime.date = Field(default=DEFAULT_EARLIEST_DATE)  #: The earliest date the field takes; an earlier one is a placeholder or a wrong year.
     latest: datetime.date = Field(default=DEFAULT_LATEST_DATE)  #: The latest date the field takes; a later one is a placeholder or a wrong year.
+    excel_serial: ExcelDateSystem | None = Field(default=None)  #: Also read Excel day numbers of this date system, such as 46300 for 2026-10-05 in "1900"; off by default, because ids, amounts and counts are numbers too.
     # fmt: on
 
     @model_validator(mode="after")
@@ -574,6 +620,24 @@ class _DatedParser(BaseParser):
 
     def _range_in_words(self) -> str:
         return f"from {self.earliest} to {self.latest}"
+
+    def _excel_day(self, text: str) -> datetime.datetime | str | None:
+        """
+        The moment of an Excel day number, when the field reads them; why it
+        is none, for a number that is not one; None for any other text.
+        """
+        if self.excel_serial is None:
+            return None
+        try:
+            return from_excel_day(text, self.excel_serial)
+        except ValueError as e:
+            return str(e)
+
+    def _excel_days_in_words(self, *, with_time: bool = False) -> str:
+        system = self.excel_serial or "1900"
+        days = (_EXAMPLE_DATE - _EXCEL_DAY_ZERO_OF[system]).days
+        text = f"Excel day numbers ({system} date system), such as {days} for {_EXAMPLE_DATE:%Y-%m-%d}"
+        return f"{text} and {days}.5 for noon that day" if with_time else text
 
 
 class DateParser(_DatedParser):
@@ -608,6 +672,15 @@ class DateParser(_DatedParser):
                 return self._dated(text, datetime.date.fromisoformat(iso[1]))
             except ValueError:
                 pass
+        moment = self._excel_day(text)
+        if isinstance(moment, str):
+            return ParseResult.failure(moment)
+        if moment is not None:
+            if moment.time() != datetime.time():
+                return ParseResult.failure(
+                    f"{text!r} is an Excel day number with a time of day, but the field is a date"
+                )
+            return self._dated(text, moment.date())
         formats = ", ".join(self.formats)
         return ParseResult.failure(
             f"{text!r} matches none of the date formats: {formats}"
@@ -627,6 +700,8 @@ class DateParser(_DatedParser):
         text = f"date {self._range_in_words()}, formats tried in order: {formats}"
         if "%Y-%m-%d" not in self.formats and _reads_iso(self.formats):
             text = f"{text}, then 2026-10-05"
+        if self.excel_serial is not None:
+            text = f"{text}, then {self._excel_days_in_words()}"
         return text
 
     def in_words(self) -> str:
@@ -690,6 +765,11 @@ class DatetimeParser(_DatedParser):
                 return self._apply_timezone(text, parsed)
             except ValueError:
                 pass
+        moment = self._excel_day(text)
+        if isinstance(moment, str):
+            return ParseResult.failure(moment)
+        if moment is not None:
+            return self._apply_timezone(text, moment)
         formats = ", ".join(self.formats)
         return ParseResult.failure(
             f"{text!r} matches none of the datetime formats: {formats}"
@@ -725,6 +805,8 @@ class DatetimeParser(_DatedParser):
         """
         formats = ", ".join(self.formats)
         text = f"datetime {self._range_in_words()}, formats tried in order: {formats}"
+        if self.excel_serial is not None:
+            text = f"{text}, then {self._excel_days_in_words(with_time=True)}"
         if self.timezone is not None:
             text = f"{text}; timezone {self.timezone}"
         return text

@@ -331,6 +331,33 @@ def test_the_command_asks_for_every_field_in_question(tmp_path, capsys):
     assert cli.main(right) == 0
 
 
+def test_dates_written_as_excel_day_numbers(tmp_path, capsys):
+    """The printed command says how to answer; --read FIELD=excel-serial does."""
+    from onboarding_arbiter.api import save_plan
+    from tests.core.test_reading import FIELDS
+
+    path = tmp_path / "a.tsv"
+    path.write_text("ID\tSent\tNet\nA\t46300\t1.50\n", encoding="utf-8")
+    plan = plan_of(order_id="ID", sent="Sent", back=None, net="Net")
+    result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
+    saved = save_plan(result, tmp_path / "a.plan.json")
+    schema = ["--schema", "tests.core.test_reading:FIELDS"]
+    assert cli.main(["confirm", str(saved), *schema, "--accept", "net"]) == 3
+    out = capsys.readouterr().out
+    assert "46300 is 2026-10-05" in out
+    assert "--read FIELD=excel-serial reads a column of Excel day numbers" in out
+    plans = sorted(tmp_path.glob("*.plan.json"), key=lambda p: p.stat().st_mtime)
+    command = ["confirm", str(plans[-1]), *schema, "--read", "sent=excel-serial"]
+    assert cli.main(command) == 0
+    out = capsys.readouterr().out
+    assert "status: success" in out and "--read FIELD" not in out
+    (commands,) = cli.build_parser()._subparsers._group_actions
+    (read,) = [
+        a for a in commands.choices["confirm"]._actions if "--read" in a.option_strings
+    ]
+    assert "excel-serial for dates written as Excel day numbers" in read.help
+
+
 def test_large_examples_are_made_first(monkeypatch, tmp_path, capsys):
     cases = tool_rentals.golden_cases(tmp_path)
     monkeypatch.setattr(tool_rentals, "GOLDEN_CASES", cases)
