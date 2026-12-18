@@ -104,9 +104,49 @@ class TestIntParser:
     def test_ok(self, raw, value):
         assert_ok(IntParser().parse(raw), value)
 
-    @pytest.mark.parametrize("raw", ["12.0", "1,20", "twelve", "1 200", "$12"])
+    @pytest.mark.parametrize("raw", ["1,20", "twelve", "1 200", "$12"])
     def test_failed(self, raw):
         assert_failed(IntParser().parse(raw))
+
+    @pytest.mark.parametrize(
+        "raw, value, conversions",
+        [
+            ("12.0", 12, ("trailing .0 removed",)),
+            ("12.00", 12, ("trailing .0 removed",)),
+            ("-3.0", -3, ("trailing .0 removed",)),
+            ("0.000", 0, ("trailing .0 removed",)),
+            ("1000.000", 1000, ("trailing .0 removed",)),
+            (
+                "1,200.00",
+                1200,
+                ("thousands separators removed", "trailing .0 removed"),
+            ),
+        ],
+    )
+    def test_zero_fraction(self, raw, value, conversions):
+        """As pandas writes a whole number column with an empty cell: 1.0, 2.0."""
+        result = IntParser().parse(raw)
+        assert_ok(result, value)
+        assert result.conversions == conversions
+
+    @pytest.mark.parametrize(
+        "raw", ["12.5", "12.01", "12.", ".0", "1e3", "1.0e3", "12,0", "1.0.0", "1,20.0"]
+    )
+    def test_no_other_fraction(self, raw):
+        """12,0 too: a whole number field has no decimal comma."""
+        assert_failed(IntParser().parse(raw))
+
+    @pytest.mark.parametrize("raw", ["1.000", "12.000", "-100.000"])
+    def test_point_that_may_separate_thousands(self, raw):
+        """1.000 is a thousand where the point separates thousands."""
+        result = IntParser().parse(raw)
+        assert_failed(result)
+        assert "thousands" in result.error
+
+    def test_zero_fraction_without_thousands_sep(self):
+        parser = IntParser(allow_thousands_sep=False)
+        assert_ok(parser.parse("1200.0"), 1200)
+        assert_failed(parser.parse("1,200.0"))
 
     @pytest.mark.parametrize(
         "raw, value",

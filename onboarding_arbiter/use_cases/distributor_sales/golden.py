@@ -48,8 +48,9 @@ GOLDEN_CASES: list[GoldenCase] = [
             "status": "Status",
         },
         expected_status="partial",
-        expected_quarantine=6,
-        expected_warnings=4,
+        # The quantity 44.0 of row 12 is the whole number 44: the row is loaded.
+        expected_quarantine=5,
+        expected_warnings=3,
         expected_infos=1,
     ),
     GoldenCase(

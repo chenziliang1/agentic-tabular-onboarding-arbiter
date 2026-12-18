@@ -93,10 +93,15 @@ def test_ranking(case: GoldenCase):
             assert candidates[field_name][0].column == source
     for field_name, columns in case.issue_fields.items():
         ranked = candidates[field_name]
+        sure = {c.column for c in ranked if c.compatibility == "compatible"}
         if case.issue_kind(field_name) == "bad_values":
             # The right column's values fail too often, so it is never compatible.
-            sure = {c.column for c in ranked if c.compatibility == "compatible"}
             assert not set(columns) & sure
+            continue
+        if not columns:
+            # No column holds it. Whole amounts such as 24.00 read as whole
+            # numbers, so a column of money may be a partial candidate.
+            assert not sure
             continue
         # The columns tied at the best name tier are the ones the agent cannot tell apart.
         tied: list[str] = []
@@ -153,7 +158,8 @@ class TestScenarios:
         )
         top = {f.field_name: f.candidates[0] for f in context.fields}
         assert top["order_date"].parse_rate == pytest.approx(28 / 30)
-        assert top["quantity"].parse_rate == pytest.approx(27 / 28)
+        assert top["quantity"].parse_rate == 1.0  # 44.0 too
+        assert top["quantity"].converted == "4%: trailing .0 removed (1)"
         assert top["amount"].parse_rate == pytest.approx(29 / 30)
         assert top["status"].parse_rate == pytest.approx(25 / 27)
         assert sorted(top["status"].failed_examples) == [
@@ -172,7 +178,8 @@ class TestScenarios:
         assert result.normalized_df["status"][2] is None
         assert result.typed_df["status"][2] is None
         assert result.typed_df["status"].null_count() == 5
-        assert result.quarantine_df["_row_no"].to_list() == [5, 8, 12, 17, 21, 25]
+        assert result.quarantine_df["_row_no"].to_list() == [5, 8, 17, 21, 25]
+        assert result.typed_df.filter(_row_no=12)["quantity"].to_list() == [44]
 
     def test_ambiguous_dates_cannot_be_picked(self):
         """
@@ -238,7 +245,7 @@ class TestReports:
     def test_dirty_values(self):
         lines = render_report(run(get_golden_case("03-dirty-values.tsv"))).splitlines()
         assert (
-            "24 of 30 rows were loaded; 6 were set aside. 5 of 5 fields have a column."
+            "25 of 30 rows were loaded; 5 were set aside. 5 of 5 fields have a column."
             in lines
         )
         assert (

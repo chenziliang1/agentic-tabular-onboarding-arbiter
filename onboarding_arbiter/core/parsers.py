@@ -42,6 +42,12 @@ _ASCII_TOKEN_PATTERN = re.compile(r"[a-z0-9]+")
 _INT_PLAIN_PATTERN = re.compile(r"^[+-]?\d+$")
 # No number in thousands begins with 0: 0,123 has a decimal comma.
 _INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+$")
+#: A whole number with a fraction of zeros only, as pandas writes the numbers
+#: of a whole number column with an empty cell: 12.0, 1,200.00.
+_INT_ZERO_FRACTION_PATTERN = re.compile(r"^(?P<whole>.+)\.0+$")
+#: 1.000 and 12.000, which are 1000 and 12000 where the point separates
+#: thousands; 1,000.000 or 1000.000 cannot be read so.
+_INT_POINT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}\.000$")
 _FLOAT_PLAIN_PATTERN = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 _FLOAT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$")
 #: Turns 1.234,56 into 1,234.56.
@@ -53,6 +59,8 @@ _SWAP_MARKS = str.maketrans(".,", ",.")
 TRIMMED = "whitespace trimmed"
 #: 1,200 read as 1200.
 THOUSANDS = "thousands separators removed"
+#: 12.0 read as 12 by a whole number field.
+ZERO_FRACTION = "trailing .0 removed"
 #: A currency symbol or code: $12 or 12 USD read as 12.
 CURRENCY = "currency removed"
 #: 12.5% read as 0.125.
@@ -402,7 +410,12 @@ class StrParser(BaseParser):
 
 class IntParser(BaseParser):
     """
-    A whole number. ``12.0`` is rejected rather than silently truncated.
+    A whole number. One written with a fraction of zeros only, such as
+    ``12.0`` or ``1,200.00``, is that number, as pandas writes the numbers of
+    a whole number column with an empty cell; any other fraction, such as
+    ``12.5``, is rejected rather than silently truncated. So is ``1.000``,
+    which is a thousand where the point separates thousands, and ``12,0``:
+    a whole number field has no decimal comma.
     """
 
     # fmt: off
@@ -413,13 +426,23 @@ class IntParser(BaseParser):
     def _parse_text(self, text: str) -> ParseResult:
         digits = None
         conversions = []
-        if _INT_PLAIN_PATTERN.match(text):
-            digits = text
-        elif self.allow_thousands_sep and _INT_THOUSANDS_PATTERN.match(text):
-            digits = text.replace(",", "")
+        whole = text
+        zero_fraction = _INT_ZERO_FRACTION_PATTERN.match(text)
+        if zero_fraction is not None:
+            if _INT_POINT_THOUSANDS_PATTERN.match(text):
+                return ParseResult.failure(
+                    f"{text!r} is not a whole number: the point may separate thousands"
+                )
+            whole = zero_fraction["whole"]
+        if _INT_PLAIN_PATTERN.match(whole):
+            digits = whole
+        elif self.allow_thousands_sep and _INT_THOUSANDS_PATTERN.match(whole):
+            digits = whole.replace(",", "")
             conversions.append(THOUSANDS)
         if digits is None:
             return ParseResult.failure(f"{text!r} is not a whole number")
+        if zero_fraction is not None:
+            conversions.append(ZERO_FRACTION)
         # Compare lengths first: int() itself refuses absurdly long strings.
         if len(digits) > MAX_INT_DIGITS or not INT64_MIN <= int(digits) <= INT64_MAX:
             return ParseResult.failure(f"{text!r} is too large for a 64-bit integer")

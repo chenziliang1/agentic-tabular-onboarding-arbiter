@@ -59,6 +59,16 @@ class TestExecute:
         assert result.typed_df["quantity"].to_list() == [1200, 3]
         assert result.typed_df.schema["quantity"] == pl.Int64
 
+    def test_whole_numbers_with_a_zero_fraction(self, tmp_path):
+        """As pandas writes a whole number column with an empty cell."""
+        text = 'ID,Qty\nA1,2.0\nA2,12.5\nA3,"1,200.00"\n'
+        table = write_table(tmp_path, text, "a.csv")
+        result = execute(make_fields(), table, make_plan(note=None))
+        assert result.typed_df["quantity"].to_list() == [2, 1200]
+        assert result.quarantine_df["ID"].to_list() == ["A2"]
+        assert result.findings[0].kind == "parse_failure"
+        assert result.findings[0].examples == ["12.5"]
+
     def test_unmapped_optional_field(self, tmp_path):
         result = execute(
             make_fields(), write_table(tmp_path, CLEAN), make_plan(note=None)

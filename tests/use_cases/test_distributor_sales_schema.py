@@ -28,7 +28,8 @@ def test_amount_and_quantity():
     assert amount.parse("1.050,00").ok is False
     quantity = OrderFields.quantity.value.parser
     assert quantity.parse("1,200").value == 1200
-    assert quantity.parse("12.0").ok is False
+    assert quantity.parse("12.0").value == 12
+    assert quantity.parse("12.5").ok is False
 
 
 @pytest.mark.parametrize(

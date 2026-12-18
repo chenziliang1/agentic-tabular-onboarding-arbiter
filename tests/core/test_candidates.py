@@ -76,7 +76,7 @@ def table(tmp_path) -> RawTable:
         "A1\t3\t3\t2026-10-01\tx\t\n"
         "A2\t4\tfour\t2026-10-02\t\t\n"
         "A2\tN/A\t5\tbad\ty\t\n"
-        "A4\t12.0\t6\t2026-10-04\tz\tN/A\n",
+        "A4\t12.5\t6\t2026-10-04\tz\tN/A\n",
     )
 
 
@@ -146,7 +146,7 @@ class TestComputeEvidence:
         assert evidence.parse_rate == pytest.approx(2 / 3)
         assert evidence.null_rate == pytest.approx(1 / 4)
         assert evidence.distinct_rate is None
-        assert evidence.failed_examples == ["12.0"]
+        assert evidence.failed_examples == ["12.5"]
 
     def test_distinct_rate(self, table):
         evidence = compute_evidence(ORDER_ID, table, "Order No.", fuzzy_threshold=0.75)
@@ -434,6 +434,22 @@ class TestPartialCandidates:
         config = RankingConfig(min_parse_rate=0.0, partial_parse_rate=0.0)
         field = rank_candidates(QUANTITY, table, config)
         assert "Empty" not in [c.column for c in field.candidates]
+
+
+class TestZeroFraction:
+    def test_a_whole_number_column_written_by_pandas(self, tmp_path):
+        """A column of 1.0 to 7.0 holds whole numbers, converted as such."""
+        rows = "".join(f"{i}.0\t{i}.5\n" for i in range(1, 8))
+        table = write_table(tmp_path, "Units\tHalf\n" + rows + "\t\n", "a.csv")
+        field = rank_candidates(QUANTITY, table, RankingConfig())
+        assert [c.column for c in field.candidates] == ["Units"]
+        units = field.candidates[0]
+        assert units.compatibility == "compatible"
+        assert units.parse_rate == 1.0
+        assert units.converted == "all: trailing .0 removed (7)"
+        assert read_column(QUANTITY, table, "Units").in_words() == (
+            "all 7 converted: trailing .0 removed (7)"
+        )
 
 
 class TestParsedValues:
