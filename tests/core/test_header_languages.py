@@ -405,3 +405,20 @@ def test_won_after_a_scale_is_the_won(units, header, unit):
 )
 def test_yen_and_won_in_won_are_asked_about(header, expected):
     assert outcome("MONEY", header) == expected
+
+
+@pytest.mark.parametrize(
+    ("header", "expected"),
+    [
+        ("금액 (단위: USD, 원 데이터)", "conflict:in USD"),
+        ("금액 (단위: 엔, 원 데이터)", "conflict:in JPY"),
+        ("금액 (USD 천, 원 데이터)", "conflict:in USD"),
+    ],
+)
+def test_a_scale_or_unit_word_for_another_currency_does_not_make_won(header, expected):
+    parser = FloatParser(currency_symbols=("₩", "원", "KRW"), units={"천": 1000})
+    stated = notation._find_stated(parser, header)
+    foreign = notation._foreign(
+        stated.currencies, notation._accepted_currencies(parser)
+    )
+    assert "conflict:in " + " or ".join(sorted(foreign)) == expected
