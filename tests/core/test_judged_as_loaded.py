@@ -497,7 +497,12 @@ def test_a_column_that_takes_no_comma_is_said_and_not_offered(tmp_path):
     step = fixed_plan_step(plan_of(order_id="ID", net="Net", fee="Fee"))
     [issue] = onboard(fields, path, mapping_step=step).plan.issues
     assert "--read net=1.234,56" in issue.suggestion
-    assert "--read fee" not in issue.suggestion
+    assert "--read fee=1.234,56" not in issue.suggestion
+    # Read right is said with the reading they have, not with --accept.
+    assert (
+        "read right, answer --read net=1,234.56 --read fee=1,234.56."
+        in issue.suggestion
+    )
     assert "`Fee` cannot be read with a decimal comma" in issue.suggestion
 
 

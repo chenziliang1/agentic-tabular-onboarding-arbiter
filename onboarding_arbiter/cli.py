@@ -256,7 +256,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="FIELD=HOW",
         help="how the column of a field is written where it is read another way, such as "
         "DD/MM/YYYY or 1.234,56, or excel-serial for dates written as Excel day numbers "
-        "such as 46300; FIELD= for the schema's way. Accepts the column. May be repeated",
+        "such as 46300; FIELD= for the schema's way. Accepts the column, but does not say "
+        "which of two columns that could be swapped is which. May be repeated",
     )
     answer.add_argument(
         "--source", type=Path, help="where the source file is now, if it was moved"

@@ -62,6 +62,7 @@ class ColumnMapping(BaseModel):
     rationale: str = Field()  #: The evidence behind the choice: name tier, parse rate, sample values.
     confirmed: bool = Field(default=False)  #: A person chose it, which settles doubts about it. Never set for an agent's answer.
     reading: dict[str, T.Any] = Field(default_factory=dict)  #: Parser settings that a person chose for the column, such as its date formats; see :mod:`.reading`. Empty for the schema's own reading.
+    only_read: bool = Field(default=False)  #: The person only said how the column is written: that does not answer whether it and another column are the other way round.
     # fmt: on
 
 

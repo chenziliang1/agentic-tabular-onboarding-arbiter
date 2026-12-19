@@ -1356,6 +1356,12 @@ def _check_second_readings(
             for r in found
             if r.other is not None and not no_comma_at(r.column)
         ]
+        # Read right is said the same way, not with --accept: that would also
+        # say that each column is the right one, which is another question.
+        right = " ".join(
+            f"--read {names[r.column]}={r.way}" for r in found if r.way is not None
+        )
+        if_right = f"answer {right}" if right else "--accept them"
         hint = suggestion
         ways = _ways(found, mapped, answered, raw_table)
         if len({_comes_first(way) for way, _ in ways.values()}) > 1:
@@ -1365,7 +1371,7 @@ def _check_second_readings(
         elif others:
             hint = (
                 f"If they are written the other way, answer {' '.join(others)}; if they are read "
-                f"right, --accept them."
+                f"right, {if_right}."
             )
             if pointed:
                 hint += (
@@ -1375,7 +1381,7 @@ def _check_second_readings(
             hint += f" {suggestion}"
         elif no_comma:
             hint = (
-                "If they are read right, --accept them; if not, ask for the file again: its "
+                f"If they are read right, {if_right}; if not, ask for the file again: its "
                 "number cells among text have a decimal point, so the column cannot be read "
                 f"with a decimal comma. {suggestion}"
             )
@@ -1562,9 +1568,11 @@ def _check_swaps(
     which is which. Rules that say the same of both, such as two amounts that
     are never larger than the total, could never tell them apart, and a field
     without any rule is told from others by what it means, which is for the
-    agents. Fields a person confirmed are left alone, and so are fields already
-    in an issue (``skipped``). Whatever the confidence of the mapping: a guess
-    between two columns is no answer.
+    agents. Fields a person confirmed are left alone, but not those for which
+    the person only said how the column is written: that says nothing about
+    which column is which. Fields already in an issue (``skipped``) are left
+    alone too. Whatever the confidence of the mapping: a guess between two
+    columns is no answer.
     """
     parts = _rule_parts(validation_config, specs)
     columns = {
@@ -1577,7 +1585,7 @@ def _check_swaps(
         for m in plan.mappings
         if m.field_name in columns
         and m.field_name not in skipped
-        and not m.confirmed
+        and (not m.confirmed or m.only_read)
         and specs[m.field_name].parser.kind in SWAP_KINDS
     ]
     # Fields with the same parser, such as several dates, read a column alike.
@@ -1722,6 +1730,14 @@ def rechecked(issue: MappingIssue) -> bool:
     rules between fields, and what it asks about several columns at once.
     """
     return issue.kind in CONFLICT_KINDS or bool(issue.topic)
+
+
+def _about_writing(issue: MappingIssue) -> bool:
+    """
+    Whether code asks how the values of columns are written, such as day and
+    month, or their currency, and not which column holds a field.
+    """
+    return issue.kind == "unclear_values" and bool(issue.topic)
 
 
 def _question(issue: MappingIssue) -> tuple[str, str]:
@@ -1911,8 +1927,13 @@ def validate_plan(
             (settled if decided and known else new_issues).append(conflict)
     if validation_config.review_swaps:
         # Also the fields of the columns of a broken rule: that asks the same.
+        # Not a question of how values are written, such as day and month:
+        # whoever answers it has not said which column is which, so both are
+        # asked at once.
         in_issues = set()
         for issue in (*plan.issues, *new_issues):
+            if _about_writing(issue):
+                continue
             in_issues.add(issue.field_name)
             if issue.field_name is None:
                 in_issues |= {

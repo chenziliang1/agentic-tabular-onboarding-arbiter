@@ -100,13 +100,24 @@ def apply_answers(
     :param readings: field to the parser settings of how its column is written,
         from :func:`~.reading.parse_reading`; empty for the schema's own. A
         reading also accepts the column of a field that has no other answer.
-        A reading stays with the field until it is changed.
+        A reading stays with the field until it is changed. A reading alone
+        does not answer whether two columns are the other way round: that is
+        still asked (see ``only_read``).
     :raises ValueError: if an answer names no field or column, or accepts a
         field for which the plan has no column, or several.
     """
     answers = dict(columns)
     readings = dict(readings or {})
     accepted = list(accepted)
+    # A column a person chose in an earlier round stays chosen.
+    chosen_before = {
+        m.field_name for m in saved.plan.mappings if m.confirmed and not m.only_read
+    }
+    only_read = {
+        name
+        for name in readings
+        if name not in answers and name not in accepted and name not in chosen_before
+    }
     accepted += [
         name for name in readings if name not in answers and name not in accepted
     ]
@@ -136,6 +147,7 @@ def apply_answers(
             confidence=1.0,
             rationale="Decided by a person.",
             confirmed=True,
+            only_read=name in only_read,
             reading=dict(readings.get(name, before_readings.get(name) or {}))
             if column is not None
             else {},

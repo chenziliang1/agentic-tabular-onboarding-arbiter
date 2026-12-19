@@ -509,7 +509,7 @@ class TestTypedNumbersHaveOneReading:
         rows = [{"ID": "A", "Net": "1.101", "Gross": 12.5}, {"ID": "B", "Gross": "x"}]
         result = self.onboard(tmp_path, rows, net="Net")
         assert [i.kind for i in result.plan.issues] == ["unclear_values"]
-        assert "--read" not in result.plan.issues[0].suggestion
+        assert "1.234,56" not in result.plan.issues[0].suggestion
 
     def test_no_decimal_comma_for_numbers_among_text(self, tmp_path):
         fields = make_fields(

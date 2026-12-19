@@ -277,8 +277,15 @@ class TestAnswers:
         plan = plan_of(order_id="ID", sent="Sent", back=None, net="Net")
         result = onboard(FIELDS, path, mapping_step=fixed_plan_step(plan))
         (issue,) = [i for i in result.plan.issues if i.kind == "unclear_values"]
-        assert "--read" not in issue.suggestion
+        assert "1.234,56" not in issue.suggestion
+        assert "If they are read right, answer --read net=1,234.56;" in issue.suggestion
         assert "number cells among text" in issue.suggestion
+        saved = save_plan(result, tmp_path / "1.plan.json")
+        answered = confirm(
+            FIELDS, saved, {}, ["order_id", "sent"], readings={"net": "1,234.56"}
+        )
+        assert answered.status == "success", answered.plan.issues
+        assert answered.typed_df["net"].to_list() == [1.101, 2.25, 4.125]
 
 
 class TestOneWayForTheWholeFile:
@@ -337,7 +344,9 @@ class TestOneWayForTheWholeFile:
         result = onboard(fields, path, mapping_step=fixed_plan_step(plan))
         (issue,) = result.plan.issues
         assert "different ways" not in issue.message
-        assert "--accept them" in issue.suggestion
+        assert (
+            "if they are read right, answer --read sent=MM/DD/YYYY --read back=MM/DD/YY."
+        ) in issue.suggestion
 
     def test_columns_read_two_ways_get_one_way_for_all(self, tmp_path):
         rows = [(f"0{day}/02/2026", f"0{day}/05/2026") for day in range(1, 7)]

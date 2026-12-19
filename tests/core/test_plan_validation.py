@@ -1238,6 +1238,108 @@ class TestSwaps:
             assert {i.kind for i in again.plan.settled} == {"ambiguous"}
 
 
+class TestSwapsOfDatesReadInTwoWays:
+    """
+    Dates whose day and month could be the other way round in every row: the
+    question of how they are written must not hide or answer the question of
+    which column is which.
+    """
+
+    FIELDS = make_fields(
+        order_id_spec(),
+        *(
+            date_spec(name, parser=DateParser(formats=("%m/%d/%Y",)))
+            for name in ("out", "due", "back", "billed")
+        ),
+    )
+    CONFIG = OnboardingConfig(validation=TestSwaps.CONFIG)
+    # TestSwaps.ROWS, written month first, every day 12 or less.
+    ROWS = (
+        "ID\tOut\tX\tY\n"
+        "1\t01/01/2026\t01/05/2026\t01/03/2026\n"
+        "2\t01/02/2026\t01/02/2026\t01/09/2026\n"
+    )
+    MONTH_FIRST = {name: "MM/DD/YYYY" for name in ("out", "due", "back")}
+
+    def start(self, tmp_path):
+        path = write_file(tmp_path, self.ROWS)
+        plan = plan_of(order_id="ID", out="Out", due="X", back="Y", billed=None)
+        result = onboard(
+            self.FIELDS,
+            path,
+            mapping_step=fixed_plan_step(plan),
+            onboarding_config=self.CONFIG,
+        )
+        return result, save_plan(result, tmp_path / "plan.json")
+
+    def confirm(self, saved, columns=None, accepted=(), readings=None):
+        return confirm(
+            self.FIELDS,
+            saved,
+            columns or {},
+            accepted,
+            readings=readings,
+            onboarding_config=self.CONFIG,
+        )
+
+    def test_both_are_asked_at_once(self, tmp_path):
+        result, _ = self.start(tmp_path)
+        assert kinds(result.plan) == [
+            (None, "unclear_values"),
+            ("due", "ambiguous"),
+            ("back", "ambiguous"),
+        ]
+        reading = result.plan.issues[0]
+        # Read right is said with a reading: --accept would also say that
+        # each column is the right one.
+        assert "--accept" not in reading.suggestion
+        assert (
+            "if they are read right, answer --read out=MM/DD/YYYY "
+            "--read due=MM/DD/YYYY --read back=MM/DD/YYYY."
+        ) in reading.suggestion
+
+    def test_a_reading_does_not_answer_which_column_is_which(self, tmp_path):
+        _, saved = self.start(tmp_path)
+        read = self.confirm(saved, accepted=["order_id"], readings=self.MONTH_FIRST)
+        assert read.status == "needs_review"
+        assert kinds(read.plan) == [("due", "ambiguous"), ("back", "ambiguous")]
+        assert "unclear_values" in {i.kind for i in read.plan.settled}
+        saved = save_plan(read, tmp_path / "read.plan.json")
+        # Read the same way again, or only one of the two answered: still asked.
+        again = self.confirm(saved, readings={"due": "MM/DD/YYYY", "back": ""})
+        assert kinds(again.plan) == [("due", "ambiguous"), ("back", "ambiguous")]
+        again = self.confirm(saved, readings={"due": "MM/DD/YYYY"})
+        assert kinds(again.plan) == [("back", "ambiguous")]
+        half = self.confirm(saved, accepted=["due"])
+        assert kinds(half.plan) == [("back", "ambiguous")]
+        # Answered: then it loads as the person said.
+        answered = self.confirm(saved, {"due": "Y", "back": "X"})
+        assert answered.status == "success", answered.plan.issues
+        first = answered.typed_df.row(0, named=True)
+        assert [str(first[name]) for name in ("out", "due", "back")] == [
+            "2026-01-01",
+            "2026-01-03",
+            "2026-01-05",
+        ]
+        accepted = self.confirm(saved, accepted=["due", "back"])
+        assert accepted.status == "success", accepted.plan.issues
+
+    def test_a_reading_with_the_column_answers_both(self, tmp_path):
+        _, saved = self.start(tmp_path)
+        result = self.confirm(
+            saved, {"due": "X", "back": "Y"}, ["order_id"], readings=self.MONTH_FIRST
+        )
+        assert result.status == "success", result.plan.issues
+
+    def test_a_column_answered_before_stays_answered(self, tmp_path):
+        _, saved = self.start(tmp_path)
+        first = self.confirm(saved, {"due": "X", "back": "Y"})
+        assert kinds(first.plan) == [(None, "unclear_values")]
+        saved = save_plan(first, tmp_path / "first.plan.json")
+        result = self.confirm(saved, accepted=["order_id"], readings=self.MONTH_FIRST)
+        assert result.status == "success", result.plan.issues
+
+
 class TestEmptyRequiredColumn:
     """A column that holds nothing is as bad as none."""
 
