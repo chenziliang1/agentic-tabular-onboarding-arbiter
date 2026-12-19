@@ -342,7 +342,13 @@ def _quoted_like_csv(text: str, separator: str) -> str | None:
     written with quotes the way CSV files are, as pandas and Excel write tab
     separated files: a value in quotes that holds a line break or the
     separator, or doubled quotes inside quotes, or a header all in quotes.
-    None when the file has no such thing, or does not read evenly with quotes.
+    None when the file has no such thing, or reads less evenly with quotes.
+
+    A value in quotes that holds a line break or the separator counts only
+    when reading the quotes as CSV does puts fewer lines out of step with the
+    header: a line break in quotes leaves a line too short when the file is
+    read as it is. Stray quotes that happen to pair up, such as ditto marks in
+    a column, leave every line in step either way and are kept as they are.
 
     A cell that is only wrapped in quotes, such as ``"fragile"``, says nothing
     either way: tab separated files of other tools hold quotes as they are.
@@ -350,16 +356,18 @@ def _quoted_like_csv(text: str, separator: str) -> str | None:
     if '"' not in text:
         return None
     quoted = _rows(text, separator, strict=True)
-    if not quoted or any(len(row) != len(quoted[0]) for row in quoted):
+    as_is = _rows(text, separator, quoting=csv.QUOTE_NONE)
+    if not quoted or _out_of_step(quoted) > _out_of_step(as_is):
         return None  # a quote that CSV would not write: the quotes are values
-    for number, row in enumerate(quoted):
-        where = f"row {number}" if number else "the header"
-        for value in row:
-            if separator in value or "\n" in value or "\r" in value:
-                what = "the separator" if separator in value else "a line break"
-                shown = clip_value(value, 60)
-                return f"{where} has a value in quotes that holds {what}: {shown!r}"
-    for number, row in enumerate(_rows(text, separator, quoting=csv.QUOTE_NONE)):
+    if _out_of_step(quoted) < _out_of_step(as_is):
+        for number, row in enumerate(quoted):
+            where = f"row {number}" if number else "the header"
+            for value in row:
+                if separator in value or "\n" in value or "\r" in value:
+                    what = "the separator" if separator in value else "a line break"
+                    shown = clip_value(value, 60)
+                    return f"{where} has a value in quotes that holds {what}: {shown!r}"
+    for number, row in enumerate(as_is):
         where = f"row {number}" if number else "the header"
         if number == 0 and all(
             len(cell) > 1 and cell[0] == cell[-1] == '"' for cell in row
@@ -371,6 +379,11 @@ def _quoted_like_csv(text: str, separator: str) -> str | None:
                     f"{where} has doubled quotes inside quotes: {clip_value(cell, 60)}"
                 )
     return None
+
+
+def _out_of_step(rows: list[list[str]]) -> int:
+    """How many rows have another number of cells than the first."""
+    return sum(len(row) != len(rows[0]) for row in rows)
 
 
 def _rows(text: str, separator: str, **options: T.Any) -> list[list[str]]:

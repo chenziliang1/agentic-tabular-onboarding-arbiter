@@ -122,6 +122,46 @@ class TestReadTable:
         path = write(tmp_path / "a.tsv", f'ID\tNote\nA1\t{note}\nA2\t"x"\n')
         assert read_table(path).df["Note"].to_list() == [note, '"x"']
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Ditto marks: read as CSV, the two would swallow a tab and a line.
+            'item\tcolor\tqty\nBolt\tred\t3\nNut\t"\t4\nWasher\t"\t5\nScrew\tblue\t6\n',
+            # A unit column of inch and foot marks.
+            "sku\tsize\tunit\nP1\t3\t\"\nP2\t2\t'\nP3\t5\t\"\nP4\t1\t'\n",
+            'sku\tdesc\tqty\nP1\t"Heavy duty pipe\t3\nP2\tPipe 1"\t4\nP3\tok\t5\n',
+            # The same with a short line, which reads the same either way.
+            'item\tcolor\tqty\nBolt\tred\t3\nNut\t"\t4\nWasher\t"\t5\nScrew\tblue\n',
+        ],
+    )
+    def test_tsv_with_stray_quotes_that_pair_up_keeps_them(self, tmp_path, text):
+        # Every line has as many cells as the header when read as it is, so the
+        # pairs are not values in quotes, though CSV would read them so.
+        path = write(tmp_path / "a.tsv", text)
+        rows = [line.split("\t") for line in text.splitlines()[1:]]
+        cells = [[cell for cell in row if cell] for row in read_table(path).df.rows()]
+        assert cells == [[number, *row] for number, row in enumerate(rows, 1)]
+
+    @pytest.mark.parametrize(
+        "body, found",
+        [
+            (
+                'A1\t"line one\nline two"\t1\nA2\tok\n',
+                r"row 1 has a value in quotes that holds a line break",
+            ),
+            (
+                'A1\t"said ""rush"""\t1\nA2\tok\n',
+                r'row 1 has doubled quotes inside quotes: "said ""rush"""',
+            ),
+        ],
+    )
+    def test_tsv_written_with_csv_quotes_and_a_short_line(self, tmp_path, body, found):
+        # The line "A2 ok" is short either way: it does not hide how the rest
+        # was written.
+        path = write(tmp_path / "a.tsv", f"ID\tNote\tQty\n{body}")
+        with pytest.raises(ValueError, match=re.escape(found)):
+            read_table(path)
+
     def test_explicit_format(self, tmp_path):
         path = write(tmp_path / "a.txt", "a\tb\n1\t2\n")
         assert read_table(path, file_format="tsv").columns == ["a", "b"]
