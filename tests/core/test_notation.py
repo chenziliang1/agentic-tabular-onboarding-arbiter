@@ -585,6 +585,10 @@ class TestUnusedColumnsAreEvidence:
             (spec_of(MONEY), "1.101", "8.30 h", 1),
             (spec_of(MONEY), "1.101", "14.45 min", 1),
             (spec_of(MONEY), "1.101", "2.5 days", 0),
+            # Hours that no clock shows: 1.5 h, 2.75 h, 1,234.5 h.
+            (spec_of(MONEY), "1.101", "1.5 h", 0),
+            (spec_of(MONEY), "1.101", "2.75 h", 0),
+            (spec_of(MONEY), "1.101", "1,234.5 h", 0),
         ],
     )
     def test_clear_values(self, tmp_path, spec, used, unused, n_found):
@@ -617,7 +621,13 @@ class TestUnusedColumnsAreEvidence:
             ),
             (["1 234 €", "2 500 €", "12 999 €", "3 100 €"], 0),  # nothing either way
             (["1'234.56", "2'500.00", "12'999.90", "99.90"], 0),
-            (["8,30 h", "14,45 h", "9,15 h", "7 h"], 0),  # clock times
+            # Hours with a decimal comma: German writes no clock time so.
+            (["8,30 h", "14,45 h", "9,15 h", "7 h"], 1),
+            (["2,5 h", "7,5 h", "1,25 h", "0,5 h"], 1),
+            (["2,5 Std.", "7,5 Std.", "1,25 Std.", "0,5 Std."], 1),
+            (["2,5 Stunden", "7,5 Stunden", "1,25 Stunden", "3 Stunden"], 1),
+            (["2,5 hours", "1,5 min", "1,25 s", "3 h"], 1),
+            (["8.30 h", "14.45 h", "9.15 h", "7 h"], 0),  # clock times
             (["1 23,4", "ok", "ok", "ok"], 0),  # no groups of three
         ],
     )
@@ -630,6 +640,20 @@ class TestUnusedColumnsAreEvidence:
         if found:
             # The value that speaks for a decimal comma, as the file writes it.
             assert found[0][1:5] == ("12,350", "12350", "12.350", unused[0])
+
+    @pytest.mark.parametrize(
+        "unused, n_found",
+        [
+            (["1.5 h", "2.25 h", "0.5 h"], 0),  # 2.25 h may be a clock time
+            (["8.30 h", "14.45 h", "9.15 h"], 1),
+            (["8.30 Uhr", "2.5 h", "0.5 h"], 1),  # not a unit: other text
+        ],
+    )
+    def test_clock_times_speak_for_neither_mark(self, tmp_path, unused, n_found):
+        """1.101 among hours, some of which may be a clock time such as 8.30 h."""
+        used = ["1.101", "2.125", "3.500"]
+        rows = [f"{a}\t{b}" for a, b in zip(used, unused, strict=True)]
+        assert len(self.find(tmp_path, spec_of(MONEY), *rows)) == n_found
 
     def test_dates_that_fit_only_the_other_way(self, tmp_path):
         """Before any reading, 13/10 in an unused column speaks against 10/02."""

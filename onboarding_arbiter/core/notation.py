@@ -1383,6 +1383,8 @@ _DRESSED_NUMBER = re.compile(
 )
 #: Units of time that a clock time may stand before: 8.30 h is half past eight.
 _CLOCK_UNITS = {("time", "s"), ("time", "min"), ("time", "h"), ("time", "std")}
+#: A clock time written with a point, as German writes it: 8.30, 14.45.
+_CLOCK_TIME = re.compile(r"\d{1,2}\.[0-5]\d")
 
 
 def _bare_number(text: str) -> str | None:
@@ -1401,21 +1403,27 @@ def _bare_number(text: str) -> str | None:
     return None
 
 
+def _is_clock_time(text: str) -> bool:
+    """
+    Whether the cell may be a clock time before hours, minutes or seconds, as
+    in ``8.30 h``: the point parts the hours from the minutes. German writes
+    no clock time with a comma, so ``2,5 h`` is none, nor is ``1.5 h``.
+    """
+    match = _DRESSED_NUMBER.fullmatch(text.strip())
+    return (
+        match is not None
+        and not match[1].strip()
+        and _CLOCK_TIME.fullmatch(match[2]) is not None
+        and bool(_CLOCK_UNITS.intersection(_SPELLINGS.get(_words_of(match[3]), [])))
+    )
+
+
 @functools.lru_cache(maxsize=1024)
 def _dresses(text: str, behind: bool) -> bool:
-    """
-    Whether the text may stand in front of a number, or behind it. Not hours,
-    minutes or seconds: a point or a comma before them may part the hours from
-    the minutes, as in 8.30 h.
-    """
+    """Whether the text may stand in front of a number, or behind it."""
     if not text or _currency_of(text) is not None:
         return True
-    if not behind:
-        return False
-    if text == PERCENT:
-        return True
-    meanings = _SPELLINGS.get(_words_of(text), [])
-    return bool(meanings) and not _CLOCK_UNITS.intersection(meanings)
+    return behind and (text == PERCENT or _words_of(text) in _SPELLINGS)
 
 
 def _read_bare_numbers(
@@ -1432,17 +1440,20 @@ def _read_bare_numbers(
     nulls = {token.strip().lower() for token in plain.null_tokens} | {""}
     cells = dict.fromkeys(raw_table.df[column].to_list())
     texts = [raw.strip() for raw in cells if raw and raw.strip().lower() not in nulls]
-    if not texts:
-        return None
-    written, misses = {}, 0
+    written, misses, n_texts = {}, 0, len(texts)
     for raw in texts:
         number = _bare_number(raw)
+        if number is not None and _CLOCK_TIME.fullmatch(number) and _is_clock_time(raw):
+            n_texts -= 1  # a clock time, such as 8.30 h, speaks for neither mark
+            continue
         if number is not None:
             written.setdefault(number, raw)
         if number is None or not plain.parse(number).ok:
             misses += 1
-            if len(texts) - misses < MIN_TELLING_RATE * len(texts):
+            if n_texts - misses < MIN_TELLING_RATE * n_texts:
                 return None  # too many that are no such numbers
+    if not n_texts:
+        return None
     reading = _read_numbers(plain, list(written))
     # Quote the values as the file writes them.
     return reading._replace(
