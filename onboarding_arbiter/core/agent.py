@@ -359,7 +359,8 @@ def fit_sql_result(
     A query result of at most ``max_chars`` characters of JSON. Rows are kept
     whole and in order up to the last one that fits; then ``truncated`` is set
     and the note says how many came back and how to read the rest. When the
-    column names alone do not fit, the result is an error.
+    column names with the rest of an empty result do not fit, the result is
+    an error.
     """
     if json_chars(result.model_dump()) <= max_chars:
         return result.model_dump()
@@ -375,9 +376,9 @@ def fit_sql_result(
     if size > max_chars:
         names = json_chars(result.columns)
         error = (
-            f"the result's {len(result.columns)} column names alone take {names} "
-            f"characters, more than the {max_chars} one result may hold; select "
-            "fewer columns"
+            f"the result's {len(result.columns)} column names take {names} "
+            f"characters, so with the rest of the result they pass the {max_chars} "
+            "one result may hold; select fewer columns"
         )
         return SqlResult(error=error).model_dump()
     kept = []

@@ -849,3 +849,16 @@ def test_whole_amounts_next_to_plain_numbers_stay_partial(tmp_path):
     table = write_table(tmp_path, "Quantity\n" + rows, "a.csv")
     field = rank_candidates(QUANTITY, table, RankingConfig())
     assert [c.compatibility for c in field.candidates] == ["partial"]
+
+
+@pytest.mark.parametrize(("plain", "zeros", "cents"), [(2, 1, 7), (4, 3, 13)])
+def test_the_partial_edge_counts_values_not_rates(tmp_path, plain, zeros, cents):
+    """
+    Read 20% without the lone .0 values: partial, as before 12.0 was read,
+    whatever rounding the rates would give.
+    """
+    rows = [str(i + 1) for i in range(plain)]
+    rows += [f"{i + 5}.0" for i in range(zeros)] + [f"{i + 1}.50" for i in range(cents)]
+    table = write_table(tmp_path, "Cases Sold\n" + "\n".join(rows) + "\n", "a.csv")
+    field = rank_candidates(QUANTITY, table, RankingConfig())
+    assert [c.compatibility for c in field.candidates] == ["partial"]

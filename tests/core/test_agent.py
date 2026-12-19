@@ -371,12 +371,10 @@ class TestTools:
         assert fit_sql_result(more, max_chars=1_000)["note"].startswith(
             f"Returned the first {kept} of more than 5 rows"
         )
-        # Column names alone too long.
+        # Column names too long for any result.
         wide = SqlResult(columns=["c" * 100] * 10, rows=[[1] * 10])
         error = fit_sql_result(wide, max_chars=500)["error"]
-        assert error.startswith(
-            "the result's 10 column names alone take 1040 characters"
-        )
+        assert error.startswith("the result's 10 column names take 1040 characters")
         assert fit_sql_result(SqlResult(error="no such table: x")) == {
             "columns": [],
             "rows": [],

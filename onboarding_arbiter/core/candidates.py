@@ -232,7 +232,7 @@ class CandidateEvidence(BaseModel):
     failed_examples: list[str] = Field(default_factory=list, description="Up to five distinct raw values the field's parser rejected.")
     converted: str = Field(default="", exclude_if=_is_empty, description="Values that parse only after converting: their share, then each way with its count, such as \"40%: thousands separators removed (120)\". Left out when every value is used as written. Much converting is weaker evidence; a header unit or scale changes the numbers a lot.")
     looks_typical: bool = Field(default=True, exclude=True)  #: Whether the values are written as this kind of field usually is. Only ranks columns whose names say nothing; agents are not shown it.
-    zero_fraction_rate: float = Field(default=0.0, exclude=True)  #: Share of the non-null values read only by dropping a lone .0, as pandas writes whole numbers. Agents are not shown it.
+    plain_parse_rate: float | None = Field(default=None, exclude=True)  #: Share of the non-null values that parse without dropping a lone .0, as pandas writes whole numbers; None when no value had one. Agents are not shown it.
     shape_rate: float = Field(default=0.0, exclude=True)  #: How much the values are written like the field's examples, 0 to 1. Only for short text; only ranks columns whose names say nothing; agents are not shown it.
     # fmt: on
 
@@ -623,8 +623,11 @@ def compute_evidence(
         failed_examples=[clip_value(raw) for raw in failed],
         converted=tally.in_words(),
         looks_typical=_looks_typical(spec, texts),
-        zero_fraction_rate=(
-            tally.kinds[ZERO_FRACTION] / non_null_count if non_null_count else 0.0
+        # From counts: a difference of rates would not be exact.
+        plain_parse_rate=(
+            (ok_count - tally.kinds[ZERO_FRACTION]) / non_null_count
+            if tally.kinds[ZERO_FRACTION]
+            else None
         ),
         shape_rate=_shape_rate(spec, texts),
     )
@@ -647,7 +650,11 @@ def assess_column(
     decimals = (
         spec.parser.kind == "int"
         and not evidence.looks_typical
-        and evidence.parse_rate - evidence.zero_fraction_rate
+        and (
+            evidence.parse_rate
+            if evidence.plain_parse_rate is None
+            else evidence.plain_parse_rate
+        )
         < ranking_config.partial_parse_rate
     )
     if evidence.null_rate < 1.0:

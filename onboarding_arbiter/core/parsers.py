@@ -48,9 +48,9 @@ _INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+$")
 _INT_ZERO_FRACTION_PATTERN = re.compile(r"^(?P<whole>.+)\.0$")
 #: Any other fraction behind a whole number, 25.00 or 12.5.
 _INT_FRACTION_PATTERN = re.compile(r"^(?P<whole>[+-]?[\d,]+)\.\d+$", re.ASCII)
-#: 1.000 and 12.000, which are 1000 and 12000 where the point separates
+#: 1.000 and 12.500, which are 1000 and 12500 where the point separates
 #: thousands; 1,000.000 or 1000.000 cannot be read so.
-_INT_POINT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}\.000$")
+_INT_POINT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(\.\d{3})+$", re.ASCII)
 _FLOAT_PLAIN_PATTERN = re.compile(r"^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$")
 _FLOAT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+(\.\d+)?$")
 #: Turns 1.234,56 into 1,234.56.
