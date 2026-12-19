@@ -1,3 +1,4 @@
+import csv
 import json
 import runpy
 import shlex
@@ -287,6 +288,25 @@ def test_how_to_read_the_file(scripted, tmp_path, capsys):
     assert cli.main([*arguments, "--encoding", "gb18030", "--separator", ";"]) == 0
     assert "status: success" in capsys.readouterr().out
     assert cli.parse_separator("tab") == cli.parse_separator("\\t") == "\t"
+
+
+def test_a_tsv_written_with_csv_quotes(scripted, tmp_path, capsys):
+    lines = [line.split("\t") for line in CASE.path.read_text().splitlines()]
+    notes = ["备注", 'said "rush"', "line one\nline two"]
+    lines = [[*line, notes[min(n, 2)]] for n, line in enumerate(lines)]
+    path = tmp_path / "a.tsv"
+    with path.open("w", encoding="utf-8", newline="") as file:
+        csv.writer(file, delimiter="\t", lineterminator="\n").writerows(lines)
+    arguments = ["onboard", str(path), "--runs-dir", str(tmp_path / "runs")]
+    assert cli.main(arguments) == cli.EXIT_ERROR
+    assert "looks written with quotes as a CSV file is" in capsys.readouterr().err
+    assert cli.main([*arguments, "--format", "csv", "--separator", "tab"]) == 0
+    assert "status: success" in capsys.readouterr().out
+    (plan,) = (tmp_path / "runs").glob("*/*.plan.json")
+    assert json.loads(plan.read_text())["read_options"] == {
+        "file_format": "csv",
+        "separator": "\t",
+    }
 
 
 def test_the_format_of_a_file(scripted, tmp_path, capsys):

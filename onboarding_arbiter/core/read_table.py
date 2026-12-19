@@ -336,6 +336,57 @@ def _find_separator(text: str, filename: str) -> str:
     return ","
 
 
+def _quoted_like_csv(text: str, separator: str) -> str | None:
+    """
+    Where a file read without quotes, as a .tsv file is, shows that it was
+    written with quotes the way CSV files are, as pandas and Excel write tab
+    separated files: a value in quotes that holds a line break or the
+    separator, or doubled quotes inside quotes, or a header all in quotes.
+    None when the file has no such thing, or does not read evenly with quotes.
+
+    A cell that is only wrapped in quotes, such as ``"fragile"``, says nothing
+    either way: tab separated files of other tools hold quotes as they are.
+    """
+    if '"' not in text:
+        return None
+    quoted = _rows(text, separator, strict=True)
+    if not quoted or any(len(row) != len(quoted[0]) for row in quoted):
+        return None  # a quote that CSV would not write: the quotes are values
+    for number, row in enumerate(quoted):
+        where = f"row {number}" if number else "the header"
+        for value in row:
+            if separator in value or "\n" in value or "\r" in value:
+                what = "the separator" if separator in value else "a line break"
+                shown = clip_value(value, 60)
+                return f"{where} has a value in quotes that holds {what}: {shown!r}"
+    for number, row in enumerate(_rows(text, separator, quoting=csv.QUOTE_NONE)):
+        where = f"row {number}" if number else "the header"
+        if number == 0 and all(
+            len(cell) > 1 and cell[0] == cell[-1] == '"' for cell in row
+        ):
+            return f"every name of the header is in quotes, such as {row[0]}"
+        for cell in row:
+            if len(cell) > 3 and cell[0] == cell[-1] == '"' and '""' in cell[1:-1]:
+                return (
+                    f"{where} has doubled quotes inside quotes: {clip_value(cell, 60)}"
+                )
+    return None
+
+
+def _rows(text: str, separator: str, **options: T.Any) -> list[list[str]]:
+    """Cells of each line that is not empty; none if the CSV reader fails."""
+    try:
+        return [
+            row
+            for row in csv.reader(
+                io.StringIO(text, newline=""), delimiter=separator, **options
+            )
+            if row
+        ]
+    except csv.Error:
+        return []
+
+
 def _read_text(
     path: Path, file_format: FileFormat, encoding: str | None, separator: str | None
 ) -> pl.DataFrame:
@@ -343,6 +394,16 @@ def _read_text(
     if separator is None:
         separator = "\t" if file_format == "tsv" else _find_separator(text, path.name)
     quote_char = None if file_format == "tsv" else '"'
+    found = quote_char is None and _quoted_like_csv(text, separator)
+    if found:
+        given = "tab" if separator == "\t" else separator
+        raise ValueError(
+            f"{path.name!r} looks written with quotes as a CSV file is: {found}. "
+            "A tab separated file is read with its quotes as they are, and a line "
+            "break starts a new row even inside quotes. To read the quotes the way "
+            "CSV does, read it as CSV with this separator: --format csv --separator "
+            f"{given} on the command line, or file_format='csv', separator={separator!r}"
+        )
     try:
         return pl.read_csv(
             io.BytesIO(text.encode()),
@@ -591,6 +652,9 @@ def read_table(
         when it is neither UTF-8 nor says so in its first bytes.
     :param separator: between the cells of a text file. When None it is a tab
         in a .tsv or .tab file, and found from the first lines in any other.
+        A .tsv or .tab file is read without quotes: a cell keeps them as they
+        are. One that shows it was written with quotes as CSV files are, such
+        as by pandas, is an error that says to read it as "csv" with a tab.
     :raises ValueError: if the format is unknown, the file has no header row,
         or one of the choices above is needed or does not fit the file.
     """

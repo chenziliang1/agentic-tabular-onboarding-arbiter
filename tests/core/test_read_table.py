@@ -1,4 +1,6 @@
+import csv
 import datetime
+import re
 from pathlib import Path
 
 import polars as pl
@@ -66,6 +68,59 @@ class TestReadTable:
         path = write(tmp_path / "a.csv", 'id,amount\n1,"$1,234.50"\n')
         table = read_table(path)
         assert table.df["amount"].to_list() == ["$1,234.50"]
+
+    @pytest.mark.parametrize(
+        "rows, quoting, found",
+        [
+            # As pandas' to_csv(sep="\t") writes them: quotes only where needed.
+            (
+                [["ID", "Note"], ["A1", 'said "rush"'], ["A2", "ok"]],
+                csv.QUOTE_MINIMAL,
+                r'row 1 has doubled quotes inside quotes: "said ""rush"""',
+            ),
+            (
+                [["ID", "Note"], ["A1", "ok"], ["A2", "line one\nline two"]],
+                csv.QUOTE_MINIMAL,
+                r"row 2 has a value in quotes that holds a line break",
+            ),
+            (
+                [["ID", "Note"], ["A1", "a\tb"]],
+                csv.QUOTE_MINIMAL,
+                r"row 1 has a value in quotes that holds the separator",
+            ),
+            (
+                [["ID", "Note"], ["A1", "ok"]],
+                csv.QUOTE_ALL,
+                r'every name of the header is in quotes, such as "ID"',
+            ),
+        ],
+    )
+    def test_tsv_written_with_csv_quotes(self, tmp_path, rows, quoting, found):
+        # Read without quotes, such a file would load with quotes in its values,
+        # or with a row split in two: it is refused, with the way to read it.
+        path = tmp_path / "a.tsv"
+        with path.open("w", encoding="utf-8", newline="") as file:
+            csv.writer(file, delimiter="\t", quoting=quoting).writerows(rows)
+        with pytest.raises(ValueError, match=re.escape(found)) as error:
+            read_table(path)
+        assert "--format csv --separator tab" in str(error.value)
+        table = read_table(path, file_format="csv", separator="\t")
+        assert [list(row) for row in table.df.drop(ROW_NO_COLUMN).rows()] == rows[1:]
+
+    @pytest.mark.parametrize(
+        "note",
+        [
+            '"quoted"',  # only wrapped in quotes: kept as it is
+            'Pipe 5"',
+            '"Big" box',
+            'say "hi"',
+            '"never closed',
+            '""',
+        ],
+    )
+    def test_tsv_with_stray_quotes_keeps_them(self, tmp_path, note):
+        path = write(tmp_path / "a.tsv", f'ID\tNote\nA1\t{note}\nA2\t"x"\n')
+        assert read_table(path).df["Note"].to_list() == [note, '"x"']
 
     def test_explicit_format(self, tmp_path):
         path = write(tmp_path / "a.txt", "a\tb\n1\t2\n")
