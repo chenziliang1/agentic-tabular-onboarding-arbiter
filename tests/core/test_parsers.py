@@ -1002,3 +1002,12 @@ class TestConversions:
             "currency removed",
             "parentheses read as a minus",
         )
+
+
+@pytest.mark.parametrize("raw", ["1_000.0", "$12.0", "１２.０"])
+def test_a_fraction_is_not_blamed_for_another_fault(raw):
+    assert "money" not in IntParser().parse(raw).error
+
+
+def test_a_thousands_sep_is_not_blamed_on_the_fraction():
+    assert "money" not in IntParser(allow_thousands_sep=False).parse("1,200.00").error

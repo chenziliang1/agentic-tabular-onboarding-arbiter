@@ -46,8 +46,8 @@ _INT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}(,\d{3})+$")
 #: the numbers of a whole number column with an empty cell: 12.0, 1,200.0.
 #: Two zeros or more, 25.00, is how money is written, so it is no count.
 _INT_ZERO_FRACTION_PATTERN = re.compile(r"^(?P<whole>.+)\.0$")
-#: Any other fraction, 25.00 or 12.5.
-_INT_FRACTION_PATTERN = re.compile(r"^[^.]*\d\.\d+$")
+#: Any other fraction behind a whole number, 25.00 or 12.5.
+_INT_FRACTION_PATTERN = re.compile(r"^(?P<whole>[+-]?[\d,]+)\.\d+$", re.ASCII)
 #: 1.000 and 12.000, which are 1000 and 12000 where the point separates
 #: thousands; 1,000.000 or 1000.000 cannot be read so.
 _INT_POINT_THOUSANDS_PATTERN = re.compile(r"^[+-]?[1-9]\d{0,2}\.000$")
@@ -444,7 +444,14 @@ class IntParser(BaseParser):
             digits = whole.replace(",", "")
             conversions.append(THOUSANDS)
         if digits is None:
-            if _INT_FRACTION_PATTERN.match(text):
+            fraction = _INT_FRACTION_PATTERN.match(text)
+            if fraction is not None and (
+                _INT_PLAIN_PATTERN.match(fraction["whole"])
+                or (
+                    self.allow_thousands_sep
+                    and _INT_THOUSANDS_PATTERN.match(fraction["whole"])
+                )
+            ):
                 return ParseResult.failure(
                     f"{text!r} is not a whole number: it has a fraction, as money or a measure"
                 )

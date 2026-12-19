@@ -839,3 +839,13 @@ class TestConversions:
         assert nothing.in_words() == ""
         every = read_column(QUANTITY, write_table(tmp_path, "Q\n1,200\n", "c.tsv"), "Q")
         assert every.in_words() == "all 1 converted: thousands separators removed (1)"
+
+
+def test_whole_amounts_next_to_plain_numbers_stay_partial(tmp_path):
+    """3.00 does not read as a whole number; the plain numbers beside it do."""
+    rows = "".join(f"{i}.00\n" for i in range(1, 7)) + "".join(
+        f"{i}\n" for i in range(4)
+    )
+    table = write_table(tmp_path, "Quantity\n" + rows, "a.csv")
+    field = rank_candidates(QUANTITY, table, RankingConfig())
+    assert [c.compatibility for c in field.candidates] == ["partial"]

@@ -25,7 +25,12 @@ from pydantic import BaseModel, Field
 
 from .field_spec import FieldSpec, compact_name, iter_field_specs, tokenize_name
 from .notation import spec_for_column
-from .parsers import DEFAULT_NULL_TOKENS, ParseResult, contains_token_run
+from .parsers import (
+    DEFAULT_NULL_TOKENS,
+    ZERO_FRACTION,
+    ParseResult,
+    contains_token_run,
+)
 from .read_table import MAX_SHOWN_CHARS, ROW_NO_COLUMN, RawTable, clip_value
 
 #: Number of failed raw values kept as examples in the evidence.
@@ -227,6 +232,7 @@ class CandidateEvidence(BaseModel):
     failed_examples: list[str] = Field(default_factory=list, description="Up to five distinct raw values the field's parser rejected.")
     converted: str = Field(default="", exclude_if=_is_empty, description="Values that parse only after converting: their share, then each way with its count, such as \"40%: thousands separators removed (120)\". Left out when every value is used as written. Much converting is weaker evidence; a header unit or scale changes the numbers a lot.")
     looks_typical: bool = Field(default=True, exclude=True)  #: Whether the values are written as this kind of field usually is. Only ranks columns whose names say nothing; agents are not shown it.
+    zero_fraction_rate: float = Field(default=0.0, exclude=True)  #: Share of the non-null values read only by dropping a lone .0, as pandas writes whole numbers. Agents are not shown it.
     shape_rate: float = Field(default=0.0, exclude=True)  #: How much the values are written like the field's examples, 0 to 1. Only for short text; only ranks columns whose names say nothing; agents are not shown it.
     # fmt: on
 
@@ -617,6 +623,9 @@ def compute_evidence(
         failed_examples=[clip_value(raw) for raw in failed],
         converted=tally.in_words(),
         looks_typical=_looks_typical(spec, texts),
+        zero_fraction_rate=(
+            tally.kinds[ZERO_FRACTION] / non_null_count if non_null_count else 0.0
+        ),
         shape_rate=_shape_rate(spec, texts),
     )
 
@@ -627,15 +636,20 @@ def assess_column(
     """
     Measure one source column against a field and say how well its type fits.
 
-    A column written mostly with a fraction (25.00, 12.5) holds money or
-    measures, so it is no partial candidate of a whole number field, whatever
-    share of it parses. Whole numbers as pandas writes them (12.0) and points
-    between thousands (1.200) are not fractions.
+    A column of whole amounts as pandas writes them, 25.0, next to amounts
+    with a fraction, 12.5, holds money or measures. It is no partial
+    candidate of a whole number field when it would not be one without those
+    whole amounts: before whole numbers were read from 12.0, it was none.
     """
     threshold = ranking_config.fuzzy_threshold_for(spec)
     evidence = compute_evidence(spec, raw_table, column, threshold)
     compatibility: Compatibility = "incompatible"
-    decimals = spec.parser.kind == "int" and not evidence.looks_typical
+    decimals = (
+        spec.parser.kind == "int"
+        and not evidence.looks_typical
+        and evidence.parse_rate - evidence.zero_fraction_rate
+        < ranking_config.partial_parse_rate
+    )
     if evidence.null_rate < 1.0:
         if evidence.parse_rate >= ranking_config.min_parse_rate_for(spec):
             compatibility = "compatible"
