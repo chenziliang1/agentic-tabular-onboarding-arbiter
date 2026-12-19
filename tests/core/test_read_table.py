@@ -104,6 +104,7 @@ class TestReadTable:
         with pytest.raises(ValueError, match=re.escape(found)) as error:
             read_table(path)
         assert "--format csv --separator tab" in str(error.value)
+        assert "--format tsv --separator tab" in str(error.value)
         table = read_table(path, file_format="csv", separator="\t")
         assert [list(row) for row in table.df.drop(ROW_NO_COLUMN).rows()] == rows[1:]
 
@@ -132,11 +133,19 @@ class TestReadTable:
             'sku\tdesc\tqty\nP1\t"Heavy duty pipe\t3\nP2\tPipe 1"\t4\nP3\tok\t5\n',
             # The same with a short line, which reads the same either way.
             'item\tcolor\tqty\nBolt\tred\t3\nNut\t"\t4\nWasher\t"\t5\nScrew\tblue\n',
+            # A short line between the two, which CSV would take into a value
+            # that begins with a line break or a tab, or ends with a tab.
+            'sku\tsize\tunit\nP1\t3\t"\nP2\t2\nP3\t5\t"\nP4\t1\t\'\n',
+            'item\tcolor\tnote\nBolt\tred\tok\nNut\t"\nWasher\tblue\nScrew\t"\nPin\tgreen\tx\n',
+            'item\tqty\tcolor\nBolt\t3\tred\nNut\t4\t"\nWasher\t5\nX\t6\t"\nScrew\t6\tblue\n',
+            'name\tcity\tnote\nAnn\tParis\tx\n"\tLyon\n"\tNice\tz\nBob\tRome\ty\n',
+            'sku\tsize\tunit\r\nP1\t3\t"\r\nP2\t2\r\nP3\t5\t"\r\n',
         ],
     )
     def test_tsv_with_stray_quotes_that_pair_up_keeps_them(self, tmp_path, text):
-        # Every line has as many cells as the header when read as it is, so the
-        # pairs are not values in quotes, though CSV would read them so.
+        # Every line but a short one has as many cells as the header when read
+        # as it is, or a quote stands alone in its cell, so the pairs are not
+        # values in quotes, though CSV would read them so.
         path = write(tmp_path / "a.tsv", text)
         rows = [line.split("\t") for line in text.splitlines()[1:]]
         cells = [[cell for cell in row if cell] for row in read_table(path).df.rows()]
@@ -161,6 +170,36 @@ class TestReadTable:
         path = write(tmp_path / "a.tsv", f"ID\tNote\tQty\n{body}")
         with pytest.raises(ValueError, match=re.escape(found)):
             read_table(path)
+
+    @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+    def test_tsv_with_a_value_that_ends_with_a_line_break(self, tmp_path, ending):
+        # A quote alone at the start of a line closes a value in quotes, as a
+        # ditto mark would; but CSV writes it so for a note that ends a line.
+        path = tmp_path / "a.tsv"
+        rows = [["ID", "Note"], ["A1", f"line one{ending}"], ["A2", "ok"]]
+        with path.open("w", encoding="utf-8", newline="") as file:
+            csv.writer(file, delimiter="\t", lineterminator=ending).writerows(rows)
+        with pytest.raises(ValueError, match="holds a line break"):
+            read_table(path)
+
+    def test_tsv_with_csv_quotes_and_a_ditto_mark(self, tmp_path):
+        # Read as CSV, the ditto marks would join three lines into one value:
+        # only reading the quotes as they are is offered.
+        text = 'ID\tNote\tQty\nA1\t"said ""rush"""\t1\nA2\tx\t"\nA3\ty\nA4\tz\t"\n'
+        path = write(tmp_path / "a.tsv", text)
+        with pytest.raises(ValueError, match="doubled quotes inside quotes") as error:
+            read_table(path)
+        assert "a quote alone in its cell" in str(error.value)
+        assert "--format csv" not in str(error.value)
+        assert "--format tsv --separator tab" in str(error.value)
+        table = read_table(path, file_format="tsv")
+        assert table.df["Qty"].to_list() == ["1", '"', "", '"']
+
+    def test_tsv_with_a_line_break_in_quotes_that_keeps_lines_in_step(self, tmp_path):
+        # Both parts of the value have as many cells as the header, as an open
+        # quote that an inch mark closes would: it is read as it is, in two rows.
+        path = write(tmp_path / "a.tsv", 'ID\tNote\nA1\t"a\n\tb"\nA2\ty\n')
+        assert read_table(path).df["Note"].to_list() == ['"a', 'b"', "y"]
 
     def test_explicit_format(self, tmp_path):
         path = write(tmp_path / "a.txt", "a\tb\n1\t2\n")

@@ -309,6 +309,26 @@ def test_a_tsv_written_with_csv_quotes(scripted, tmp_path, capsys):
     }
 
 
+def test_a_tsv_read_with_its_quotes_as_they_are(scripted, tmp_path, capsys):
+    # Doubled quotes look written by CSV, but the person knows the quotes are
+    # part of the value: --format tsv reads them as they are, then and later.
+    lines = [line.split("\t") for line in CASE.path.read_text().splitlines()]
+    notes = ["备注", '"said ""rush"""', "ok"]
+    lines = [[*line, notes[min(n, 2)]] for n, line in enumerate(lines)]
+    path = tmp_path / "a.tsv"
+    path.write_text("\n".join(map("\t".join, lines)) + "\n", encoding="utf-8")
+    arguments = ["onboard", str(path), "--runs-dir", str(tmp_path / "runs")]
+    assert cli.main(arguments) == cli.EXIT_ERROR
+    assert "--format tsv --separator tab" in capsys.readouterr().err
+    assert cli.main([*arguments, "--format", "tsv"]) == 0
+    assert "status: success" in capsys.readouterr().out
+    (plan,) = (tmp_path / "runs").glob("*/*.plan.json")
+    assert json.loads(plan.read_text())["read_options"] == {"file_format": "tsv"}
+    field = next(name for name, column in CASE.sources.items() if column)
+    assert cli.main(["confirm", str(plan), "--accept", field]) == 0
+    assert "status: success" in capsys.readouterr().out
+
+
 def test_the_format_of_a_file(scripted, tmp_path, capsys):
     header, *lines = [line.split("\t") for line in CASE.path.read_text().splitlines()]
     rows = [dict(zip(header, line, strict=True)) for line in lines]

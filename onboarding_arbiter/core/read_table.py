@@ -336,7 +336,7 @@ def _find_separator(text: str, filename: str) -> str:
     return ","
 
 
-def _quoted_like_csv(text: str, separator: str) -> str | None:
+def _quoted_like_csv(text: str, separator: str) -> _Quoting | None:
     """
     Where a file read without quotes, as a .tsv file is, shows that it was
     written with quotes the way CSV files are, as pandas and Excel write tab
@@ -350,72 +350,168 @@ def _quoted_like_csv(text: str, separator: str) -> str | None:
     read as it is. Stray quotes that happen to pair up, such as ditto marks in
     a column, leave every line in step either way and are kept as they are.
 
+    Nor does a value in quotes count that begins with a line break or the
+    separator, or ends with the separator: its quote is alone in its cell when
+    the file is read as it is, as a ditto mark or an inch mark is, and CSV
+    writes one only for a value that begins or ends so. Such a value, where
+    the file shows CSV quotes otherwise, is :attr:`_Quoting.stray`. A value
+    that ends with a line break still counts, as a note does that ends with
+    one: a ditto mark at the start of a line would close it only after a
+    value that opens with a quote and never closes it.
+
+    A line break in quotes is not seen when each part has as many cells as the
+    header, as when the value goes on after its line break with a tab: such a
+    value and an open quote that an inch mark closes read alike.
+
     A cell that is only wrapped in quotes, such as ``"fragile"``, says nothing
     either way: tab separated files of other tools hold quotes as they are.
+
+    Each reading is counted line by line, without keeping the rows.
     """
     if '"' not in text:
         return None
-    quoted = _rows(text, separator, strict=True)
-    as_is = _rows(text, separator, quoting=csv.QUOTE_NONE)
-    if not quoted or _out_of_step(quoted) > _out_of_step(as_is):
+    quoted = _shape(text, separator, strict=True)
+    as_is = _shape(text, separator, quoting=csv.QUOTE_NONE)
+    if quoted is None or as_is is None or quoted.out_of_step > as_is.out_of_step:
         return None  # a quote that CSV would not write: the quotes are values
-    if _out_of_step(quoted) < _out_of_step(as_is):
-        for number, row in enumerate(quoted):
-            where = f"row {number}" if number else "the header"
-            for value in row:
-                if separator in value or "\n" in value or "\r" in value:
-                    what = "the separator" if separator in value else "a line break"
-                    shown = clip_value(value, 60)
-                    return f"{where} has a value in quotes that holds {what}: {shown!r}"
-    for number, row in enumerate(as_is):
-        where = f"row {number}" if number else "the header"
-        if number == 0 and all(
-            len(cell) > 1 and cell[0] == cell[-1] == '"' for cell in row
-        ):
-            return f"every name of the header is in quotes, such as {row[0]}"
-        for cell in row:
-            if len(cell) > 3 and cell[0] == cell[-1] == '"' and '""' in cell[1:-1]:
-                return (
-                    f"{where} has doubled quotes inside quotes: {clip_value(cell, 60)}"
-                )
-    return None
+    if quoted.out_of_step < as_is.out_of_step and quoted.holding:
+        return _Quoting(quoted.holding, quoted.stray)
+    found = as_is.header_quoted or as_is.doubled
+    return _Quoting(found, quoted.stray) if found else None
 
 
-def _out_of_step(rows: list[list[str]]) -> int:
-    """How many rows have another number of cells than the first."""
-    return sum(len(row) != len(rows[0]) for row in rows)
+class _Quoting(T.NamedTuple):
+    """
+    What shows that a file was written with quotes as CSV files are, and
+    where, and the first value that reading the quotes as CSV would make of a
+    quote alone in its cell, such as a ditto mark, if any.
+    """
+
+    found: str
+    stray: str | None
 
 
-def _rows(text: str, separator: str, **options: T.Any) -> list[list[str]]:
-    """Cells of each line that is not empty; none if the CSV reader fails."""
+class _Shape(T.NamedTuple):
+    """
+    How a text file reads one way, counted row by row: how many rows have
+    another number of cells than the first, empty lines skipped, and the first
+    of each of these, and where. ``holding`` is a value that holds a line break
+    or the separator but neither begins with one nor ends with the separator,
+    and ``stray`` one that does; only a reading with quotes has them.
+    ``header_quoted`` is a header with every name in quotes, and ``doubled`` a
+    cell in quotes with doubled quotes inside, as the reading as it is shows
+    them.
+    """
+
+    out_of_step: int
+    holding: str | None
+    stray: str | None
+    header_quoted: str | None
+    doubled: str | None
+
+
+def _shape(text: str, separator: str, **options: T.Any) -> _Shape | None:
+    """How the text reads with these options of the CSV reader; None if it fails."""
+    out_of_step = 0
+    number = -1
+    width = 0
+    holding = stray = header_quoted = doubled = None
+    edges = (separator, "\n", "\r")
+    reader = csv.reader(_lines(text), delimiter=separator, **options)
+    lines = 0
     try:
-        return [
-            row
-            for row in csv.reader(
-                io.StringIO(text, newline=""), delimiter=separator, **options
-            )
-            if row
-        ]
+        for row in reader:
+            spans, lines = reader.line_num - lines, reader.line_num
+            if not row:
+                continue
+            number += 1
+            where = f"row {number}" if number else "the header"
+            if not number:
+                width = len(row)
+                if all(len(cell) > 1 and cell[0] == cell[-1] == '"' for cell in row):
+                    header_quoted = (
+                        f"every name of the header is in quotes, such as {row[0]}"
+                    )
+            out_of_step += len(row) != width
+            joined = separator.join(row)
+            # Only a value with a line break or the separator in it spans more
+            # than one line or adds a separator: no other row is looked into.
+            if (holding is None or stray is None) and (
+                spans > 1 or joined.count(separator) >= len(row)
+            ):
+                for cell in row:
+                    if any(edge in cell for edge in edges):
+                        what = "the separator" if separator in cell else "a line break"
+                        shown = f"{where} has a value in quotes that holds {what}: "
+                        shown += repr(clip_value(cell, 60))
+                        if cell.startswith(edges) or cell.endswith(separator):
+                            stray = stray or shown
+                        else:
+                            holding = holding or shown
+            if doubled is None and '""' in joined:
+                for cell in row:
+                    if (
+                        len(cell) > 3
+                        and cell[0] == cell[-1] == '"'
+                        and '""' in cell[1:-1]
+                    ):
+                        shown = clip_value(cell, 60)
+                        doubled = f"{where} has doubled quotes inside quotes: {shown}"
+                        break
     except csv.Error:
-        return []
+        return None
+    return _Shape(out_of_step, holding, stray, header_quoted, doubled)
+
+
+# The end of a line, as a file opened with newline="" ends one.
+_LINE_END = re.compile(r"\r\n?|\n")
+
+
+def _lines(text: str) -> T.Iterator[str]:
+    """The lines of the text with their ends, one at a time."""
+    start = 0
+    for end in _LINE_END.finditer(text):
+        yield text[start : end.end()]
+        start = end.end()
+    if start < len(text):
+        yield text[start:]
 
 
 def _read_text(
-    path: Path, file_format: FileFormat, encoding: str | None, separator: str | None
+    path: Path,
+    file_format: FileFormat,
+    encoding: str | None,
+    separator: str | None,
+    check_quotes: bool,
 ) -> pl.DataFrame:
     text = _decode(path, encoding)
     if separator is None:
         separator = "\t" if file_format == "tsv" else _find_separator(text, path.name)
     quote_char = None if file_format == "tsv" else '"'
-    found = quote_char is None and _quoted_like_csv(text, separator)
-    if found:
+    quoting = quote_char is None and check_quotes and _quoted_like_csv(text, separator)
+    if quoting:
         given = "tab" if separator == "\t" else separator
+        as_csv, as_is = (
+            f"--format {name} --separator {given} on the command line, or "
+            f"file_format={name!r}, separator={separator!r}"
+            for name in ("csv", "tsv")
+        )
+        message = (
+            f"{path.name!r} looks written with quotes as a CSV file is: "
+            f"{quoting.found}. A tab separated file is read with its quotes as they "
+            "are, and a line break starts a new row even inside quotes. "
+        )
+        if quoting.stray:
+            raise ValueError(
+                message + "But reading it as CSV would take a quote alone in its "
+                "cell, such as a ditto mark, for one around a value, joining cells "
+                f"or lines: {quoting.stray}. Correct the file, or read the quotes as "
+                f"they are with {as_is}"
+            )
         raise ValueError(
-            f"{path.name!r} looks written with quotes as a CSV file is: {found}. "
-            "A tab separated file is read with its quotes as they are, and a line "
-            "break starts a new row even inside quotes. To read the quotes the way "
-            "CSV does, read it as CSV with this separator: --format csv --separator "
-            f"{given} on the command line, or file_format='csv', separator={separator!r}"
+            message + "To read the quotes the way CSV does, read it as CSV with "
+            f"this separator: {as_csv}. If the quotes are part of the values, read "
+            f"them as they are with {as_is}"
         )
     try:
         return pl.read_csv(
@@ -667,11 +763,14 @@ def read_table(
         in a .tsv or .tab file, and found from the first lines in any other.
         A .tsv or .tab file is read without quotes: a cell keeps them as they
         are. One that shows it was written with quotes as CSV files are, such
-        as by pandas, is an error that says to read it as "csv" with a tab.
+        as by pandas, is an error that says to read it as "csv" with a tab,
+        unless file_format is given as "tsv": then the quotes are kept as they
+        are without a check.
     :raises ValueError: if the format is unknown, the file has no header row,
         or one of the choices above is needed or does not fit the file.
     """
     path = Path(path)
+    detected = file_format is None
     if file_format is None:
         file_format = detect_file_format(path)
     if file_format not in T.get_args(FileFormat):
@@ -694,7 +793,9 @@ def read_table(
     else:
         if separator is not None and len(separator.encode()) != 1:
             raise ValueError(f"separator must be one character, not {separator!r}")
-        grid = _read_text(path, file_format, encoding, separator)
+        # A format given is followed as it is: a .tsv file read without quotes
+        # is checked only when its format comes from its suffix.
+        grid = _read_text(path, file_format, encoding, separator, check_quotes=detected)
     if grid.height == 0:
         raise ValueError(f"{path.name!r} is empty; the first row must be the header")
     if grid.width > MAX_COLUMNS:

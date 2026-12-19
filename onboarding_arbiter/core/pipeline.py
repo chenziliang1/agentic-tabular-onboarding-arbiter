@@ -412,7 +412,9 @@ def onboard(
         )
         read_options = {k: value for k, value in given.items() if value is not None}
         source_sha256 = file_sha256(Path(path))
-        raw_table = read_table(path, **read_options)
+        # The format as given: read_table checks a .tsv file for CSV quotes
+        # only when the format comes from the suffix.
+        raw_table = read_table(path, **{**read_options, "file_format": file_format})
     # Excel says which cells are numbers: only a column of both is refused,
     # once the plan says which columns are read with a decimal comma.
     if raw_table.number_cells and raw_table.file_format != "excel":
