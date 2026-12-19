@@ -647,6 +647,11 @@ class TestUnusedColumnsAreEvidence:
             (["1.5 h", "2.25 h", "0.5 h"], 0),  # 2.25 h may be a clock time
             (["8.30 h", "14.45 h", "9.15 h"], 1),
             (["8.30 Uhr", "2.5 h", "0.5 h"], 1),  # not a unit: other text
+            # Beside 8.30 h, 14.45 without a unit may be a clock time too.
+            (["8.30 h", "14.45", "9.15 h"], 1),
+            (["8.30 h", "14.45", "16.30"], 1),
+            (["8.30 h", "14.45", "2.5"], 0),
+            (["14.45", "16.30", "2.5"], 0),
         ],
     )
     def test_clock_times_speak_for_neither_mark(self, tmp_path, unused, n_found):
@@ -654,6 +659,14 @@ class TestUnusedColumnsAreEvidence:
         used = ["1.101", "2.125", "3.500"]
         rows = [f"{a}\t{b}" for a, b in zip(used, unused, strict=True)]
         assert len(self.find(tmp_path, spec_of(MONEY), *rows)) == n_found
+
+    def test_clock_times_leave_too_few_numbers(self, tmp_path):
+        """Without its clock times, too many cells of the column are no numbers."""
+        unused = ["abc", *(f"{hour}.30 h" for hour in range(8, 14)), "2,5", "3,5"]
+        rows = [f"{i},350\t{text}" for i, text in enumerate([*unused, "4,5"], 1)]
+        assert not self.find(tmp_path, spec_of(WEIGHT), *rows)
+        # Without the text, the decimal commas put 1,350 in question.
+        assert self.find(tmp_path, spec_of(WEIGHT), *rows[1:])
 
     def test_dates_that_fit_only_the_other_way(self, tmp_path):
         """Before any reading, 13/10 in an unused column speaks against 10/02."""

@@ -1418,6 +1418,17 @@ def _is_clock_time(text: str) -> bool:
     )
 
 
+def _clock_times(texts: list[str]) -> set[str]:
+    """
+    The cells that may be clock times: ``8.30 h``, and in a column that holds
+    such a one, also those written without a unit, as ``14.45``.
+    """
+    dressed = {raw for raw in texts if _CLOCK_TIME.match(raw) and _is_clock_time(raw)}
+    if not dressed:
+        return dressed
+    return dressed | {raw for raw in texts if _CLOCK_TIME.fullmatch(raw)}
+
+
 @functools.lru_cache(maxsize=1024)
 def _dresses(text: str, behind: bool) -> bool:
     """Whether the text may stand in front of a number, or behind it."""
@@ -1440,12 +1451,13 @@ def _read_bare_numbers(
     nulls = {token.strip().lower() for token in plain.null_tokens} | {""}
     cells = dict.fromkeys(raw_table.df[column].to_list())
     texts = [raw.strip() for raw in cells if raw and raw.strip().lower() not in nulls]
-    written, misses, n_texts = {}, 0, len(texts)
+    # A clock time, such as 8.30 h, speaks for neither mark.
+    clocks = _clock_times(texts)
+    written, misses, n_texts = {}, 0, len(texts) - len(clocks)
     for raw in texts:
-        number = _bare_number(raw)
-        if number is not None and _CLOCK_TIME.fullmatch(number) and _is_clock_time(raw):
-            n_texts -= 1  # a clock time, such as 8.30 h, speaks for neither mark
+        if raw in clocks:
             continue
+        number = _bare_number(raw)
         if number is not None:
             written.setdefault(number, raw)
         if number is None or not plain.parse(number).ok:
