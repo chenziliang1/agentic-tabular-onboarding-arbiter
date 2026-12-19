@@ -184,16 +184,34 @@ class TestReadTable:
 
     def test_tsv_with_csv_quotes_and_a_ditto_mark(self, tmp_path):
         # Read as CSV, the ditto marks would join three lines into one value:
-        # only reading the quotes as they are is offered.
+        # the error shows that value beside the reading as it is.
         text = 'ID\tNote\tQty\nA1\t"said ""rush"""\t1\nA2\tx\t"\nA3\ty\nA4\tz\t"\n'
         path = write(tmp_path / "a.tsv", text)
         with pytest.raises(ValueError, match="doubled quotes inside quotes") as error:
             read_table(path)
         assert "a quote alone in its cell" in str(error.value)
-        assert "--format csv" not in str(error.value)
+        assert repr("\nA3\ty\nA4\tz\t") in str(error.value)
+        assert "--format csv --separator tab" in str(error.value)
         assert "--format tsv --separator tab" in str(error.value)
         table = read_table(path, file_format="tsv")
         assert table.df["Qty"].to_list() == ["1", '"', "", '"']
+
+    @pytest.mark.parametrize("odd", ["\nstarts", "ends\t"])
+    def test_tsv_with_csv_quotes_and_a_value_like_a_ditto_mark(self, tmp_path, odd):
+        # As pandas writes them, a value that begins with a line break or ends
+        # with a tab has a quote alone in its cell when read as it is, as a
+        # ditto mark does: the error offers both readings, and CSV is right.
+        path = tmp_path / "a.tsv"
+        rows = [["ID", "Note"], ["A1", "line one\nline two"], ["A2", odd], ["A3", "x"]]
+        with path.open("w", encoding="utf-8", newline="") as file:
+            csv.writer(file, delimiter="\t", lineterminator="\n").writerows(rows)
+        with pytest.raises(ValueError, match="a quote alone in its cell") as error:
+            read_table(path)
+        assert repr(odd) in str(error.value)
+        assert "--format csv --separator tab" in str(error.value)
+        assert "--format tsv --separator tab" in str(error.value)
+        table = read_table(path, file_format="csv", separator="\t")
+        assert [list(row) for row in table.df.drop(ROW_NO_COLUMN).rows()] == rows[1:]
 
     def test_tsv_with_a_line_break_in_quotes_that_keeps_lines_in_step(self, tmp_path):
         # Both parts of the value have as many cells as the header, as an open

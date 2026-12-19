@@ -354,7 +354,8 @@ def _quoted_like_csv(text: str, separator: str) -> _Quoting | None:
     separator, or ends with the separator: its quote is alone in its cell when
     the file is read as it is, as a ditto mark or an inch mark is, and CSV
     writes one only for a value that begins or ends so. Such a value, where
-    the file shows CSV quotes otherwise, is :attr:`_Quoting.stray`. A value
+    the file shows CSV quotes otherwise, is :attr:`_Quoting.stray`: it may be
+    either, so the error names both readings and the value each changes. A value
     that ends with a line break still counts, as a note does that ends with
     one: a ditto mark at the start of a line would close it only after a
     value that opens with a quote and never closes it.
@@ -502,11 +503,14 @@ def _read_text(
             "are, and a line break starts a new row even inside quotes. "
         )
         if quoting.stray:
+            # Either reading may be wrong: each is named with the value it changes.
             raise ValueError(
-                message + "But reading it as CSV would take a quote alone in its "
+                message + "But reading it as CSV may take a quote alone in its "
                 "cell, such as a ditto mark, for one around a value, joining cells "
-                f"or lines: {quoting.stray}. Correct the file, or read the quotes as "
-                f"they are with {as_is}"
+                f"or lines: {quoting.stray}. Look at both values in the file. If "
+                "each is one value in quotes, read it as CSV with this separator: "
+                f"{as_csv}. If the quotes are part of the values, as a ditto mark "
+                f"is, read them as they are with {as_is}. Or correct the file"
             )
         raise ValueError(
             message + "To read the quotes the way CSV does, read it as CSV with "
