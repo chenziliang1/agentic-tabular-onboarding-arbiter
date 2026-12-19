@@ -8,7 +8,8 @@ not fit the field, such as another currency, is a conflict: code has no rate to
 convert with, so a person decides.
 
 It also finds columns that could be read in two ways: ``02/10/2026`` when no
-day is above 12, ``1.101`` when every point has three digits behind it.
+day is above 12, ``1.101`` when every point has three digits behind it, and
+``1,234`` in a file with decimal commas.
 
 Entry point: :func:`spec_for_column`, which everything that reads a column with
 a field's parser goes through, and for plan validation :func:`header_conflict`,
@@ -1010,6 +1011,9 @@ class Reading(T.NamedTuple):
     way: str | None = None  # the way it is read now, as a person writes it
     order: T.Any = None  # which way: "day" or "month" first, or the decimal mark
     sure: str | None = None  # a value that makes sense only as it is read
+    #: One whose only mark separates thousands with three digits behind, as in
+    #: 1,234: read in thousands, unless the file has decimal commas.
+    thousands: tuple[str, str, str] | None = None
 
 
 class SecondReading(T.NamedTuple):
@@ -1094,7 +1098,7 @@ def _preferred_order(parser: DateParser | DatetimeParser) -> str:
 
 
 def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading:
-    n_for, against, either, sure = 0, [], None, None
+    n_for, against, either, sure, thousands = 0, [], None, None, None
     whole = isinstance(parser, IntParser)
     point, comma = (",", ".") if not whole and parser.decimal_comma else (".", ",")
     for text in values:
@@ -1111,7 +1115,14 @@ def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading
             n_for += 1
             sure = sure or text
         elif marks[0] == comma:
-            continue  # 1,234: the usual way to write thousands
+            # 1,234: the usual way to write thousands. Only a file with values
+            # that make sense with the other decimal mark says otherwise.
+            if thousands is None and _THREE_DIGITS.fullmatch(number):
+                other = parser.model_copy(update={"decimal_comma": point == "."})
+                if other.parse(text).ok:
+                    read_as = text.replace(number, number.replace(comma, ""))
+                    could_be = text.replace(number, number.replace(comma, "."))
+                    thousands = (text, read_as, could_be)
         elif not _THREE_DIGITS.fullmatch(number):
             n_for += 1
             sure = sure or text
@@ -1127,7 +1138,7 @@ def _read_numbers(parser: FloatParser | IntParser, values: list[str]) -> Reading
     )
     if whole:
         return Reading(n_for, against, either, None, None, point, sure)
-    return Reading(n_for, against, either, other_way, way, point, sure)
+    return Reading(n_for, against, either, other_way, way, point, sure, thousands)
 
 
 #: Share of its values that a column must hold in the notation in question to
@@ -1182,6 +1193,31 @@ def ways_of(spec: FieldSpec) -> tuple[str, str] | None:
     return None
 
 
+def _other_mark(spec: FieldSpec) -> FieldSpec | None:
+    """The field read with the other decimal mark; None for whole numbers and dates."""
+    parser = spec.parser
+    if not isinstance(parser, FloatParser):
+        return None
+    parser = parser.model_copy(update={"decimal_comma": not parser.decimal_comma})
+    return spec.model_copy(update={"parser": parser})
+
+
+def _weigh(reading: Reading, evidence: T.Iterable[Reading]) -> tuple[int, list[str]]:
+    """
+    How many values of the file make sense only as the column is read, and
+    which make sense only the other way: those of columns read the same way
+    count for it, and what makes sense only another way counts against it.
+    """
+    n_for, against = 0, []
+    for other in evidence:
+        if other.order == reading.order:
+            n_for += other.n_for
+            against += other.against
+        else:
+            against += [other.sure] * other.n_for if other.sure else []
+    return n_for, against
+
+
 def _typed(spec: FieldSpec, raw_table: RawTable, column: str) -> bool:
     """
     Whether the column holds what the field reads as typed values, which have
@@ -1202,20 +1238,24 @@ def find_second_readings(
     ways, while nothing in the file says which one is right. A file is written
     in one way, so a clear value in any of its columns, such as ``10/25/2026``
     or ``12.50``, settles it for all that have no contrary values of their own.
-    Number cells of an Excel file, and typed numbers, have no second reading,
-    and say nothing about numbers written as text; neither have typed dates.
+    ``1,234`` is the usual way to write thousands: it is in question only when
+    the file has values that make sense only with a decimal comma, such as
+    ``12,50``. Number cells of an Excel file, and typed numbers, have no second
+    reading, and say nothing about numbers written as text; neither have typed
+    dates.
 
     :param columns: date columns only, or number columns only, with their fields.
     :param unused: columns that feed no field; they are evidence all the same,
         with day and month either way round.
     """
+    unused = list(unused)
     specs = {
         column: spec for column, spec in columns if not _typed(spec, raw_table, column)
     }
     readings = {
         column: _read_column(spec, raw_table, column) for column, spec in specs.items()
     }
-    if all(reading.either is None for reading in readings.values()):
+    if all(r.either is None and r.thousands is None for r in readings.values()):
         return []
     evidence = list(readings.values())
     # An unused column may make sense only with day and month the other way.
@@ -1227,26 +1267,58 @@ def find_second_readings(
             if _is_telling(spec, raw_table, column):
                 evidence.append(_read_column(spec, raw_table, column))
                 break
-    found = []
+    found, other_way = [], None
     for column, reading in readings.items():
-        if reading.either is None:
-            continue
-        if reading.n_for or reading.against:
-            n_for, against = reading.n_for, list(reading.against)
+        if reading.either is not None:
+            either = reading.either
+            if reading.n_for or reading.against:
+                n_for, against = reading.n_for, list(reading.against)
+            else:
+                # What makes sense only one way in another column speaks for
+                # that way: for this column if it is read so, against it if not.
+                n_for, against = _weigh(reading, evidence)
+        elif reading.thousands is not None:
+            # 1,234 as thousands, unless values make sense only with a decimal
+            # comma: as for 1.101, its own values first, then the whole file.
+            either = reading.thousands
+            if other_way is None:
+                other_way = _read_with_other_mark(specs, raw_table, unused)
+            own = other_way[column]
+            if reading.n_for or own.n_for:
+                n_for, against = _weigh(reading, [reading._replace(against=[]), own])
+            else:
+                # What a column read the usual way finds against it, such as
+                # 1.234,56, its reading with the other mark finds as well.
+                usual = [each._replace(against=[]) for each in evidence]
+                n_for, against = _weigh(reading, [*usual, *other_way.values()])
+            if not against:
+                continue  # nothing speaks for a decimal comma
         else:
-            # What makes sense only one way in another column speaks for that
-            # way: for this column if it is read so, against it if not.
-            n_for, against = 0, []
-            for other in evidence:
-                if other.order == reading.order:
-                    n_for += other.n_for
-                    against += other.against
-                else:
-                    against += [other.sure] * other.n_for if other.sure else []
+            continue
         if n_for and len(against) <= MAX_CONTRARY_RATE * n_for:
             continue
         contrary = against[0] if against else None
         found.append(
-            SecondReading(column, *reading.either, contrary, reading.other, reading.way)
+            SecondReading(column, *either, contrary, reading.other, reading.way)
         )
     return found
+
+
+def _read_with_other_mark(
+    specs: dict[str, FieldSpec], raw_table: RawTable, unused: list[str]
+) -> dict[str, Reading]:
+    """
+    The number columns read with the other decimal mark, unused ones too where
+    they hold numbers so read: what makes sense only so, such as 12,50 or
+    1.234,56 where the fields read 1,234.56, speaks for the other mark.
+    """
+    others = {name: s for name, spec in specs.items() if (s := _other_mark(spec))}
+    read = {name: _read_column(spec, raw_table, name) for name, spec in others.items()}
+    for name in unused:
+        if name in (*raw_table.number_columns, *raw_table.date_columns):
+            continue
+        for spec in others.values():
+            if _is_telling(spec, raw_table, name):
+                read[name] = _read_column(spec, raw_table, name)
+                break
+    return read

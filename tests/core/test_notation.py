@@ -480,6 +480,44 @@ class TestNumbersWithTwoReadings:
         (found,) = second_readings(tmp_path, [spec_of(MONEY)], *rows)
         assert found.against == "1.234.567"
 
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ("12,350", "3,500", "12,5"),  # the same column
+            ("12,350\t12,50", "3,500\t7,25"),  # another
+            ("12,350\t1.234,56", "3,500\t99,90"),
+            ("12,350\t12.50", "3,500\t12,50"),  # one each way: a person decides
+        ],
+    )
+    def test_thousands_in_a_file_with_decimal_commas(self, tmp_path, rows):
+        """1,234 is in question only when the file has decimal commas."""
+        specs = [spec_of(WEIGHT), spec_of(WEIGHT, "price")][: rows[0].count("\t") + 1]
+        (found, *_) = second_readings(tmp_path, specs, *rows)
+        assert found[:4] == ("amount", "12,350", "12350", "12.350")
+        assert found.against in ("12,5", "12,50", "1.234,56")
+        assert found.other == "1.234,56"
+
+    @pytest.mark.parametrize(
+        "rows",
+        [
+            ("12,350", "3,500"),  # nothing speaks for a decimal comma
+            ("12,350", "1,500.50"),
+            ("12,350\t12.50", "3,500\t7.25"),
+        ],
+    )
+    def test_thousands_alone(self, tmp_path, rows):
+        specs = [spec_of(WEIGHT), spec_of(WEIGHT, "price")][: rows[0].count("\t") + 1]
+        found = second_readings(tmp_path, specs, *rows)
+        assert [f for f in found if f.column == "amount"] == []
+
+    def test_points_in_thousands_in_a_file_with_decimal_points(self, tmp_path):
+        """The other way round: 1.250 with a decimal comma, among 12.50."""
+        parser = FloatParser(decimal_comma=True)
+        specs = [spec_of(parser), spec_of(parser, "price")]
+        (found, *_) = second_readings(tmp_path, specs, "1.250\t12.50", "3.500\t7.25")
+        assert found == ("amount", "1.250", "1250", "1.250", "12.50", "1,234.56")
+        assert second_readings(tmp_path, specs, "1.250\t12,50", "3.500\t7,25") == []
+
     def test_the_values_that_would_be_loaded(self, tmp_path):
         (found,) = second_readings(tmp_path, [spec_of(WEIGHT)], "1.101 t", "950 kg")
         assert (found.read_as, found.could_be) == ("1.101 t", "1101 t")
@@ -506,6 +544,24 @@ class TestUnusedColumnsAreEvidence:
     def test_clear_values(self, tmp_path, spec, used, unused, n_found):
         found = self.find(tmp_path, spec, f"{used}\t{unused}")
         assert len(found) == n_found
+
+    @pytest.mark.parametrize(
+        "unused, n_found",
+        [
+            (["12,50", "7,25", "99,90", "5,00"], 1),
+            (["12.50", "7.25", "99.90", "5.00"], 0),
+            (["ok", "ok", "ok", "ok"], 0),
+            (["Str. 12,5", "ok", "ok", "ok"], 0),  # text, not numbers
+        ],
+    )
+    def test_decimal_commas_put_thousands_in_question(self, tmp_path, unused, n_found):
+        """The weights of an unused price column in decimal commas, as in 12,350 kg."""
+        used = ["12,350", "3,500", "1,125", "27,800"]
+        rows = [f"{a}\t{b}" for a, b in zip(used, unused, strict=True)]
+        found = self.find(tmp_path, spec_of(WEIGHT), *rows)
+        assert len(found) == n_found
+        if found:
+            assert found[0][1:5] == ("12,350", "12350", "12.350", "12,50")
 
     def test_dates_that_fit_only_the_other_way(self, tmp_path):
         """Before any reading, 13/10 in an unused column speaks against 10/02."""
