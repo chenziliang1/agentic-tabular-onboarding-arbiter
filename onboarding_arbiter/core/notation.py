@@ -1159,9 +1159,19 @@ def _is_telling(spec: FieldSpec, raw_table: RawTable, column: str) -> bool:
     """Whether a column that feeds no field holds dates or numbers all the same."""
     parser = spec_for_column(spec, raw_table, column).parser
     cells = dict.fromkeys(raw_table.df[column].to_list())
-    results = [parser.parse(raw) for raw in cells]
-    filled = [result.ok for result in results if not result.is_null]
-    return bool(filled) and sum(filled) >= MIN_TELLING_RATE * len(filled)
+    ok, failed, left = 0, 0, len(cells)
+    for raw in cells:
+        result = parser.parse(raw)
+        left -= 1
+        if result.is_null:
+            continue
+        ok, failed = ok + result.ok, failed + (not result.ok)
+        # Stop once the cells left cannot change the answer either way.
+        if ok + left < MIN_TELLING_RATE * (ok + left + failed):
+            return False
+        if ok and ok >= MIN_TELLING_RATE * (ok + failed + left):
+            return True
+    return bool(ok + failed) and ok >= MIN_TELLING_RATE * (ok + failed)
 
 
 def _other_order(spec: FieldSpec) -> FieldSpec | None:
@@ -1247,7 +1257,8 @@ def find_second_readings(
     :param columns: date columns only, or number columns only, with their fields.
     :param unused: columns that feed no field; they are evidence all the same,
         with day and month either way round, and numbers with a currency, a
-        percent sign or a unit that no field takes, such as ``12,50 €``.
+        percent sign or a unit that no field takes, such as ``12,50 €``, or
+        with thousands set apart, as in ``1 234,56``.
     """
     unused = list(unused)
     specs = {
@@ -1258,15 +1269,16 @@ def find_second_readings(
     }
     if all(r.either is None and r.thousands is None for r in readings.values()):
         return []
-    evidence = list(readings.values())
     # An unused column may make sense only with day and month the other way.
     swapped = [s for spec in specs.values() if (s := _other_order(spec)) is not None]
-    for column in unused:
-        if column in (*raw_table.number_columns, *raw_table.date_columns):
-            continue
-        reading = _read_unused(raw_table, column, [*specs.values(), *swapped])
-        if reading is not None:
-            evidence.append(reading)
+
+    @functools.cache
+    def evidence() -> list[Reading]:
+        # Read only when the answer needs them: unused columns can be long.
+        specs_and_swapped = [*specs.values(), *swapped]
+        unused_read = _read_unused_columns(raw_table, unused, specs_and_swapped)
+        return [*readings.values(), *unused_read.values()]
+
     found, other_way = [], None
     for column, reading in readings.items():
         if reading.either is not None:
@@ -1276,7 +1288,7 @@ def find_second_readings(
             else:
                 # What makes sense only one way in another column speaks for
                 # that way: for this column if it is read so, against it if not.
-                n_for, against = _weigh(reading, evidence)
+                n_for, against = _weigh(reading, evidence())
         elif reading.thousands is not None:
             # 1,234 as thousands, unless values make sense only with a decimal
             # comma: its own values decide when some make sense only as they
@@ -1290,8 +1302,14 @@ def find_second_readings(
                 n_for, against = _weigh(reading, [reading._replace(against=[]), own])
             else:
                 # What a column read the usual way finds against it, such as
-                # 1.234,56, its reading with the other mark finds as well.
-                usual = [each._replace(against=[]) for each in evidence]
+                # 1.234,56, its reading with the other mark finds as well. The
+                # usual way is weighed only when something speaks against it:
+                # values with the other mark, or a field that reads them so.
+                usual = []
+                if _weigh(reading, other_way.values())[1] or any(
+                    each.order != reading.order for each in readings.values()
+                ):
+                    usual = [each._replace(against=[]) for each in evidence()]
                 n_for, against = _weigh(reading, [*usual, *other_way.values()])
             if not against:
                 continue  # nothing speaks for a decimal comma
@@ -1316,10 +1334,18 @@ def _read_with_other_mark(
     """
     others = {name: s for name, spec in specs.items() if (s := _other_mark(spec))}
     read = {name: _read_column(spec, raw_table, name) for name, spec in others.items()}
+    return read | _read_unused_columns(raw_table, unused, list(others.values()))
+
+
+def _read_unused_columns(
+    raw_table: RawTable, unused: T.Iterable[str], specs: list[FieldSpec]
+) -> dict[str, Reading]:
+    """The unused columns that hold values for one of the fields, read so."""
+    read = {}
     for name in unused:
         if name in (*raw_table.number_columns, *raw_table.date_columns):
             continue
-        reading = _read_unused(raw_table, name, list(others.values()))
+        reading = _read_unused(raw_table, name, specs)
         if reading is not None:
             read[name] = reading
     return read
@@ -1332,7 +1358,8 @@ def _read_unused(
     A column that feeds no field, read with the first of the fields that it
     holds values for; None when it holds none. Numbers count also with a
     currency, a percent sign or a unit that no field takes, as in ``12,50 €``
-    or ``2,5%``: they are written with a decimal mark all the same.
+    or ``2,5%``, and with thousands set apart, as in ``1 234,56 €``: they are
+    written with a decimal mark all the same.
     """
     for spec in specs:
         if _is_telling(spec, raw_table, column):
@@ -1345,30 +1372,50 @@ def _read_unused(
     return None
 
 
-#: A number with a currency in front, or a currency, percent sign or unit behind.
-_DRESSED_NUMBER = re.compile(r"([^\d+-]*?)\s*([+-]?\d[\d.,]*)\s*(\D*)")
+#: Marks between groups of three digits: a space, also a no-break or a narrow
+#: no-break one as French Excel writes them, or an apostrophe as in Switzerland.
+_GROUP_MARKS = " \u00a0\u202f\u2009'\u2019"
+#: A number with a currency in front, or a currency, percent sign or unit behind;
+#: its thousands may be set apart as in 1 234,56 or 1'234.56.
+_DRESSED_NUMBER = re.compile(
+    rf"([^\d+-]*?)\s*([+-]?(?:\d{{1,3}}(?:[{_GROUP_MARKS}]\d{{3}})+(?:[.,]\d+)?"
+    rf"|\d[\d.,]*))\s*(\D*)"
+)
+#: Units of time that a clock time may stand before: 8.30 h is half past eight.
+_CLOCK_UNITS = {("time", "s"), ("time", "min"), ("time", "h"), ("time", "std")}
 
 
 def _bare_number(text: str) -> str | None:
     """
     The number in a cell such as ``12,50 €``, ``EUR 12,50``, ``2,5%`` or
-    ``2,5 cm``; None when other text stands around it, as in ``Str. 12,5``.
+    ``2,5 cm``, without marks between groups of three digits: ``1234,56``
+    for ``1 234,56 €``. None when other text stands around it, as in
+    ``Str. 12,5``.
     """
     match = _DRESSED_NUMBER.fullmatch(text.strip())
     if match is None:
         return None
     before, number, after = match[1].strip(), match[2], match[3].strip()
     if _dresses(before, behind=False) and _dresses(after, behind=True):
-        return number
+        return re.sub(f"[{_GROUP_MARKS}]", "", number)
     return None
 
 
 @functools.lru_cache(maxsize=1024)
 def _dresses(text: str, behind: bool) -> bool:
-    """Whether the text may stand in front of a number, or behind it."""
+    """
+    Whether the text may stand in front of a number, or behind it. Not hours,
+    minutes or seconds: a point or a comma before them may part the hours from
+    the minutes, as in 8.30 h.
+    """
     if not text or _currency_of(text) is not None:
         return True
-    return behind and (text == PERCENT or _words_of(text) in _SPELLINGS)
+    if not behind:
+        return False
+    if text == PERCENT:
+        return True
+    meanings = _SPELLINGS.get(_words_of(text), [])
+    return bool(meanings) and not _CLOCK_UNITS.intersection(meanings)
 
 
 def _read_bare_numbers(

@@ -531,6 +531,25 @@ class TestNumbersWithTwoReadings:
         assert found == ("amount", "1.250", "1250", "1.250", "12.50", "1,234.56")
         assert second_readings(tmp_path, specs, "1.250\t12,50", "3.500\t7,25") == []
 
+    @pytest.mark.parametrize(
+        "unused, n_found",
+        [
+            (["1'234.56", "2'500.00"], 1),  # thousands as in Switzerland
+            (["1 234.56", "2 500.00"], 1),
+            (["1 234,56", "2 500,00"], 0),
+            (["1'234", "2'500"], 0),  # nothing either way
+        ],
+    )
+    def test_points_among_thousands_set_apart(self, tmp_path, unused, n_found):
+        """1.250 with a decimal comma, in a file that writes 1'234.56."""
+        spec = spec_of(FloatParser(decimal_comma=True))
+        rows = [f"{a}\t{b}" for a, b in zip(["1.250", "3.500"], unused, strict=True)]
+        table = write_table(tmp_path, "\n".join(["Used\tUnused", *rows]) + "\n")
+        found = find_second_readings([("Used", spec)], table, ["Unused"])
+        assert len(found) == n_found
+        if found:
+            assert found[0][1:5] == ("1.250", "1250", "1.250", unused[0])
+
     def test_the_values_that_would_be_loaded(self, tmp_path):
         (found,) = second_readings(tmp_path, [spec_of(WEIGHT)], "1.101 t", "950 kg")
         assert (found.read_as, found.could_be) == ("1.101 t", "1101 t")
@@ -559,6 +578,13 @@ class TestUnusedColumnsAreEvidence:
                 0,
             ),  # a currency the field does not take
             (spec_of(MONEY), "1.101", "18.5%", 0),
+            (spec_of(MONEY), "1.101", "1'234.56", 0),  # thousands as in Switzerland
+            (spec_of(MONEY), "1.101", "1 234.56 €", 0),
+            (spec_of(MONEY), "1.101", "1 234,56 €", 1),
+            # A clock time: 8.30 h is half past eight in German.
+            (spec_of(MONEY), "1.101", "8.30 h", 1),
+            (spec_of(MONEY), "1.101", "14.45 min", 1),
+            (spec_of(MONEY), "1.101", "2.5 days", 0),
         ],
     )
     def test_clear_values(self, tmp_path, spec, used, unused, n_found):
@@ -581,6 +607,18 @@ class TestUnusedColumnsAreEvidence:
             (["ok", "ok", "ok", "ok"], 0),
             (["Str. 12,5", "ok", "ok", "ok"], 0),  # text, not numbers
             (["4,5 stars", "3,5 stars", "4 stars", "5 stars"], 0),
+            # Thousands set apart with a space, as French Excel writes them.
+            (["1 234,56 €", "2 500,00 €", "12 999,90 €", "99,90 €"], 1),
+            (["1 234,56", "2 500,00", "12 999,90", "3 100,00"], 1),
+            (["1\u00a0234,56 €", "2\u00a0500,00 €", "12\u00a0999,90 €", "5 €"], 1),
+            (
+                ["1\u202f234,56\u202f€", "2\u202f500,00\u202f€", "99,90\u202f€", "5 €"],
+                1,
+            ),
+            (["1 234 €", "2 500 €", "12 999 €", "3 100 €"], 0),  # nothing either way
+            (["1'234.56", "2'500.00", "12'999.90", "99.90"], 0),
+            (["8,30 h", "14,45 h", "9,15 h", "7 h"], 0),  # clock times
+            (["1 23,4", "ok", "ok", "ok"], 0),  # no groups of three
         ],
     )
     def test_decimal_commas_put_thousands_in_question(self, tmp_path, unused, n_found):

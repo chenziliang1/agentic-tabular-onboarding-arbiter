@@ -180,10 +180,17 @@ class TestAnswers:
         assert result.status == "success"
         assert result.typed_df["net"].to_list() == [1101, 2250]
 
-    @pytest.mark.parametrize("sign", ["", " €"])
-    def test_numbers_whose_comma_may_be_the_decimal_mark(self, tmp_path, sign):
+    @pytest.mark.parametrize(
+        "prices",
+        [
+            ["12,50", "7,25"],
+            ["12,50 €", "7,25 €"],
+            # Thousands set apart as French Excel writes them.
+            ["1\u202f234,56\u202f€", "99,90\u202f€"],
+        ],
+    )
+    def test_numbers_whose_comma_may_be_the_decimal_mark(self, tmp_path, prices):
         """12,350 among prices such as 12,50, in a column that feeds no field."""
-        prices = [f"12,50{sign}", f"7,25{sign}"]
         text = "ID\tSent\tNet\tPreis\n" + "".join(
             f"{i}\t10/25/2026\t{net}\t{price}\n"
             for i, (net, price) in enumerate(
@@ -194,7 +201,7 @@ class TestAnswers:
         assert result.status == "needs_review"
         (issue,) = result.plan.issues
         assert "`12,350` is read as 12350, but it could be 12.350" in issue.message
-        assert f"`12,50{sign}` makes sense only the other way" in issue.message
+        assert f"`{prices[0]}` makes sense only the other way" in issue.message
         assert "--read net=1.234,56" in issue.suggestion
         answered = confirm(FIELDS, saved, {}, readings={"net": "1.234,56"})
         assert answered.status == "success"
