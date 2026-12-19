@@ -1246,7 +1246,8 @@ def find_second_readings(
 
     :param columns: date columns only, or number columns only, with their fields.
     :param unused: columns that feed no field; they are evidence all the same,
-        with day and month either way round.
+        with day and month either way round, and numbers with a currency, a
+        percent sign or a unit that no field takes, such as ``12,50 €``.
     """
     unused = list(unused)
     specs = {
@@ -1263,10 +1264,9 @@ def find_second_readings(
     for column in unused:
         if column in (*raw_table.number_columns, *raw_table.date_columns):
             continue
-        for spec in [*specs.values(), *swapped]:
-            if _is_telling(spec, raw_table, column):
-                evidence.append(_read_column(spec, raw_table, column))
-                break
+        reading = _read_unused(raw_table, column, [*specs.values(), *swapped])
+        if reading is not None:
+            evidence.append(reading)
     found, other_way = [], None
     for column, reading in readings.items():
         if reading.either is not None:
@@ -1279,12 +1279,14 @@ def find_second_readings(
                 n_for, against = _weigh(reading, evidence)
         elif reading.thousands is not None:
             # 1,234 as thousands, unless values make sense only with a decimal
-            # comma: as for 1.101, its own values first, then the whole file.
+            # comma: its own values decide when some make sense only as they
+            # are read, such as 1,250.5; else the whole file, its own values
+            # too, so that one typo such as 2,5 does not outweigh many 12.50.
             either = reading.thousands
             if other_way is None:
                 other_way = _read_with_other_mark(specs, raw_table, unused)
             own = other_way[column]
-            if reading.n_for or own.n_for:
+            if reading.n_for:
                 n_for, against = _weigh(reading, [reading._replace(against=[]), own])
             else:
                 # What a column read the usual way finds against it, such as
@@ -1317,8 +1319,86 @@ def _read_with_other_mark(
     for name in unused:
         if name in (*raw_table.number_columns, *raw_table.date_columns):
             continue
-        for spec in others.values():
-            if _is_telling(spec, raw_table, name):
-                read[name] = _read_column(spec, raw_table, name)
-                break
+        reading = _read_unused(raw_table, name, list(others.values()))
+        if reading is not None:
+            read[name] = reading
     return read
+
+
+def _read_unused(
+    raw_table: RawTable, column: str, specs: list[FieldSpec]
+) -> Reading | None:
+    """
+    A column that feeds no field, read with the first of the fields that it
+    holds values for; None when it holds none. Numbers count also with a
+    currency, a percent sign or a unit that no field takes, as in ``12,50 €``
+    or ``2,5%``: they are written with a decimal mark all the same.
+    """
+    for spec in specs:
+        if _is_telling(spec, raw_table, column):
+            return _read_column(spec, raw_table, column)
+    for spec in specs:
+        if isinstance(spec.parser, FloatParser):
+            reading = _read_bare_numbers(spec.parser, raw_table, column)
+            if reading is not None:
+                return reading
+    return None
+
+
+#: A number with a currency in front, or a currency, percent sign or unit behind.
+_DRESSED_NUMBER = re.compile(r"([^\d+-]*?)\s*([+-]?\d[\d.,]*)\s*(\D*)")
+
+
+def _bare_number(text: str) -> str | None:
+    """
+    The number in a cell such as ``12,50 €``, ``EUR 12,50``, ``2,5%`` or
+    ``2,5 cm``; None when other text stands around it, as in ``Str. 12,5``.
+    """
+    match = _DRESSED_NUMBER.fullmatch(text.strip())
+    if match is None:
+        return None
+    before, number, after = match[1].strip(), match[2], match[3].strip()
+    if _dresses(before, behind=False) and _dresses(after, behind=True):
+        return number
+    return None
+
+
+@functools.lru_cache(maxsize=1024)
+def _dresses(text: str, behind: bool) -> bool:
+    """Whether the text may stand in front of a number, or behind it."""
+    if not text or _currency_of(text) is not None:
+        return True
+    return behind and (text == PERCENT or _words_of(text) in _SPELLINGS)
+
+
+def _read_bare_numbers(
+    parser: FloatParser, raw_table: RawTable, column: str
+) -> Reading | None:
+    """
+    An unused column read as plain numbers with the parser's decimal mark, after
+    what stands around them is taken off; None unless it holds such numbers.
+    """
+    plain = FloatParser(
+        decimal_comma=parser.decimal_comma, null_tokens=parser.null_tokens
+    )
+    # The empty ones, as the parser finds them, without reading every cell.
+    nulls = {token.strip().lower() for token in plain.null_tokens} | {""}
+    cells = dict.fromkeys(raw_table.df[column].to_list())
+    texts = [raw.strip() for raw in cells if raw and raw.strip().lower() not in nulls]
+    if not texts:
+        return None
+    written, misses = {}, 0
+    for raw in texts:
+        number = _bare_number(raw)
+        if number is not None:
+            written.setdefault(number, raw)
+        if number is None or not plain.parse(number).ok:
+            misses += 1
+            if len(texts) - misses < MIN_TELLING_RATE * len(texts):
+                return None  # too many that are no such numbers
+    reading = _read_numbers(plain, list(written))
+    # Quote the values as the file writes them.
+    return reading._replace(
+        against=[written[number] for number in reading.against],
+        sure=written.get(reading.sure, reading.sure),
+    )

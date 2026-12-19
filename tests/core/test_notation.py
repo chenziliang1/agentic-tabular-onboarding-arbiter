@@ -510,6 +510,19 @@ class TestNumbersWithTwoReadings:
         found = second_readings(tmp_path, specs, *rows)
         assert [f for f in found if f.column == "amount"] == []
 
+    def test_a_typo_among_decimal_points(self, tmp_path):
+        """
+        One 2,5 among weights in thousands says little when the prices of the
+        file have decimal points: the row is set aside, and nothing is asked.
+        """
+        specs = [spec_of(WEIGHT), spec_of(WEIGHT, "price")]
+        rows = [f"1,{i:03d}\t{i}.50" for i in range(1, 30)] + ["2,5\t7.25"]
+        assert second_readings(tmp_path, specs, *rows) == []
+        # Without the prices, the typo is all there is: a person decides.
+        rows = [f"1,{i:03d}\t{i}" for i in range(1, 30)] + ["2,5\t7"]
+        (found,) = second_readings(tmp_path, specs, *rows)
+        assert found.against == "2,5"
+
     def test_points_in_thousands_in_a_file_with_decimal_points(self, tmp_path):
         """The other way round: 1.250 with a decimal comma, among 12.50."""
         parser = FloatParser(decimal_comma=True)
@@ -539,6 +552,13 @@ class TestUnusedColumnsAreEvidence:
             (date_spec("sent"), "10/02/2026", "soon", 1),
             (spec_of(MONEY), "1.101", "18.50", 0),
             (spec_of(MONEY), "1.101", "v18.50", 1),
+            (
+                spec_of(MONEY),
+                "1.101",
+                "18.50 €",
+                0,
+            ),  # a currency the field does not take
+            (spec_of(MONEY), "1.101", "18.5%", 0),
         ],
     )
     def test_clear_values(self, tmp_path, spec, used, unused, n_found):
@@ -549,9 +569,18 @@ class TestUnusedColumnsAreEvidence:
         "unused, n_found",
         [
             (["12,50", "7,25", "99,90", "5,00"], 1),
+            # With a currency, a percent sign or a unit that the field does not take.
+            (["12,50 €", "7,25 €", "99,90 €", "5,00 €"], 1),
+            (["EUR 12,50", "EUR 7,25", "EUR 99,90", "EUR 5,00"], 1),
+            (["2,5%", "10,0%", "7,5%", "5%"], 1),
+            (["12,5 cm", "7,25 cm", "99,9 cm", "5 cm"], 1),
+            (["1.234,56 €", "7,25 €", "99,90 €", "5,00 €"], 1),
             (["12.50", "7.25", "99.90", "5.00"], 0),
+            (["$12.50", "12.5%", "99.9 cm", "5 €"], 0),
+            (["12 €", "7 €", "99 €", "5 €"], 0),  # nothing either way
             (["ok", "ok", "ok", "ok"], 0),
             (["Str. 12,5", "ok", "ok", "ok"], 0),  # text, not numbers
+            (["4,5 stars", "3,5 stars", "4 stars", "5 stars"], 0),
         ],
     )
     def test_decimal_commas_put_thousands_in_question(self, tmp_path, unused, n_found):
@@ -561,7 +590,8 @@ class TestUnusedColumnsAreEvidence:
         found = self.find(tmp_path, spec_of(WEIGHT), *rows)
         assert len(found) == n_found
         if found:
-            assert found[0][1:5] == ("12,350", "12350", "12.350", "12,50")
+            # The value that speaks for a decimal comma, as the file writes it.
+            assert found[0][1:5] == ("12,350", "12350", "12.350", unused[0])
 
     def test_dates_that_fit_only_the_other_way(self, tmp_path):
         """Before any reading, 13/10 in an unused column speaks against 10/02."""
